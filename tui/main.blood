@@ -15,6 +15,8 @@ pub enum Job {
     ListJobs,
     KillJob { id: str },
     ListModels,
+    ListProviders,
+    SetProvider { provider: str },
     ListEfforts,
     SetEffort { effort: str },
     CycleEffort,
@@ -50,6 +52,7 @@ pub enum UiMsg {
     JobsLoaded { jobs: Vec<writ.core.JobInfo> },
     SessionsLoaded { sessions: Vec<writ.core.SessionInfo> },
     ModelsLoaded { choices: Vec<writ.core.ModelChoice> },
+    ProvidersLoaded { providers: Vec<str> },
     EffortsLoaded { efforts: Vec<str>, current: str },
     EffortChanged { effort: str, label: str, message: str },
     JobFinished { id: str, command: str },
@@ -61,7 +64,7 @@ pub enum UiMsg {
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum PanelKind { None, Jobs, Sessions, Models, Efforts }
+pub enum PanelKind { None, Jobs, Sessions, Models, Providers, Efforts }
 
 pub struct PanelItem {
     pub label: str,
@@ -1340,6 +1343,7 @@ fn panel_title(kind: PanelKind, lang: str) -> str {
         .Jobs => tr(lang, "panel.title.jobs"),
         .Sessions => tr(lang, "panel.title.sessions"),
         .Models => tr(lang, "panel.title.models"),
+        .Providers => tr(lang, "panel.title.providers"),
         .Efforts => tr(lang, "panel.title.efforts"),
         .None => "",
     }
@@ -1350,6 +1354,7 @@ fn panel_hint(kind: PanelKind, lang: str) -> str {
         .Jobs => tr(lang, "panel.hint.jobs"),
         .Sessions => tr(lang, "panel.hint.sessions"),
         .Models => tr(lang, "panel.hint.models"),
+        .Providers => tr(lang, "panel.hint.providers"),
         .Efforts => tr(lang, "panel.hint.efforts"),
         .None => "",
     }
@@ -1377,6 +1382,19 @@ fn effort_accent(effort: str) -> ui.tokens.PackedColor {
 }
 
 /// Extract the effort suffix from a `model · effort` header label (empty if absent).
+/// True when the header model label (`provider/model · effort`) matches a qualified model.
+fn label_matches_model(label: str, qualified: str) -> bool {
+    if label.len() == 0u64 || qualified.len() == 0u64 { return false }
+    label == qualified || label.starts_with("${qualified} ·")
+}
+
+/// True when the header model label belongs to the given provider route.
+fn provider_is_current(label: str, provider: str) -> bool {
+    if provider.len() == 0u64 || label.len() == 0u64 { return false }
+    if provider == "echo" { return label.starts_with("echo") }
+    label.starts_with("${provider}/")
+}
+
 fn effort_from_label(label: str) -> str {
     let marker: str = " · "
     let pos: u64 = try {
@@ -2112,6 +2130,7 @@ fn slash_command_table(lang: str) -> Vec<PanelItem> {
     [
         PanelItem { label: tr(lang, "slash.help"), value: "/help" },
         PanelItem { label: tr(lang, "slash.model"), value: "/model" },
+        PanelItem { label: tr(lang, "slash.provider"), value: "/provider" },
         PanelItem { label: tr(lang, "slash.effort"), value: "/effort" },
         PanelItem { label: tr(lang, "slash.approve"), value: "/approve" },
         PanelItem { label: tr(lang, "slash.sessions"), value: "/sessions" },
@@ -2141,13 +2160,13 @@ fn refresh_suggestions(mut s: State) {
 /// Only registered slash commands are intercepted; any other input (for example an absolute path
 /// like `/tmp/hello.txt里是什么？`) is a normal prompt sent to the model.
 fn is_known_command(text: str) -> bool {
-    if text == "/help" || text == "/quit" || text == "/clear" || text == "/model" {
+    if text == "/help" || text == "/quit" || text == "/clear" || text == "/model" || text == "/provider" {
         return true
     }
     if text == "/sessions" || text == "/new" || text == "/compact" || text == "/resume" || text == "/jobs" || text == "/effort" || text == "/approve" {
         return true
     }
-    text.starts_with("/model ") || text.starts_with("/resume ")
+    text.starts_with("/model ") || text.starts_with("/provider ") || text.starts_with("/resume ")
 }
 
 fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Action {
@@ -2184,6 +2203,27 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.status = tr(s.lang, "status.switching_model")
         s.busy = true
         let _ = sink.send(Job.SetModel { spec })
+        return .Redraw
+    }
+    if text == "/provider" {
+        s.panel = .Providers
+        s.panel_items = []
+        s.panel_cursor = 0u64
+        s.panel_loading = true
+        s.status = tr(s.lang, "status.loading_providers")
+        s.busy = true
+        let _ = sink.send(Job.ListProviders)
+        return .Redraw
+    }
+    if text.starts_with("/provider ") {
+        let provider: str = text[10u64..text.len()].trim().clone()
+        if provider.len() == 0u64 {
+            s.entries.push(Entry { who: "info", text: tr(s.lang, "slash.usage.provider") })
+            return .Redraw
+        }
+        s.status = tr(s.lang, "status.setting_provider")
+        s.busy = true
+        let _ = sink.send(Job.SetProvider { provider })
         return .Redraw
     }
     if text == "/sessions" {
@@ -2441,6 +2481,14 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) 
                         s.status = tr(s.lang, "status.switching_model")
                         s.busy = true
                         let _ = sink.send(Job.SetModel { spec })
+                        return .Redraw
+                    },
+                    .Providers => {
+                        let provider: str = item.value.clone()
+                        close_panel(mut s)
+                        s.status = tr(s.lang, "status.setting_provider")
+                        s.busy = true
+                        let _ = sink.send(Job.SetProvider { provider })
                         return .Redraw
                     },
                     .Efforts => {
@@ -3156,17 +3204,39 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             if s.panel is .Models {
                 let items: Vec<PanelItem> = []
                 for c in choices {
-                    let base_label: str = if c.label.len() > 0u64 { c.label.clone() } else { c.model.clone() }
-                    let is_current: bool = s.model.starts_with(c.model)
+                    let qualified: str = if c.provider.len() > 0u64 { "${c.provider}/${c.model}" } else { c.model.clone() }
+                    let base_label: str = if c.label.len() > 0u64 {
+                        if c.provider.len() > 0u64 { "${c.provider} · ${c.label}" } else { c.label.clone() }
+                    } else {
+                        qualified.clone()
+                    }
+                    let is_current: bool = label_matches_model(s.model, qualified)
                     let cur_mark: str = tr(s.lang, "panel.current")
                     let label: str = if is_current { "${base_label}${cur_mark}" } else { base_label }
-                    items.push(PanelItem { label, value: c.model.clone() })
+                    items.push(PanelItem { label, value: qualified })
                 }
                 s.panel_items = items
                 s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
                 s.panel_loading = false
                 s.busy = false
                 s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_models") } else { tr(s.lang, "status.models") }
+            }
+            .Redraw
+        },
+        .ProvidersLoaded { providers } => {
+            if s.panel is .Providers {
+                let items: Vec<PanelItem> = []
+                for provider in providers {
+                    let is_current: bool = provider_is_current(s.model, provider)
+                    let cur_mark: str = tr(s.lang, "panel.current")
+                    let label: str = if is_current { "${provider}${cur_mark}" } else { provider.clone() }
+                    items.push(PanelItem { label, value: provider.clone() })
+                }
+                s.panel_items = items
+                s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
+                s.panel_loading = false
+                s.busy = false
+                s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_providers") } else { tr(s.lang, "status.providers") }
             }
             .Redraw
         },
@@ -3402,6 +3472,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     // Restore this session's last selected model/effort (per-session prefs sidecar), then the
     // visible transcript and rough context usage.
     let prefs: writ.core.ModelPrefs = writ.core.SessionPrefs.load()
+    if prefs.provider.len() > 0u64 { let _ = writ.core.ModelSwitch.select_provider(prefs.provider) }
     if prefs.model.len() > 0u64 { let _ = writ.core.ModelSwitch.select_model(prefs.model) }
     if prefs.effort.len() > 0u64 { let _ = writ.core.ModelSwitch.select_effort(prefs.effort) }
     writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
@@ -3451,7 +3522,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             .Ok(rep) => {
                                 let id: str = writ.core.SessionControl.current_id()
                                 writ.core.AgentLoop.reset_usage()
-                                writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
+                                writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                                 let msgs = writ.core.SessionStore.messages()
                                 let _ = ui_sink.send(UiMsg.SessionLoaded { id: id.clone(), messages: msgs })
                                 let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
@@ -3496,6 +3567,24 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: refreshed })
                         let _ = waker.wake()
                     },
+                    .ListProviders => {
+                        let providers = writ.core.ModelSwitch.providers()
+                        let _ = ui_sink.send(UiMsg.ProvidersLoaded { providers })
+                        let _ = waker.wake()
+                    },
+                    .SetProvider { provider } => {
+                        let ok: bool = writ.core.ModelSwitch.select_provider(provider.clone())
+                        if ok {
+                            writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
+                            writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
+                            writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
+                            let label: str = writ.core.ModelSwitch.current()
+                            let _ = ui_sink.send(UiMsg.ModelChanged { model: label.clone(), message: tf1(lang, "notice.provider_set", label) })
+                        } else {
+                            let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.provider_unknown", provider) })
+                        }
+                        let _ = waker.wake()
+                    },
                     .ListEfforts => {
                         let efforts = writ.core.ModelSwitch.efforts()
                         let current: str = writ.core.ModelSwitch.current_effort()
@@ -3504,7 +3593,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     },
                     .SetEffort { effort } => {
                         let ok: bool = writ.core.ModelSwitch.select_effort(effort)
-                        if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
+                        if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
                         let label: str = writ.core.ModelSwitch.current()
                         let actual: str = writ.core.ModelSwitch.current_effort()
                         let message: str = if actual == effort {
@@ -3528,7 +3617,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             }
                             let next: str = efforts[(idx + 1u64) % efforts.len()].clone()
                             let _ = writ.core.ModelSwitch.select_effort(next)
-                            writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
+                            writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                             let label: str = writ.core.ModelSwitch.current()
                             let actual: str = writ.core.ModelSwitch.current_effort()
                             let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message: tf1(lang, "notice.effort_set", actual) })
@@ -3539,6 +3628,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         if writ.core.SessionControl.resume(id) {
                             let current: str = writ.core.SessionControl.current_id()
                             let prefs = writ.core.SessionPrefs.load()
+                            if prefs.provider.len() > 0u64 { let _ = writ.core.ModelSwitch.select_provider(prefs.provider) }
                             if prefs.model.len() > 0u64 { let _ = writ.core.ModelSwitch.select_model(prefs.model) }
                             if prefs.effort.len() > 0u64 { let _ = writ.core.ModelSwitch.select_effort(prefs.effort) }
                             writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
@@ -3555,7 +3645,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     .NewSession => {
                         let id: str = writ.core.SessionControl.new_session()
                         writ.core.AgentLoop.reset_usage()
-                        writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
+                        writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                         let _ = ui_sink.send(UiMsg.SessionLoaded { id, messages: [] })
                         let _ = ui_sink.send(UiMsg.Usage { tokens: 0u64, messages: 0u64 })
                         let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort() })
@@ -3589,7 +3679,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     },
                     .SetModel { spec } => {
                         let ok: bool = writ.core.ModelSwitch.select(spec)
-                        if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
+                        if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
                         writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
                         writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
                         let label: str = writ.core.ModelSwitch.current()
@@ -3809,6 +3899,27 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     if status == 0 { 0 } else { 1 }
 }
 
+/// Builds the active provider routes for the startup profile. `auto` activates every provider
+/// with usable credentials; explicit `opencode`/`vercel` profiles activate only that route.
+fn build_provider_routes(want_opencode: bool, want_vercel: bool, cfg: writ.opencode.OpenCodeConfig, vcfg: writ.vercel.VercelConfig) -> Vec<writ.openai.ProviderRoute> {
+    let routes: Vec<writ.openai.ProviderRoute> = Vec.new<writ.openai.ProviderRoute>()
+    if want_opencode {
+        routes.push(writ.openai.ProviderRoute {
+            id: "opencode",
+            name: "OpenCode",
+            config: writ.opencode.engine_config(cfg),
+        })
+    }
+    if want_vercel {
+        routes.push(writ.openai.ProviderRoute {
+            id: "vercel",
+            name: "Vercel AI Gateway",
+            config: writ.vercel.engine_config(vcfg),
+        })
+    }
+    routes
+}
+
 pub fn main() -> u8 {
     let startup: Startup = provide { std.sys.Host } {
         let cli_args: Vec<str> = std.os.args()
@@ -3912,11 +4023,12 @@ pub fn main() -> u8 {
     let cwd = startup.cwd
     let want_opencode: bool = profile.model == "opencode" || (profile.model == "auto" && startup.config.api_key.len() > 0)
     let explicit_vercel: bool = profile.model == "vercel" || profile.model == "vercel-ai-gateway"
-    let want_vercel: bool = explicit_vercel || (profile.model == "auto" && !want_opencode && startup.vercel_config.api_key.len() > 0)
+    // `auto` activates every provider with a credential, not just the first one.
+    let want_vercel: bool = explicit_vercel || (profile.model == "auto" && startup.vercel_config.api_key.len() > 0)
     let model_label: str = if want_opencode {
-        "${startup.config.model} · ${startup.config.effort}"
+        "opencode/${startup.config.model} · ${startup.config.effort}"
     } else if want_vercel {
-        "${startup.vercel_config.model} · ${startup.vercel_config.effort}"
+        "vercel/${startup.vercel_config.model} · ${startup.vercel_config.effort}"
     } else {
         "echo (offline)"
     }
@@ -3931,8 +4043,8 @@ pub fn main() -> u8 {
     let enable_codemode: bool = profile.has_plugin("writ.codemode")
     let codemode_allow: str = startup.codemode_allow.clone()
 
-    if want_opencode && use_builtin {
-        let opencode_config = startup.config
+    if (want_opencode || want_vercel) && use_builtin {
+        let routes = build_provider_routes(want_opencode, want_vercel, startup.config, startup.vercel_config)
         provide {
             std.sys.Host,
             std.tasks.Tasks = std.tasks.PoolTasks,
@@ -3945,7 +4057,7 @@ pub fn main() -> u8 {
             terminal.TermWakeSys,
             std.os.Libc,
             std.os.ExitCleanup,
-            writ.opencode.OpenCodeModel(move opencode_config),
+            writ.openai.MultiOpenAiModel(move routes),
             writ.tools.BuiltinTools(cwd.clone()),
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
@@ -3960,8 +4072,8 @@ pub fn main() -> u8 {
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }
-    } else if want_opencode {
-        let opencode_config = startup.config
+    } else if want_opencode || want_vercel {
+        let routes = build_provider_routes(want_opencode, want_vercel, startup.config, startup.vercel_config)
         provide {
             std.sys.Host,
             std.tasks.Tasks = std.tasks.PoolTasks,
@@ -3974,62 +4086,7 @@ pub fn main() -> u8 {
             terminal.TermWakeSys,
             std.os.Libc,
             std.os.ExitCleanup,
-            writ.opencode.OpenCodeModel(move opencode_config),
-            writ.core.NoTools,
-            writ.core.NoJobs,
-            writ.session.FileSession(session_cfg),
-            writ.core.MinimalPrompt,
-            writ.core.PiCompactionStrategy,
-            writ.core.PiSummarizer,
-            writ.core.DefaultLoop,
-            writ.core.DefaultSessionHistory,
-        } {
-            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
-        }
-    } else if want_vercel && use_builtin {
-        let vercel_config = startup.vercel_config
-        provide {
-            std.sys.Host,
-            std.tasks.Tasks = std.tasks.PoolTasks,
-            http.DnsLookup,
-            tls.awslc.Sys,
-            tls.awslc.Live,
-            http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
-            terminal.HostSys,
-            terminal.TermWakeCtlSys,
-            terminal.TermWakeSys,
-            std.os.Libc,
-            std.os.ExitCleanup,
-            writ.vercel.VercelModel(move vercel_config),
-            writ.tools.BuiltinTools(cwd.clone()),
-            writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
-            writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
-            writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
-            writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
-            writ.session.FileSession(session_cfg),
-            writ.core.MinimalPrompt,
-            writ.core.PiCompactionStrategy,
-            writ.core.PiSummarizer,
-            writ.core.DefaultLoop,
-            writ.core.DefaultSessionHistory,
-        } {
-            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
-        }
-    } else if want_vercel {
-        let vercel_config = startup.vercel_config
-        provide {
-            std.sys.Host,
-            std.tasks.Tasks = std.tasks.PoolTasks,
-            http.DnsLookup,
-            tls.awslc.Sys,
-            tls.awslc.Live,
-            http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
-            terminal.HostSys,
-            terminal.TermWakeCtlSys,
-            terminal.TermWakeSys,
-            std.os.Libc,
-            std.os.ExitCleanup,
-            writ.vercel.VercelModel(move vercel_config),
+            writ.openai.MultiOpenAiModel(move routes),
             writ.core.NoTools,
             writ.core.NoJobs,
             writ.session.FileSession(session_cfg),

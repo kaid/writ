@@ -68,10 +68,15 @@ pub struct ModelReply {
     pub finish_reason: str = "",
     /// Provider-reported prompt/completion/cache token usage, when available.
     pub usage: Option<TokenUsage> = .None,
+    /// Provider route id that produced this reply (stored on the assistant message so private
+    /// reasoning replay stays within one provider route).
+    pub provider: str = "",
 }
 
 @derive(std.Show, std.Eq)
 pub struct ModelChoice {
+    /// Provider route id (`opencode`, `vercel`, ...); empty for legacy single-provider choices.
+    pub provider: str = "",
     pub model: str,
     pub effort: str = "",
     pub label: str = "",
@@ -81,8 +86,13 @@ pub struct ModelChoice {
 /// `false` from `select`.
 pub service ModelSwitch {
     fn current() -> str
+    fn current_provider() -> str
     fn current_model() -> str
     fn select(spec: str) -> bool
+    /// Switches the active provider route while keeping its own selected model/effort.
+    fn select_provider(provider: str) -> bool
+    /// Active provider route ids in display order.
+    fn providers() -> Vec<str>
     fn choices() -> Vec<ModelChoice>
     /// Forces a provider catalog refresh (when supported), returning the current choices.
     fn refresh_choices() -> Vec<ModelChoice>
@@ -133,6 +143,10 @@ pub layer EchoModel: Model, ModelSwitch {
         "echo (offline)"
     }
 
+    fn current_provider() -> str {
+        "echo"
+    }
+
     fn current_model() -> str {
         ""
     }
@@ -140,6 +154,14 @@ pub layer EchoModel: Model, ModelSwitch {
     fn select(spec: str) -> bool {
         let _ = spec
         false
+    }
+
+    fn select_provider(provider: str) -> bool {
+        provider == "echo"
+    }
+
+    fn providers() -> Vec<str> {
+        ["echo"]
     }
 
     fn choices() -> Vec<ModelChoice> {

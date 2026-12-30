@@ -122,10 +122,10 @@ test "built-in effort profiles, custom rules and clamping are model specific" {
 
 test "off omits reasoning_effort from the wire request" {
     let request = writ.core.ModelRequest { system: "s", messages: [], tools: [] }
-    let off_body = std.json.encode(build_api_request("unknown/model", "off", 1024u64, false, request))
+    let off_body = std.json.encode(build_api_request("unknown/model", "off", 1024u64, false, request, ""))
     assert off_body.contains("\"model\":\"unknown/model\"")
     assert !off_body.contains("reasoning_effort")
-    let high_body = std.json.encode(build_api_request("unknown/model", "high", 1024u64, false, request))
+    let high_body = std.json.encode(build_api_request("unknown/model", "high", 1024u64, false, request, ""))
     assert high_body.contains("\"reasoning_effort\":\"high\"")
 }
 

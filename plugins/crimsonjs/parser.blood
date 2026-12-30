@@ -848,7 +848,7 @@ fn Parser.parse_unary(mut p: Parser) -> u32 fails { ParseErr } {
         if p.p_eq(t, "delete") {
             p.advance()
             let e = p.parse_unary()?
-            return p.p_add(Node { kind: NK_UNARY, a: U_VOID, b: e })
+            return p.p_add(Node { kind: NK_UNARY, a: U_DELETE, b: e })
         }
         if p.p_eq(t, "new") {
             p.advance()

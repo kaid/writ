@@ -478,6 +478,7 @@ priv fn run_loop_inner(
             tool_calls: reply.tool_calls.clone(),
             effort: reply.effort.clone(),
             reasoning: reply.reasoning.clone(),
+            provider: reply.provider.clone(),
         })
         on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
         on_event(LoopEvent.AssistantEnd { text: reply.text.clone() })

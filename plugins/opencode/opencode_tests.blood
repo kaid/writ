@@ -116,6 +116,7 @@ test "opencode replays assistant reasoning_content without adding it elsewhere" 
                     role: .Assistant,
                     content: "",
                     reasoning: "because",
+                    provider: "opencode",
                     tool_calls: [writ.core.ToolCall { id: "c1", name: "echo", arguments: "{}" }],
                 },
                 writ.core.Message { role: .Tool, content: "result", tool_call_id: "c1", name: "echo" },
@@ -127,6 +128,44 @@ test "opencode replays assistant reasoning_content without adding it elsewhere" 
         let body = request_body_text(seen[0])
         assert body.contains("\"reasoning_content\":\"because\"")
         assert body.contains("\"tool_call_id\":\"c1\"")
+        assert reply.provider == "opencode"
+    }
+}
+
+test "opencode drops reasoning from another provider route or legacy unattributed messages" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "high",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+        let reply = writ.core.Model.complete(writ.core.ModelRequest {
+            system: "s",
+            messages: [
+                writ.core.Message { role: .User, content: "q" },
+                writ.core.Message {
+                    role: .Assistant,
+                    content: "a1",
+                    reasoning: "from-vercel",
+                    provider: "vercel",
+                },
+                writ.core.Message {
+                    role: .Assistant,
+                    content: "a2",
+                    reasoning: "legacy-unknown-provider",
+                },
+                writ.core.Message { role: .User, content: "q2" },
+            ],
+            tools: [],
+        })?
+        assert reply.text == "ok"
+        let seen = http.ClientStubCtrl.requests()
+        let body = request_body_text(seen[seen.len() - 1u64])
+        assert !body.contains("from-vercel")
+        assert !body.contains("legacy-unknown-provider")
+        assert !body.contains("\"reasoning_content\"")
     }
 }
 
@@ -372,6 +411,10 @@ test "model switch changes the active model and rejects invalid effort" {
     }
     provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         assert writ.core.ModelSwitch.current() == "iceman-contributor-free · low"
+        assert writ.core.ModelSwitch.current_provider() == "opencode"
+        assert writ.core.ModelSwitch.providers() == ["opencode"]
+        assert writ.core.ModelSwitch.select_provider("opencode")
+        assert !writ.core.ModelSwitch.select_provider("vercel")
         assert writ.core.ModelSwitch.current_model() == "iceman-contributor-free"
         assert writ.core.ModelSwitch.select("deepseek-v4.1-flash high")
         assert writ.core.ModelSwitch.current_model() == "deepseek-v4.1-flash"

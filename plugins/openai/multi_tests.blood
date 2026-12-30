@@ -1,0 +1,186 @@
+namespace writ.openai
+
+priv fn route_body(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Text { data } => data.clone(),
+        _ => "",
+    }
+}
+
+priv fn multi_routes() -> Vec<ProviderRoute> {
+    let routes: Vec<ProviderRoute> = Vec.new<ProviderRoute>()
+    routes.push(ProviderRoute {
+        id: "opencode",
+        name: "OpenCode",
+        config: OpenAiConfig {
+            api_key: "oc-key",
+            base_url: "https://oc.test/oc/v1",
+            model: "oc-model",
+            effort: "low",
+            context_window: 32_000u64,
+            max_tokens: 1_000u64,
+            fallback_models: [writ.core.ModelChoice { model: "oc-fallback", label: "OpenCode Fallback" }],
+        },
+    })
+    routes.push(ProviderRoute {
+        id: "vercel",
+        name: "Vercel AI Gateway",
+        config: OpenAiConfig {
+            api_key: "vx-key",
+            base_url: "https://vx.test/vx/v1",
+            model: "vx-group/vx-model",
+            effort: "high",
+            context_window: 64_000u64,
+            max_tokens: 2_000u64,
+            fallback_models: [writ.core.ModelChoice { model: "vx/fallback", label: "Vercel Fallback" }],
+        },
+    })
+    routes
+}
+
+test "multi provider activates all routes and switches provider/model independently" {
+    let routes = multi_routes()
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+        assert writ.core.ModelSwitch.providers() == ["opencode", "vercel"]
+        assert writ.core.ModelSwitch.current_provider() == "opencode"
+        assert writ.core.ModelSwitch.current_model() == "oc-model"
+        assert writ.core.ModelSwitch.current_effort() == "low"
+        assert writ.core.ModelSwitch.current() == "opencode/oc-model · low"
+        assert writ.core.ModelSwitch.context_window() == 32_000u64
+        assert writ.core.ModelSwitch.output_reserve() == 1_000u64
+        assert writ.core.ModelSwitch.efforts().contains("low")
+
+        // Per-provider state: selecting a model on opencode does not touch vercel.
+        assert writ.core.ModelSwitch.select("oc-other high")
+        assert writ.core.ModelSwitch.current() == "opencode/oc-other · high"
+        assert writ.core.ModelSwitch.select_provider("vercel")
+        assert writ.core.ModelSwitch.current_provider() == "vercel"
+        assert writ.core.ModelSwitch.current_model() == "vx-group/vx-model"
+        assert writ.core.ModelSwitch.current_effort() == "high"
+        assert writ.core.ModelSwitch.current() == "vercel/vx-group/vx-model · high"
+        assert writ.core.ModelSwitch.context_window() == 64_000u64
+        assert writ.core.ModelSwitch.output_reserve() == 2_000u64
+        assert writ.core.ModelSwitch.select_provider("opencode")
+        assert writ.core.ModelSwitch.current() == "opencode/oc-other · high"
+
+        // Provider-qualified selection switches route, preserving `/` inside model ids.
+        assert writ.core.ModelSwitch.select("vercel/vx-group/vx-model low")
+        assert writ.core.ModelSwitch.current_provider() == "vercel"
+        assert writ.core.ModelSwitch.current_model() == "vx-group/vx-model"
+        assert writ.core.ModelSwitch.current_effort() == "low"
+        assert writ.core.ModelSwitch.current() == "vercel/vx-group/vx-model · low"
+        // Invalid effort is atomic: provider and model stay put.
+        assert !writ.core.ModelSwitch.select("vercel/vx-group/vx-model extreme")
+        assert writ.core.ModelSwitch.current() == "vercel/vx-group/vx-model · low"
+        assert !writ.core.ModelSwitch.select("opencode/oc-other extreme")
+        assert writ.core.ModelSwitch.current_provider() == "vercel"
+
+        // select_model accepts provider-qualified ids and bare ids on the active route.
+        assert writ.core.ModelSwitch.select_model("opencode/oc-model")
+        assert writ.core.ModelSwitch.current_provider() == "opencode"
+        assert writ.core.ModelSwitch.current_model() == "oc-model"
+        assert writ.core.ModelSwitch.select_model("oc-next")
+        assert writ.core.ModelSwitch.current() == "opencode/oc-next · high"
+        // Alias and unknown providers.
+        assert writ.core.ModelSwitch.select_provider("vercel-ai-gateway")
+        assert writ.core.ModelSwitch.current_provider() == "vercel"
+        assert !writ.core.ModelSwitch.select_provider("nope")
+        assert writ.core.ModelSwitch.current_provider() == "vercel"
+    }
+}
+
+test "multi provider aggregates choices and routes complete/stream to the active engine" {
+    let routes = multi_routes()
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+        let oc_payload = r#"{"object":"list","data":[{"id":"oc-model","name":"OC Model","type":"chat"},{"id":"oc-2","name":"OC Two","type":"chat"}]}"#
+        let vx_payload = r#"{"object":"list","data":[{"id":"vx-group/vx-model","name":"VX Model","type":"language","tags":["tool-use"]},{"id":"vx-group/vx-2","name":"VX Two","type":"language","tags":["tool-use"]}]}"#
+        http.ClientStubCtrl.on_get("/oc/v1/models", 200u16, oc_payload)
+        http.ClientStubCtrl.on_get("/vx/v1/models", 200u16, vx_payload)
+        http.ClientStubCtrl.on_post("/oc/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"from-oc"},"finish_reason":"stop"}]}"#)
+        http.ClientStubCtrl.on_post("/vx/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"from-vx"},"finish_reason":"stop"}]}"#)
+
+        let choices = writ.core.ModelSwitch.choices()
+        let oc_count = 0u64
+        let vx_count = 0u64
+        for c in choices {
+            assert c.provider.len() > 0u64
+            if c.provider == "opencode" {
+                oc_count += 1u64
+                assert c.model == "oc-model" || c.model == "oc-2"
+            } else if c.provider == "vercel" {
+                vx_count += 1u64
+                assert c.model == "vx-group/vx-model" || c.model == "vx-group/vx-2"
+            }
+        }
+        assert oc_count == 2u64 && vx_count == 2u64
+
+        let req = writ.core.ModelRequest { system: "s", messages: [writ.core.Message { role: .User, content: "q" }], tools: [] }
+        let r1 = writ.core.Model.complete(req)?
+        assert r1.text == "from-oc"
+        assert writ.core.ModelSwitch.select("vercel/vx-group/vx-model")
+        let r2 = writ.core.Model.complete(req)?
+        assert r2.text == "from-vx"
+        let seen = http.ClientStubCtrl.requests()
+        let last = seen[seen.len() - 1u64]
+        let body = route_body(last)
+        assert body.contains("\"model\":\"vx-group/vx-model\"")
+        assert body.contains("\"Authorization\":") == false
+        let auth_last = last.headers.get("Authorization") ?? ""
+        assert auth_last.contains("vx-key")
+        // Refresh aggregates both providers too.
+        let refreshed = writ.core.ModelSwitch.refresh_choices()
+        assert refreshed.len() >= 2u64
+    }
+}
+
+test "multi provider scopes reasoning replay to the same provider route" {
+    let routes = multi_routes()
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+        http.ClientStubCtrl.on_post("/oc/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"oc-ok"},"finish_reason":"stop"}]}"#)
+        http.ClientStubCtrl.on_post("/vx/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"vx-ok"},"finish_reason":"stop"}]}"#)
+        let req = writ.core.ModelRequest {
+            system: "s",
+            messages: [
+                writ.core.Message { role: .User, content: "q" },
+                writ.core.Message {
+                    role: .Assistant,
+                    content: "from opencode",
+                    reasoning: "oc-thought",
+                    provider: "opencode",
+                },
+                writ.core.Message {
+                    role: .Assistant,
+                    content: "from vercel",
+                    reasoning: "vx-thought",
+                    provider: "vercel",
+                },
+                writ.core.Message {
+                    role: .Assistant,
+                    content: "legacy",
+                    reasoning: "legacy-thought",
+                },
+                writ.core.Message { role: .User, content: "q2" },
+            ],
+            tools: [],
+        }
+        let r1 = writ.core.Model.complete(req)?
+        assert r1.text == "oc-ok"
+        assert r1.provider == "opencode"
+        let seen1 = http.ClientStubCtrl.requests()
+        let body1 = route_body(seen1[seen1.len() - 1u64])
+        assert body1.contains("\"reasoning_content\":\"oc-thought\"")
+        assert !body1.contains("vx-thought")
+        assert !body1.contains("legacy-thought")
+
+        assert writ.core.ModelSwitch.select("vercel/vx-group/vx-model")
+        let r2 = writ.core.Model.complete(req)?
+        assert r2.text == "vx-ok"
+        assert r2.provider == "vercel"
+        let seen2 = http.ClientStubCtrl.requests()
+        let body2 = route_body(seen2[seen2.len() - 1u64])
+        assert body2.contains("\"reasoning_content\":\"vx-thought\"")
+        assert !body2.contains("oc-thought")
+        assert !body2.contains("legacy-thought")
+    }
+}

@@ -16,6 +16,8 @@ pub struct TryHandler {
 pub struct Frame {
     pub proto: u32 = 0u32,
     pub ip: u32 = 0u32,
+    pub code_base: u32 = 0u32,
+    pub code_len: u32 = 0u32,
     pub stack: Vec<Value> = Vec.new<Value>(),
     pub env: u32 = 0u32,
     pub this: Value = Value.Undefined,
@@ -274,6 +276,9 @@ pub struct HostReq {
 pub struct Engine {
     pub heap: Heap,
     pub protos: Vec<FuncProto>,
+    pub code: Vec<Instr>,
+    pub proto_base: Vec<u32>,
+    pub proto_len: Vec<u32>,
     pub strings: Vec<str>,
     pub str_cache: Vec<u32>,
     pub root: u32 = 0u32,
@@ -297,6 +302,15 @@ pub struct Engine {
     pub root_pid: u32 = 0u32,
     pub host_reqs: Vec<HostReq> = Vec.new<HostReq>(),
     pub host_head: u64 = 0u64,
+    pub frame_pool: Vec<Frame> = Vec.new<Frame>(),
+    pub frame_vec_pool: Vec<Vec<Frame>> = Vec.new<Vec<Frame>>(),
+    pub args_pool: Vec<Vec<Value>> = Vec.new<Vec<Value>>(),
+    pub k_length: u32 = 0u32,
+    pub k_hasown: u32 = 0u32,
+    pub k_tostring: u32 = 0u32,
+    pub k_valueof: u32 = 0u32,
+    pub arr_method_cache: std.Map<u32, Value> = std.Map.new<u32, Value>(),
+    pub str_method_cache: std.Map<u32, Value> = std.Map.new<u32, Value>(),
 }
 
 fn clone_values(src: Vec<Value>) -> Vec<Value> {
@@ -361,6 +375,7 @@ fn sqrt_num(x: f64) -> f64 {
     g
 }
 
+@inline(always)
 fn val_truthy(e: Engine, v: Value) -> bool {
     match v {
         .Undefined => false,
@@ -409,6 +424,7 @@ fn format_num(x: f64) -> str {
     std.text.show(x)
 }
 
+@inline(always)
 fn to_i32(x: f64) -> i64 {
     if x != x || x == 0.0 {
         return 0i64
@@ -449,15 +465,35 @@ fn Engine.define_global(mut e: Engine, name: str, v: Value) -> () fails { Fault 
 
 // ----- engine construction -----
 
-pub fn Engine.new(c: Compiled, mem_limit: u64, max_steps: u64) -> Engine fails { Fault } {
+pub fn Engine.new(move c: Compiled, mem_limit: u64, max_steps: u64) -> Engine fails { Fault } {
     let h = Heap.new(mem_limit)
-    let Compiled { protos, root, strings } = c.clone()
+    let Compiled { protos, root, strings } = c
     let n_str: u64 = strings.len()
+    let flat_code: Vec<Instr> = Vec.new<Instr>()
+    let proto_base: Vec<u32> = Vec.new<u32>()
+    let proto_len: Vec<u32> = Vec.new<u32>()
+    let pi = 0u64
+    while pi < protos.len() {
+        proto_base.push(flat_code.len().to_u32())
+        proto_len.push(protos[pi].code.len().to_u32())
+        for ins in protos[pi].code {
+            flat_code.push(ins)
+        }
+        protos[pi].code = Vec.new<Instr>()
+        pi += 1u64
+    }
     let ep = h.alloc_obj(0u32)?
     let globals = h.alloc_obj(0u32)?
+    let k_len = h.key_cell("length")?
+    let k_own = h.key_cell("hasOwnProperty")?
+    let k_ts = h.key_cell("toString")?
+    let k_vo = h.key_cell("valueOf")?
     let eng = Engine {
         heap: h,
         protos: protos,
+        code: flat_code,
+        proto_base: proto_base,
+        proto_len: proto_len,
         strings: strings,
         str_cache: Vec.filled<u32>(n_str, 0u32),
         root: root,
@@ -481,6 +517,15 @@ pub fn Engine.new(c: Compiled, mem_limit: u64, max_steps: u64) -> Engine fails {
         root_pid: 0u32,
         host_reqs: Vec.new<HostReq>(),
         host_head: 0u64,
+        frame_pool: Vec.new<Frame>(),
+        frame_vec_pool: Vec.new<Vec<Frame>>(),
+        args_pool: Vec.new<Vec<Value>>(),
+        k_length: k_len,
+        k_hasown: k_own,
+        k_tostring: k_ts,
+        k_valueof: k_vo,
+        arr_method_cache: std.Map.new<u32, Value>(),
+        str_method_cache: std.Map.new<u32, Value>(),
     }
     eng.install_builtins()?
     eng
@@ -565,13 +610,36 @@ fn Engine.const_str(mut e: Engine, idx: u32) -> Value fails { Fault } {
         return Value.Cell(cached)
     }
     let s: str = e.strings[i].clone()
-    let id = e.heap.str_cell(s)?
+    let id = e.heap.key_cell(s)?
     e.str_cache[i] = id
     Value.Cell(id)
 }
 
 fn Engine.to_key(mut e: Engine, v: Value) -> str fails { Fault } {
     e.to_string_val(v)?
+}
+
+/// Canonical property-key cell for any JS value (no string copy for canonical key cells).
+@inline(always)
+fn Engine.key_id(mut e: Engine, v: Value) -> u32 fails { Fault } {
+    match v {
+        .Cell(id) => {
+            if e.heap.key_ids.contains(id) {
+                return id
+            }
+            match e.heap.cell(id) {
+                .Str(_) => e.heap.key_canon(id)?,
+                _ => {
+                    let s: str = e.to_string_val(v)?
+                    e.heap.key_cell(s)?
+                }
+            }
+        }
+        _ => {
+            let s: str = e.to_string_val(v)?
+            e.heap.key_cell(s)?
+        }
+    }
 }
 
 fn Engine.to_string_val(mut e: Engine, v: Value) -> str fails { Fault } {
@@ -618,9 +686,12 @@ fn Engine.to_string_val(mut e: Engine, v: Value) -> str fails { Fault } {
                     }
                 }
                 .Func(f) => {
-                    let p: FuncProto = e.protos[f.fn_idx.to_u64()].clone()
-                    let nm: str = if p.name.len() == 0u64 { "<anonymous>" } else { p.name.clone() }
-                    "function ${nm}() { [native code] }"
+                    let nm: str = e.protos[f.fn_idx.to_u64()].name.clone()
+                    if nm.len() == 0u64 {
+                        "function <anonymous>() { [native code] }"
+                    } else {
+                        "function ${nm}() { [native code] }"
+                    }
                 }
                 .Native(_) => "function () { [native code] }",
                 .Promise(_) => "[object Promise]",
@@ -632,6 +703,13 @@ fn Engine.to_string_val(mut e: Engine, v: Value) -> str fails { Fault } {
 }
 
 fn Engine.to_number(mut e: Engine, v: Value) -> f64 fails { Fault } {
+    match v {
+        .Num(n) => return n,
+        .Bool(b) => return if b { 1.0 } else { 0.0 },
+        .Null => return 0.0,
+        .Undefined => return 0.0 / 0.0,
+        _ => {}
+    }
     match v {
         .Undefined => 0.0 / 0.0,
         .Null => 0.0,
@@ -1123,22 +1201,41 @@ fn Engine.default_this(v: Value) -> Value {
 // ----- frame and task helpers -----
 
 fn Engine.alloc_frame(mut e: Engine, proto_idx: u32, env_parent: u32, this: Value, args: Vec<Value>, is_ctor: bool, ctor_this: Value, is_root: bool) -> Frame fails { Fault } {
-    let p: FuncProto = e.protos[proto_idx.to_u64()].clone()
-    let env = e.heap.alloc_env(env_parent, p.slots.to_u64())?
-    let temps: Vec<Value> = Vec.filled<Value>(p.temps.to_u64(), Value.Undefined)
-    Frame {
-        proto: proto_idx,
-        ip: 0u32,
-        stack: Vec.new<Value>(),
-        env: env,
-        this: this,
-        args: clone_values(args),
-        temps: temps,
-        handlers: Vec.new<TryHandler>(),
-        is_ctor: is_ctor,
-        ctor_this: ctor_this,
-        is_root: is_root,
+    let p_idx: u64 = proto_idx.to_u64()
+    let slot_count: u64 = e.protos[p_idx].slots.to_u64()
+    let temp_count: u64 = e.protos[p_idx].temps.to_u64()
+    let c_base: u32 = e.proto_base[p_idx]
+    let c_len: u32 = e.proto_len[p_idx]
+    let env = e.heap.alloc_env(env_parent, slot_count)?
+    let fr: Frame = if e.frame_pool.len() > 0u64 {
+        e.frame_pool.pop() ?? Frame {}
+    } else {
+        Frame {}
     }
+    fr.proto = proto_idx
+    fr.ip = 0u32
+    fr.code_base = c_base
+    fr.code_len = c_len
+    fr.env = env
+    fr.this = this
+    fr.is_ctor = is_ctor
+    fr.ctor_this = ctor_this
+    fr.is_root = is_root
+    fr.stack.clear()
+    fr.args.clear()
+    fr.temps.clear()
+    fr.handlers.clear()
+    let i = 0u64
+    while i < args.len() {
+        fr.args.push(args[i])
+        i += 1u64
+    }
+    let j = 0u64
+    while j < temp_count {
+        fr.temps.push(Value.Undefined)
+        j += 1u64
+    }
+    fr
 }
 
 fn Engine.store_suspended(mut e: Engine, move task: Task) -> u32 {
@@ -1202,7 +1299,7 @@ fn Engine.take_suspended(mut e: Engine, tid: u32) -> Option<Task> {
     slot
 }
 
-fn handle_throw_task(mut task: Task, v: Value) -> bool {
+fn handle_throw_task(mut e: Engine, mut task: Task, v: Value) -> bool {
     while task.frames.len() > 0u64 {
         let fi: u64 = task.frames.len() - 1u64
         let has_handler: bool = task.frames[fi].handlers.len() > 0u64
@@ -1216,7 +1313,10 @@ fn handle_throw_task(mut task: Task, v: Value) -> bool {
             task.frames[fi].ip = h.catch_ip
             return true
         }
-        let _ = task.frames.pop() ?? Frame {}
+        let dead: Frame = task.frames.pop() ?? Frame {}
+        if e.frame_pool.len() < 1024u64 {
+            e.frame_pool.push(dead)
+        }
     }
     false
 }
@@ -1229,12 +1329,18 @@ fn Engine.start_root(mut e: Engine) -> () fails { Fault } {
     let root: u32 = e.root
     let pid = e.heap.alloc_promise()?
     e.root_pid = pid
-    let p: FuncProto = e.protos[root.to_u64()].clone()
-    let env = e.heap.alloc_env(0u32, p.slots.to_u64())?
-    let temps: Vec<Value> = Vec.filled<Value>(p.temps.to_u64(), Value.Undefined)
+    let root_idx: u64 = root.to_u64()
+    let slot_count: u64 = e.protos[root_idx].slots.to_u64()
+    let temp_count: u64 = e.protos[root_idx].temps.to_u64()
+    let r_base: u32 = e.proto_base[root_idx]
+    let r_len: u32 = e.proto_len[root_idx]
+    let env = e.heap.alloc_env(0u32, slot_count)?
+    let temps: Vec<Value> = Vec.filled<Value>(temp_count, Value.Undefined)
     let frame = Frame {
         proto: root,
         ip: 0u32,
+        code_base: r_base,
+        code_len: r_len,
         stack: Vec.new<Value>(),
         env: env,
         this: Value.Cell(e.globals),
@@ -1338,7 +1444,7 @@ fn Engine.resume_task(mut e: Engine, tid: u32, rejected: bool, value: Value) -> 
         .Some(task) => {
             let t: Task = task
             if rejected {
-                let handled: bool = handle_throw_task(mut t, value)
+                let handled: bool = handle_throw_task(mut e, mut t, value)
                 if !handled {
                     let pid: u32 = t.result_promise
                     if pid != 0u32 {
@@ -1437,11 +1543,12 @@ fn Engine.run_frames(mut e: Engine, mut task: Task) -> RunStop fails { Fault } {
             }
         }
         let fi: u64 = task.frames.len() - 1u64
-        let proto_idx: u32 = task.frames[fi].proto
         let ip: u32 = task.frames[fi].ip
-        let plen: u64 = e.protos[proto_idx.to_u64()].code.len()
-        let ins: Instr = if ip.to_u64() < plen {
-            e.protos[proto_idx.to_u64()].code[ip.to_u64()]
+        let c_base: u64 = task.frames[fi].code_base.to_u64()
+        let plen: u64 = task.frames[fi].code_len.to_u64()
+        let ipu: u64 = ip.to_u64()
+        let ins: Instr = if ipu < plen {
+            e.code[c_base + ipu]
         } else {
             Instr { op: OP_CONST_UNDEF }
         }
@@ -1450,7 +1557,7 @@ fn Engine.run_frames(mut e: Engine, mut task: Task) -> RunStop fails { Fault } {
             e.exec_step(mut task, ins)?
         } catch {
             JsThrow.Thrown(v) => {
-                if handle_throw_task(mut task, v) {
+                if handle_throw_task(mut e, mut task, v) {
                     StepResult.Continue
                 } else {
                     return RunStop { kind: 2u32, value: v }
@@ -1471,26 +1578,28 @@ fn Engine.run_frames(mut e: Engine, mut task: Task) -> RunStop fails { Fault } {
     RunStop { kind: 0u32, value: Value.Undefined }
 }
 
-fn Task.pop_args(mut task: Task, argc: u32) -> Vec<Value> {
+fn Engine.pop_args(mut e: Engine, mut task: Task, argc: u32) -> Vec<Value> {
     let fi: u64 = task.frames.len() - 1u64
-    let args: Vec<Value> = Vec.with_capacity<Value>(argc.to_u64())
+    let args: Vec<Value> = e.args_pool.pop() ?? Vec.new<Value>()
+    args.clear()
     let i = 0u32
     while i < argc {
-        let v: Value = task.frames[fi].stack.pop() ?? Value.Undefined
-        args.push(v)
+        args.push(Value.Undefined)
         i += 1u32
     }
-    // reverse in place
-    let l: u64 = 0u64
-    let r: u64 = argc.to_u64()
-    while l < r {
-        let tmp: Value = args[l]
-        args[l] = args[r - 1u64]
-        args[r - 1u64] = tmp
-        l += 1u64
-        r -= 1u64
+    let j = argc
+    while j > 0u32 {
+        j -= 1u32
+        args[j.to_u64()] = task.frames[fi].stack.pop() ?? Value.Undefined
     }
     args
+}
+
+/// Returns an argument buffer to the engine pool (contents are cleared on reuse).
+fn Engine.recycle_args(mut e: Engine, move args: Vec<Value>) {
+    if e.args_pool.len() < 64u64 {
+        e.args_pool.push(args)
+    }
 }
 
 fn arr_to_vec(e: Engine, arr_id: u32) -> Vec<Value> {
@@ -1504,7 +1613,7 @@ fn arr_to_vec(e: Engine, arr_id: u32) -> Vec<Value> {
     out
 }
 
-fn Engine.invoke_into(mut e: Engine, mut task: Task, callee: Value, this_val: Value, args: Vec<Value>) -> () fails { Fault, JsThrow } {
+fn Engine.invoke_into(mut e: Engine, mut task: Task, callee: Value, this_val: Value, move args: Vec<Value>) -> () fails { Fault, JsThrow } {
     let fi: u64 = task.frames.len() - 1u64
     match callee {
         .Cell(id) => {
@@ -1523,10 +1632,12 @@ fn Engine.invoke_into(mut e: Engine, mut task: Task, callee: Value, this_val: Va
                     }
                     let this_adj: Value = if is_nullish(this_val) { Value.Cell(e.globals) } else { this_val }
                     let fr = e.alloc_frame(f.fn_idx, f.env, this_adj, args, false, Value.Undefined, false)?
+                    e.recycle_args(move args)
                     task.frames.push(fr)
                 }
                 .Native(n) => {
                     let rv: Value = e.call_native(n.id, n.data, this_val, args)?
+                    e.recycle_args(move args)
                     task.frames[fi].stack.push(rv)
                 }
                 .Obj(_) => {
@@ -1547,7 +1658,7 @@ fn Engine.invoke_into(mut e: Engine, mut task: Task, callee: Value, this_val: Va
     }
 }
 
-fn Engine.construct_into(mut e: Engine, mut task: Task, callee: Value, args: Vec<Value>) -> () fails { Fault, JsThrow } {
+fn Engine.construct_into(mut e: Engine, mut task: Task, callee: Value, move args: Vec<Value>) -> () fails { Fault, JsThrow } {
     let fi: u64 = task.frames.len() - 1u64
     match callee {
         .Cell(id) => {
@@ -1555,6 +1666,7 @@ fn Engine.construct_into(mut e: Engine, mut task: Task, callee: Value, args: Vec
             match cell {
                 .Native(n) => {
                     let rv: Value = e.construct_native(n.id, n.data, args)?
+                    e.recycle_args(move args)
                     task.frames[fi].stack.push(rv)
                 }
                 .Func(f) => {
@@ -1562,6 +1674,7 @@ fn Engine.construct_into(mut e: Engine, mut task: Task, callee: Value, args: Vec
                     let obj = e.heap.alloc_obj(pid)?
                     let objv: Value = Value.Cell(obj)
                     let fr = e.alloc_frame(f.fn_idx, f.env, objv, args, true, objv, false)?
+                    e.recycle_args(move args)
                     task.frames.push(fr)
                 }
                 _ => {
@@ -1590,17 +1703,27 @@ fn Engine.call_value(mut e: Engine, callee: Value, this_val: Value, args: Vec<Va
                     }
                     let this_adj: Value = if is_nullish(this_val) { Value.Cell(e.globals) } else { this_val }
                     let fr = e.alloc_frame(f.fn_idx, f.env, this_adj, args, false, Value.Undefined, false)?
-                    let frames: Vec<Frame> = Vec.new<Frame>()
+                    let frames: Vec<Frame> = e.frame_vec_pool.pop() ?? Vec.new<Frame>()
+                    frames.clear()
                     frames.push(fr)
-                    let task = Task { frames: frames, result_promise: 0u32, is_root: false }
-                    let out = e.exec_task(move task)?
-                    match out {
-                        .Done(v) => v,
-                        .Rejected(v) => {
-                            fail .Thrown(v)
+                    let mut_task = Task { frames: frames, result_promise: 0u32, is_root: false }
+                    let stop: RunStop = e.run_frames(mut mut_task)?
+                    if stop.kind == 2u32 {
+                        let fvec: Vec<Frame> = mut_task.frames
+                        if e.frame_vec_pool.len() < 32u64 {
+                            e.frame_vec_pool.push(fvec)
                         }
-                        .Suspended => Value.Undefined,
+                        fail .Thrown(stop.value)
                     }
+                    if stop.kind == 1u32 {
+                        let _ = e.suspend_task(move mut_task, stop.value)?
+                        return Value.Undefined
+                    }
+                    let fvec2: Vec<Frame> = mut_task.frames
+                    if e.frame_vec_pool.len() < 32u64 {
+                        e.frame_vec_pool.push(fvec2)
+                    }
+                    stop.value
                 }
                 _ => {
                     let ev = e.make_error("TypeError", "value is not a function")?
@@ -1685,16 +1808,19 @@ pub fn Engine.eval_value(mut e: Engine, v: Value) -> str fails { Fault } {
 }
 
 
+@inline(always)
 fn Engine.push_val(e: Engine, mut task: Task, v: Value) -> () {
     let fi: u64 = task.frames.len() - 1u64
     task.frames[fi].stack.push(v)
 }
 
+@inline(always)
 fn Engine.pop_val(e: Engine, mut task: Task) -> Value {
     let fi: u64 = task.frames.len() - 1u64
     task.frames[fi].stack.pop() ?? Value.Undefined
 }
 
+@inline(always)
 fn Engine.peek_val(e: Engine, task: Task) -> Value {
     let fi: u64 = task.frames.len() - 1u64
     let n: u64 = task.frames[fi].stack.len()
@@ -1707,33 +1833,8 @@ fn Engine.peek_val(e: Engine, task: Task) -> Value {
 fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fails { Fault, JsThrow } {
     let op: u32 = ins.op
     let fi: u64 = task.frames.len() - 1u64
-    if op == OP_NOP {
-        return StepResult.Continue
-    }
     if op == OP_CONST_NUM {
         e.push_val(mut task, Value.Num(ins.num))
-        return StepResult.Continue
-    }
-    if op == OP_CONST_STR {
-        let v: Value = e.const_str(ins.a)?
-        e.push_val(mut task, v)
-        return StepResult.Continue
-    }
-    if op == OP_CONST_BOOL {
-        e.push_val(mut task, Value.Bool(ins.a != 0u32))
-        return StepResult.Continue
-    }
-    if op == OP_CONST_NULL {
-        e.push_val(mut task, Value.Null)
-        return StepResult.Continue
-    }
-    if op == OP_CONST_UNDEF {
-        e.push_val(mut task, Value.Undefined)
-        return StepResult.Continue
-    }
-    if op == OP_THIS {
-        let v: Value = task.frames[fi].this
-        e.push_val(mut task, v)
         return StepResult.Continue
     }
     if op == OP_LOAD_LOCAL || op == OP_STORE_LOCAL {
@@ -1747,18 +1848,158 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
         }
         return StepResult.Continue
     }
-    if op == OP_LOAD_GLOBAL {
-        let name: str = e.strings[ins.a.to_u64()].clone()
-        match e.heap.obj_get(e.globals, name) {
-            .Some(v) => e.push_val(mut task, v),
-            .None => e.push_val(mut task, Value.Undefined),
+    if op == OP_BINARY {
+        let b: Value = e.pop_val(mut task)
+        let a: Value = e.pop_val(mut task)
+        let rv: Value = e.binary_val(ins.a, a, b)?
+        e.push_val(mut task, rv)
+        return StepResult.Continue
+    }
+    if op == OP_GET_PROP {
+        let keyv: Value = e.pop_val(mut task)
+        let objv: Value = e.pop_val(mut task)
+        let key_id: u32 = e.key_id(keyv)?
+        let v: Value = e.get_prop_id(objv, key_id)?
+        e.push_val(mut task, v)
+        return StepResult.Continue
+    }
+    if op == OP_SET_PROP {
+        let val: Value = e.pop_val(mut task)
+        let keyv: Value = e.pop_val(mut task)
+        let objv: Value = e.pop_val(mut task)
+        let key_id: u32 = e.key_id(keyv)?
+        e.set_prop_id(objv, key_id, val)?
+        e.push_val(mut task, val)
+        return StepResult.Continue
+    }
+    if op == OP_GET_PROP_K {
+        let objv: Value = e.pop_val(mut task)
+        let kv: Value = e.const_str(ins.a)?
+        let key_id: u32 = match kv {
+            .Cell(kid) => kid,
+            _ => 0u32,
+        }
+        let v: Value = e.get_prop_id(objv, key_id)?
+        e.push_val(mut task, v)
+        return StepResult.Continue
+    }
+    if op == OP_SET_PROP_K {
+        let val: Value = e.pop_val(mut task)
+        let objv: Value = e.pop_val(mut task)
+        let kv: Value = e.const_str(ins.a)?
+        let key_id: u32 = match kv {
+            .Cell(kid) => kid,
+            _ => 0u32,
+        }
+        e.set_prop_id(objv, key_id, val)?
+        e.push_val(mut task, val)
+        return StepResult.Continue
+    }
+    if op == OP_GET_ELEM {
+        let keyv: Value = e.pop_val(mut task)
+        let objv: Value = e.pop_val(mut task)
+        match keyv {
+            .Num(n) => {
+                let arr_id: u32 = e.is_arr_id(objv)
+                if arr_id != 0u32 {
+                    let idx: i64 = num_to_int(n)
+                    if n == idx.to_f64() && idx >= 0i64 && idx <= 4294967295i64 {
+                        e.push_val(mut task, e.heap.arr_get(arr_id, idx.to_u32()))
+                        return StepResult.Continue
+                    }
+                }
+            }
+            _ => {}
+        }
+        let key_id: u32 = e.key_id(keyv)?
+        let v: Value = e.get_prop_id(objv, key_id)?
+        e.push_val(mut task, v)
+        return StepResult.Continue
+    }
+    if op == OP_SET_ELEM {
+        let val: Value = e.pop_val(mut task)
+        let keyv: Value = e.pop_val(mut task)
+        let objv: Value = e.pop_val(mut task)
+        match keyv {
+            .Num(n) => {
+                let arr_id: u32 = e.is_arr_id(objv)
+                if arr_id != 0u32 {
+                    let idx: i64 = num_to_int(n)
+                    if n == idx.to_f64() && idx >= 0i64 && idx <= 4294967295i64 {
+                        e.heap.arr_set(arr_id, idx.to_u32(), val)?
+                        e.push_val(mut task, val)
+                        return StepResult.Continue
+                    }
+                }
+            }
+            _ => {}
+        }
+        let key_id: u32 = e.key_id(keyv)?
+        e.set_prop_id(objv, key_id, val)?
+        e.push_val(mut task, val)
+        return StepResult.Continue
+    }
+    if op == OP_JUMP {
+        task.frames[fi].ip = ins.a
+        return StepResult.Continue
+    }
+    if op == OP_JIF_FALSE {
+        let v: Value = e.pop_val(mut task)
+        if !val_truthy(e, v) {
+            task.frames[fi].ip = ins.a
         }
         return StepResult.Continue
     }
-    if op == OP_STORE_GLOBAL {
-        let name: str = e.strings[ins.a.to_u64()].clone()
+    if op == OP_JIF_TRUE {
         let v: Value = e.pop_val(mut task)
-        e.heap.obj_set(e.globals, name, v)?
+        if val_truthy(e, v) {
+            task.frames[fi].ip = ins.a
+        }
+        return StepResult.Continue
+    }
+    if op == OP_CALL {
+        let args: Vec<Value> = e.pop_args(mut task, ins.a)
+        let callee: Value = e.pop_val(mut task)
+        let this_val: Value = e.pop_val(mut task)
+        e.invoke_into(mut task, callee, this_val, move args)?
+        return StepResult.Continue
+    }
+    if op == OP_CALL_SPREAD {
+        let arrv: Value = e.pop_val(mut task)
+        let callee: Value = e.pop_val(mut task)
+        let this_val: Value = e.pop_val(mut task)
+        let args: Vec<Value> = e.spread_args(arrv)?
+        e.invoke_into(mut task, callee, this_val, move args)?
+        return StepResult.Continue
+    }
+    if op == OP_RETURN {
+        let rv0: Value = e.pop_val(mut task)
+        let mut_rv: Value = rv0
+        let fr: Frame = task.frames.pop() ?? Frame {}
+        if fr.is_ctor {
+            match mut_rv {
+                .Cell(id) => match e.heap.cell(id) {
+                    .Obj(_) | .Arr(_) => {}
+                    _ => mut_rv = fr.ctor_this,
+                },
+                _ => mut_rv = fr.ctor_this,
+            }
+        }
+        if e.frame_pool.len() < 1024u64 {
+            e.frame_pool.push(fr)
+        }
+        if task.frames.len() == 0u64 {
+            return StepResult.Done(mut_rv)
+        }
+        e.push_val(mut task, mut_rv)
+        return StepResult.Continue
+    }
+    if op == OP_POP {
+        let _ = e.pop_val(mut task)
+        return StepResult.Continue
+    }
+    if op == OP_CONST_STR {
+        let v: Value = e.const_str(ins.a)?
         e.push_val(mut task, v)
         return StepResult.Continue
     }
@@ -1767,28 +2008,6 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
         let idx: u64 = ins.a.to_u64()
         let v: Value = if idx < n { task.frames[fi].args[idx] } else { Value.Undefined }
         e.push_val(mut task, v)
-        return StepResult.Continue
-    }
-    if op == OP_ARG_REST {
-        let arr = e.heap.alloc_arr()?
-        let n: u64 = task.frames[fi].args.len()
-        let i: u64 = ins.a.to_u64()
-        while i < n {
-            let v: Value = task.frames[fi].args[i]
-            e.heap.arr_push(arr, v)?
-            i += 1u64
-        }
-        e.push_val(mut task, Value.Cell(arr))
-        return StepResult.Continue
-    }
-    if op == OP_MAKE_CLOSURE {
-        let env: u32 = task.frames[fi].env
-        let cid = e.heap.alloc_cell(Cell.Func(FuncCell { fn_idx: ins.a, env: env }))?
-        e.push_val(mut task, Value.Cell(cid))
-        return StepResult.Continue
-    }
-    if op == OP_POP {
-        let _ = e.pop_val(mut task)
         return StepResult.Continue
     }
     if op == OP_DUP {
@@ -1815,6 +2034,15 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
         e.push_val(mut task, v)
         return StepResult.Continue
     }
+    if op == OP_ARRAY_PUSH {
+        let v: Value = e.pop_val(mut task)
+        let arrv: Value = e.peek_val(task)
+        match arrv {
+            .Cell(id) => e.heap.arr_push(id, v)?,
+            _ => {}
+        }
+        return StepResult.Continue
+    }
     if op == OP_NEW_ARRAY {
         let arr = e.heap.alloc_arr()?
         e.push_val(mut task, Value.Cell(arr))
@@ -1825,13 +2053,105 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
         e.push_val(mut task, Value.Cell(obj))
         return StepResult.Continue
     }
-    if op == OP_ARRAY_PUSH {
-        let v: Value = e.pop_val(mut task)
-        let arrv: Value = e.peek_val(task)
-        match arrv {
-            .Cell(id) => e.heap.arr_push(id, v)?,
+    if op == OP_OBJECT_SET {
+        let val: Value = e.pop_val(mut task)
+        let keyv: Value = e.pop_val(mut task)
+        let objv: Value = e.peek_val(task)
+        let key_id: u32 = e.key_id(keyv)?
+        match objv {
+            .Cell(id) => e.heap.obj_set_id(id, key_id, val)?,
             _ => {}
         }
+        return StepResult.Continue
+    }
+    if op == OP_MAKE_CLOSURE {
+        let env: u32 = task.frames[fi].env
+        let cid = e.heap.alloc_cell(Cell.Func(FuncCell { fn_idx: ins.a, env: env }))?
+        e.push_val(mut task, Value.Cell(cid))
+        return StepResult.Continue
+    }
+    if op == OP_CONST_BOOL {
+        e.push_val(mut task, Value.Bool(ins.a != 0u32))
+        return StepResult.Continue
+    }
+    if op == OP_CONST_UNDEF {
+        e.push_val(mut task, Value.Undefined)
+        return StepResult.Continue
+    }
+    if op == OP_CONST_NULL {
+        e.push_val(mut task, Value.Null)
+        return StepResult.Continue
+    }
+    if op == OP_THIS {
+        let v: Value = task.frames[fi].this
+        e.push_val(mut task, v)
+        return StepResult.Continue
+    }
+    if op == OP_LOAD_GLOBAL {
+        let kv: Value = e.const_str(ins.a)?
+        match kv {
+            .Cell(kid) => match e.heap.obj_get_id(e.globals, kid) {
+                .Some(v) => e.push_val(mut task, v),
+                .None => e.push_val(mut task, Value.Undefined),
+            },
+            _ => e.push_val(mut task, Value.Undefined),
+        }
+        return StepResult.Continue
+    }
+    if op == OP_UNARY {
+        let v: Value = e.pop_val(mut task)
+        let rv: Value = e.unary_val(ins.a, v)?
+        e.push_val(mut task, rv)
+        return StepResult.Continue
+    }
+    if op == OP_TYPEOF {
+        let v: Value = e.pop_val(mut task)
+        let tv: Value = e.str_val(e.typeof_val(v))?
+        e.push_val(mut task, tv)
+        return StepResult.Continue
+    }
+    if op == OP_STORE_GLOBAL {
+        let kv: Value = e.const_str(ins.a)?
+        let v: Value = e.pop_val(mut task)
+        match kv {
+            .Cell(kid) => e.heap.obj_set_id(e.globals, kid, v)?,
+            _ => {}
+        }
+        e.push_val(mut task, v)
+        return StepResult.Continue
+    }
+    if op == OP_JIF_NOT_UNDEF {
+        let v: Value = e.pop_val(mut task)
+        if !is_undef(v) {
+            task.frames[fi].ip = ins.a
+        }
+        return StepResult.Continue
+    }
+    if op == OP_JIF_UNDEF {
+        let v: Value = e.pop_val(mut task)
+        if is_undef(v) {
+            task.frames[fi].ip = ins.a
+        }
+        return StepResult.Continue
+    }
+    if op == OP_JIF_NULLISH {
+        let v: Value = e.pop_val(mut task)
+        if is_nullish(v) {
+            task.frames[fi].ip = ins.a
+        }
+        return StepResult.Continue
+    }
+    if op == OP_NEW {
+        let args: Vec<Value> = e.pop_args(mut task, ins.a)
+        let callee: Value = e.pop_val(mut task)
+        e.construct_into(mut task, callee, move args)?
+        return StepResult.Continue
+    }
+    if op == OP_NEW_SPREAD {
+        let arrv: Value = e.pop_val(mut task)
+        let callee: Value = e.pop_val(mut task)
+        let args: Vec<Value> = e.spread_args(arrv)?
+        e.construct_into(mut task, callee, move args)?
         return StepResult.Continue
     }
     if op == OP_ARRAY_SPREAD {
@@ -1841,17 +2161,6 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
             .Cell(id) => {
                 e.spread_into_arr(id, v)?
             }
-            _ => {}
-        }
-        return StepResult.Continue
-    }
-    if op == OP_OBJECT_SET {
-        let val: Value = e.pop_val(mut task)
-        let keyv: Value = e.pop_val(mut task)
-        let objv: Value = e.peek_val(task)
-        let key: str = e.to_key(keyv)?
-        match objv {
-            .Cell(id) => e.heap.obj_set(id, key, val)?,
             _ => {}
         }
         return StepResult.Continue
@@ -1874,16 +2183,17 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
     }
     if op == OP_DELETE_PROP {
         let keyv: Value = e.pop_val(mut task)
-        let key: str = e.to_key(keyv)?
+        let key_id: u32 = e.key_id(keyv)?
         let objv: Value = e.peek_val(task)
         match objv {
             .Cell(id) => {
                 // array element delete or object prop
                 match e.heap.cell(id) {
                     .Obj(_) => {
-                        e.heap.obj_delete(id, key)?
+                        e.heap.obj_delete_id(id, key_id)?
                     }
                     .Arr(_) => {
+                        let key: str = e.heap.str_of(key_id)
                         match parse_index(key) {
                             .Some(i) => e.heap.arr_set(id, i, Value.Undefined)?,
                             .None => {}
@@ -1899,12 +2209,13 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
     if op == OP_DELETE_ELEM {
         let keyv: Value = e.pop_val(mut task)
         let objv: Value = e.pop_val(mut task)
-        let key: str = e.to_key(keyv)?
+        let key_id: u32 = e.key_id(keyv)?
         let mut_ok: bool = true
         match objv {
             .Cell(id) => match e.heap.cell(id) {
-                .Obj(_) => e.heap.obj_delete(id, key)?,
+                .Obj(_) => e.heap.obj_delete_id(id, key_id)?,
                 .Arr(_) => {
+                    let key: str = e.heap.str_of(key_id)
                     match parse_index(key) {
                         .Some(i) => e.heap.arr_set(id, i, Value.Undefined)?,
                         .None => {}
@@ -1955,147 +2266,20 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
         e.push_val(mut task, Value.Cell(arr))
         return StepResult.Continue
     }
-    if op == OP_GET_PROP {
-        let keyv: Value = e.pop_val(mut task)
-        let objv: Value = e.pop_val(mut task)
-        let key: str = e.to_key(keyv)?
-        let v: Value = e.get_prop(objv, key)?
-        e.push_val(mut task, v)
+    if op == OP_NOP {
         return StepResult.Continue
     }
-    if op == OP_SET_PROP {
-        let val: Value = e.pop_val(mut task)
-        let keyv: Value = e.pop_val(mut task)
-        let objv: Value = e.pop_val(mut task)
-        let key: str = e.to_key(keyv)?
-        e.set_prop(objv, key, val)?
-        e.push_val(mut task, val)
-        return StepResult.Continue
-    }
-    if op == OP_GET_ELEM {
-        let keyv: Value = e.pop_val(mut task)
-        let objv: Value = e.pop_val(mut task)
-        let key: str = e.to_key(keyv)?
-        let v: Value = e.get_prop(objv, key)?
-        e.push_val(mut task, v)
-        return StepResult.Continue
-    }
-    if op == OP_SET_ELEM {
-        let val: Value = e.pop_val(mut task)
-        let keyv: Value = e.pop_val(mut task)
-        let objv: Value = e.pop_val(mut task)
-        let key: str = e.to_key(keyv)?
-        e.set_prop(objv, key, val)?
-        e.push_val(mut task, val)
-        return StepResult.Continue
-    }
-    if op == OP_TYPEOF {
-        let v: Value = e.pop_val(mut task)
-        let tv: Value = e.str_val(e.typeof_val(v))?
-        e.push_val(mut task, tv)
-        return StepResult.Continue
-    }
-    if op == OP_UNARY {
-        let v: Value = e.pop_val(mut task)
-        let rv: Value = e.unary_val(ins.a, v)?
-        e.push_val(mut task, rv)
-        return StepResult.Continue
-    }
-    if op == OP_BINARY {
-        let b: Value = e.pop_val(mut task)
-        let a: Value = e.pop_val(mut task)
-        let rv: Value = e.binary_val(ins.a, a, b)?
-        e.push_val(mut task, rv)
-        return StepResult.Continue
-    }
-    if op == OP_JUMP {
-        task.frames[fi].ip = ins.a
-        return StepResult.Continue
-    }
-    if op == OP_JIF_FALSE {
-        let v: Value = e.pop_val(mut task)
-        if !val_truthy(e, v) {
-            task.frames[fi].ip = ins.a
+    if op == OP_ARG_REST {
+        let arr = e.heap.alloc_arr()?
+        let n: u64 = task.frames[fi].args.len()
+        let i: u64 = ins.a.to_u64()
+        while i < n {
+            let v: Value = task.frames[fi].args[i]
+            e.heap.arr_push(arr, v)?
+            i += 1u64
         }
+        e.push_val(mut task, Value.Cell(arr))
         return StepResult.Continue
-    }
-    if op == OP_JIF_TRUE {
-        let v: Value = e.pop_val(mut task)
-        if val_truthy(e, v) {
-            task.frames[fi].ip = ins.a
-        }
-        return StepResult.Continue
-    }
-    if op == OP_JIF_NULLISH {
-        let v: Value = e.pop_val(mut task)
-        if is_nullish(v) {
-            task.frames[fi].ip = ins.a
-        }
-        return StepResult.Continue
-    }
-    if op == OP_JIF_UNDEF {
-        let v: Value = e.pop_val(mut task)
-        if is_undef(v) {
-            task.frames[fi].ip = ins.a
-        }
-        return StepResult.Continue
-    }
-    if op == OP_JIF_NOT_UNDEF {
-        let v: Value = e.pop_val(mut task)
-        if !is_undef(v) {
-            task.frames[fi].ip = ins.a
-        }
-        return StepResult.Continue
-    }
-    if op == OP_CALL {
-        let args: Vec<Value> = task.pop_args(ins.a)
-        let callee: Value = e.pop_val(mut task)
-        let this_val: Value = e.pop_val(mut task)
-        e.invoke_into(mut task, callee, this_val, args)?
-        return StepResult.Continue
-    }
-    if op == OP_CALL_SPREAD {
-        let arrv: Value = e.pop_val(mut task)
-        let callee: Value = e.pop_val(mut task)
-        let this_val: Value = e.pop_val(mut task)
-        let args: Vec<Value> = e.spread_args(arrv)?
-        e.invoke_into(mut task, callee, this_val, args)?
-        return StepResult.Continue
-    }
-    if op == OP_NEW {
-        let args: Vec<Value> = task.pop_args(ins.a)
-        let callee: Value = e.pop_val(mut task)
-        e.construct_into(mut task, callee, args)?
-        return StepResult.Continue
-    }
-    if op == OP_NEW_SPREAD {
-        let arrv: Value = e.pop_val(mut task)
-        let callee: Value = e.pop_val(mut task)
-        let args: Vec<Value> = e.spread_args(arrv)?
-        e.construct_into(mut task, callee, args)?
-        return StepResult.Continue
-    }
-    if op == OP_RETURN {
-        let rv: Value = e.pop_val(mut task)
-        let fr: Frame = task.frames.pop() ?? Frame {}
-        if fr.is_ctor {
-            match rv {
-                .Cell(id) => match e.heap.cell(id) {
-                    .Obj(_) | .Arr(_) => {}
-                    _ => rv = fr.ctor_this,
-                },
-                _ => rv = fr.ctor_this,
-            }
-        }
-        if task.frames.len() == 0u64 {
-            return StepResult.Done(rv)
-        }
-        e.push_val(mut task, rv)
-        return StepResult.Continue
-    }
-    if op == OP_AWAIT {
-        let v: Value = e.pop_val(mut task)
-        return StepResult.Await(v)
     }
     if op == OP_THROW {
         let v: Value = e.pop_val(mut task)
@@ -2109,6 +2293,10 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
     if op == OP_TRY_POP {
         let _ = task.frames[fi].handlers.pop() ?? TryHandler {}
         return StepResult.Continue
+    }
+    if op == OP_AWAIT {
+        let v: Value = e.pop_val(mut task)
+        return StepResult.Await(v)
     }
     if op == OP_ITER_INIT {
         let src: Value = e.pop_val(mut task)
@@ -2247,6 +2435,7 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
     return StepResult.Continue
 }
 
+@inline(always)
 fn Engine.walk_env(e: Engine, env: u32, depth: u32) -> u32 {
     let mut_cur: u32 = env
     let i = 0u32
@@ -2498,6 +2687,18 @@ fn Engine.typeof_val(mut e: Engine, v: Value) -> str {
 }
 
 fn Engine.unary_val(mut e: Engine, op: u32, v: Value) -> Value fails { Fault, JsThrow } {
+    match v {
+        .Num(x) => {
+            if op == U_NEG { return Value.Num(-x) }
+            if op == U_POS { return Value.Num(x) }
+            if op == U_BNOT { return Value.Num((~to_i32(x)).to_f64()) }
+            if op == U_NOT { return Value.Bool(x == 0.0 || x != x) }
+        }
+        .Bool(b) => {
+            if op == U_NOT { return Value.Bool(!b) }
+        }
+        _ => {}
+    }
     if op == U_NEG {
         let n: f64 = e.to_number(v)?
         return Value.Num(-n)
@@ -3442,7 +3643,7 @@ fn Engine.json_write(mut e: Engine, v0: Value, key: str, holder: Value, replacer
                             out.push(json_indent(space, depth + 1u32))
                         }
                         let child: Value = e.heap.arr_get(id, i)
-                        let ik: str = std.text.show(i.to_f64())
+                        let ik: str = format_num(i.to_f64())
                         let child_out: str = ""
                         let wrote: bool = e.json_write(child, ik, mut_v, replacer, mut child_out, mut active, space, depth + 1u32)?
                         if wrote { out.push(child_out) } else { out.push("null") }
@@ -3523,7 +3724,7 @@ fn Engine.json_revive(mut e: Engine, holder: Value, name: str, reviver: Value) -
                 let i = 0u32
                 while i < len {
                     let old: Value = e.heap.arr_get(id, i)
-                    let ik: str = std.text.show(i.to_f64())
+                    let ik: str = format_num(i.to_f64())
                     let nv: Value = e.json_revive(val, ik, reviver)?
                     if is_undef(nv) {
                         e.heap.arr_set(id, i, Value.Undefined)?
@@ -3807,8 +4008,9 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
         if e.is_callable(a1) {
             let n: u64 = mut_out.len()
             let j = 0u64
+            let fargs: Vec<Value> = Vec.new<Value>()
             while j < n {
-                let fargs: Vec<Value> = Vec.new<Value>()
+                fargs.clear()
                 fargs.push(mut_out[j])
                 fargs.push(Value.Num(j.to_f64()))
                 let nv: Value = e.call_value(a1, a2, fargs)?
@@ -4506,6 +4708,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                 }
                 let width: u64 = 1u64
                 let total: u64 = sn.to_u64()
+                let sargs: Vec<Value> = Vec.new<Value>()
                 while width < total {
                     let base: u64 = 0u64
                     while base < total {
@@ -4518,7 +4721,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                             let lv: Value = src_vals[li]
                             let rv: Value = src_vals[ri]
                             let cmp: f64 = if e.is_callable(a0) {
-                                let sargs: Vec<Value> = Vec.new<Value>()
+                                sargs.clear()
                                 sargs.push(lv)
                                 sargs.push(rv)
                                 let crv: Value = e.call_value(a0, Value.Undefined, sargs)?
@@ -4608,10 +4811,11 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
             }
             let targ: Value = a1
             let collected: Vec<Value> = Vec.new<Value>()
+            let cargs: Vec<Value> = Vec.new<Value>()
             let i7 = 0u32
             while i7 < len {
                 let el3: Value = e.heap.arr_get(arr, i7)
-                let cargs: Vec<Value> = Vec.new<Value>()
+                cargs.clear()
                 cargs.push(el3)
                 cargs.push(Value.Num(i7.to_f64()))
                 cargs.push(Value.Cell(arr))
@@ -4663,6 +4867,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                 fail .Thrown(ev3)
             }
             let mut_acc: Value = a1
+            let cargs2: Vec<Value> = Vec.new<Value>()
             if id == N_ARR_REDUCE {
                 let mut_i: i64 = 0i64
                 if !has_init {
@@ -4671,7 +4876,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                 }
                 while mut_i < len.to_i64() {
                     let el4: Value = e.heap.arr_get(arr, mut_i.to_u32())
-                    let cargs2: Vec<Value> = Vec.new<Value>()
+                    cargs2.clear()
                     cargs2.push(mut_acc)
                     cargs2.push(el4)
                     cargs2.push(Value.Num(mut_i.to_f64()))
@@ -4687,12 +4892,12 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                 }
                 while mut_j >= 0i64 {
                     let el5: Value = e.heap.arr_get(arr, mut_j.to_u32())
-                    let cargs3: Vec<Value> = Vec.new<Value>()
-                    cargs3.push(mut_acc)
-                    cargs3.push(el5)
-                    cargs3.push(Value.Num(mut_j.to_f64()))
-                    cargs3.push(Value.Cell(arr))
-                    mut_acc = e.call_value(a0, Value.Undefined, cargs3)?
+                    cargs2.clear()
+                    cargs2.push(mut_acc)
+                    cargs2.push(el5)
+                    cargs2.push(Value.Num(mut_j.to_f64()))
+                    cargs2.push(Value.Cell(arr))
+                    mut_acc = e.call_value(a0, Value.Undefined, cargs2)?
                     mut_j -= 1i64
                 }
             }
@@ -5193,6 +5398,132 @@ fn Engine.obj_lookup(mut e: Engine, id: u32, key: str) -> Value fails { Fault, J
         }
     }
     Value.Undefined
+}
+
+fn Engine.obj_lookup_id(mut e: Engine, id: u32, key_id: u32) -> Value fails { Fault, JsThrow } {
+    if e.proxies.len() > 0u64 {
+        let key: str = e.heap.str_of(key_id)
+        return e.obj_lookup(id, key)?
+    }
+    let mut_cur: u32 = id
+    let depth = 0u32
+    while mut_cur != 0u32 && depth < 64u32 {
+        match e.heap.obj_get_id(mut_cur, key_id) {
+            .Some(v) => return v,
+            .None => {}
+        }
+        match e.heap.cell(mut_cur) {
+            .Obj(o) => {
+                mut_cur = o.proto
+            }
+            _ => {
+                mut_cur = 0u32
+            }
+        }
+        depth += 1u32
+    }
+    Value.Undefined
+}
+
+@inline(always)
+fn Engine.is_arr_id(e: Engine, v: Value) -> u32 {
+    match v {
+        .Cell(id) => match e.heap.cell(id) {
+            .Arr(_) => id,
+            _ => 0u32,
+        },
+        _ => 0u32,
+    }
+}
+
+fn Engine.get_prop_id(mut e: Engine, obj: Value, key_id: u32) -> Value fails { Fault, JsThrow } {
+    match obj {
+        .Cell(id) => match e.heap.cell(id) {
+            .Obj(_) => {
+                if e.proxies.len() == 0u64 {
+                    let v: Value = e.obj_lookup_id(id, key_id)?
+                    match v {
+                        .Undefined => {
+                            if key_id == e.k_hasown || key_id == e.k_tostring || key_id == e.k_valueof {
+                                let key: str = e.heap.str_of(key_id)
+                                return e.object_method(key)?
+                            }
+                            return Value.Undefined
+                        }
+                        _ => return v,
+                    }
+                }
+            }
+            .Arr(_) => {
+                if key_id == e.k_length {
+                    return Value.Num(e.heap.arr_len(id).to_f64())
+                }
+                match e.arr_method_cache.lookup(key_id) {
+                    .Some(cached) => return cached,
+                    .None => {
+                        let key: str = e.heap.str_of(key_id)
+                        match parse_index(key.clone()) {
+                            .Some(i) => return e.heap.arr_get(id, i),
+                            .None => {}
+                        }
+                        let m: Value = e.array_method(key.clone())?
+                        let res: Value = match m {
+                            .Undefined => e.object_method(key)?,
+                            _ => m,
+                        }
+                        e.arr_method_cache.insert(key_id, res)
+                        return res
+                    }
+                }
+            }
+            .Str(_) => {
+                if key_id == e.k_length {
+                    let s: str = e.heap.str_of(id)
+                    return Value.Num(utf8_char_count(s).to_f64())
+                }
+                match e.str_method_cache.lookup(key_id) {
+                    .Some(cached) => return cached,
+                    .None => {
+                        let key: str = e.heap.str_of(key_id)
+                        let s: str = e.heap.str_of(id)
+                        match parse_index(key.clone()) {
+                            .Some(i) => {
+                                if i.to_u64() < utf8_char_count(s) {
+                                    return e.str_val(utf8_char_at(s, i.to_u64()))?
+                                }
+                                return Value.Undefined
+                            }
+                            .None => {}
+                        }
+                        let m: Value = e.string_method(key)?
+                        e.str_method_cache.insert(key_id, m)
+                        return m
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    let key2: str = e.heap.str_of(key_id)
+    return e.get_prop(obj, key2)?
+}
+
+fn Engine.set_prop_id(mut e: Engine, obj: Value, key_id: u32, val: Value) -> () fails { Fault, JsThrow } {
+    match obj {
+        .Cell(id) => match e.heap.cell(id) {
+            .Obj(_) => {
+                if e.proxies.len() == 0u64 {
+                    e.heap.obj_set_id(id, key_id, val)?
+                    return
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    let key: str = e.heap.str_of(key_id)
+    e.set_prop(obj, key, val)?
 }
 
 fn Engine.get_prop(mut e: Engine, obj: Value, key: str) -> Value fails { Fault, JsThrow } {
@@ -5723,6 +6054,45 @@ fn Engine.instanceof_val(mut e: Engine, left: Value, right: Value) -> bool fails
 }
 
 fn Engine.binary_val(mut e: Engine, op: u32, a: Value, b: Value) -> Value fails { Fault, JsThrow } {
+    // Numeric fast paths: most bytecode arithmetic sees two `.Num` values.
+    match a {
+        .Num(x) => match b {
+            .Num(y) => {
+                if op == B_ADD { return Value.Num(x + y) }
+                if op == B_SUB { return Value.Num(x - y) }
+                if op == B_MUL { return Value.Num(x * y) }
+                if op == B_DIV { return Value.Num(x / y) }
+                if op == B_MOD { return Value.Num(x % y) }
+                if op == B_BAND { return Value.Num((to_i32(x) & to_i32(y)).to_f64()) }
+                if op == B_BOR { return Value.Num((to_i32(x) | to_i32(y)).to_f64()) }
+                if op == B_BXOR { return Value.Num((to_i32(x) ^ to_i32(y)).to_f64()) }
+                if op == B_SHL {
+                    let sh: i64 = to_u32(y) & 31i64
+                    let r: i64 = to_i32(x) << sh
+                    return Value.Num(to_i32(r.to_f64()).to_f64())
+                }
+                if op == B_SHR {
+                    let sh: i64 = to_u32(y) & 31i64
+                    return Value.Num((to_i32(x) >> sh).to_f64())
+                }
+                if op == B_USHR {
+                    let sh: i64 = to_u32(y) & 31i64
+                    let u: i64 = to_u32(x)
+                    return Value.Num((u >> sh).to_f64())
+                }
+                if op == B_LT { return Value.Bool(x < y) }
+                if op == B_GT { return Value.Bool(x > y) }
+                if op == B_LE { return Value.Bool(x <= y) }
+                if op == B_GE { return Value.Bool(x >= y) }
+                if op == B_SEQ { return Value.Bool(x == y) }
+                if op == B_SNE { return Value.Bool(x != y) }
+                if op == B_EQ { return Value.Bool(x == y) }
+                if op == B_NE { return Value.Bool(x != y) }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
     if op == B_ADD {
         if is_str_val(e, a) || is_str_val(e, b) {
             let sa: str = e.to_string_val(a)?

@@ -6,7 +6,9 @@ it directly through the public `crimsonjs` package API.
 
 Status: v0.1 implemented in `plugins/crimsonjs` (arena heap, lexer, parser, bytecode compiler,
 stack VM, Promises/microtasks, host requests and builtins). The subset is intentionally smaller
-than full ECMAScript; Tier B/C items in this document remain future work.
+than full ECMAScript; Tier B/C items in this document remain future work. Regression and
+property tests live in `engine_tests.blood` and `pbt_tests.blood`; release baseline and
+post-optimization numbers are recorded in `BENCHMARKS.md`.
 
 ## 1. Language subset
 

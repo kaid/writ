@@ -188,18 +188,20 @@ test "file session persists per-session model and effort prefs" {
         let cfg = SessionConfig { path: "/data/pref.jsonl", id: "pref" }
         provide { FileSession(cfg) } {
             let empty = writ.core.SessionPrefs.load()
-            assert empty.model == "" && empty.effort == ""
-            writ.core.SessionPrefs.save("deepseek-v4.1-flash", "high")
+            assert empty.provider == "" && empty.model == "" && empty.effort == ""
+            writ.core.SessionPrefs.save("vercel", "deepseek-v4.1-flash", "high")
             let got = writ.core.SessionPrefs.load()
+            assert got.provider == "vercel"
             assert got.model == "deepseek-v4.1-flash"
             assert got.effort == "high"
         }
         let raw = std.sys.Fs.read_text("/data/pref.jsonl.state.json")?
         assert raw.contains("deepseek-v4.1-flash")
+        assert raw.contains("\"provider\":\"vercel\"")
         let cfg2 = SessionConfig { path: "", id: "memory" }
         provide { FileSession(cfg2) } {
-            writ.core.SessionPrefs.save("ignored", "low")
-            assert writ.core.SessionPrefs.load().model == ""
+            writ.core.SessionPrefs.save("opencode", "ignored", "low")
+            assert writ.core.SessionPrefs.load().provider == "" && writ.core.SessionPrefs.load().model == ""
         }
     }
 }

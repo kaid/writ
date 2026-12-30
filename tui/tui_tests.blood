@@ -81,7 +81,7 @@ test "typing and Enter submits a job and appends the user entry" {
         .ListEfforts => false,
         .SetEffort { .. } => false,
         .CycleEffort => false,
-        .SetApprovalMode { .. } => false, .Rewind { .. } => false,
+        .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false,
     }
     assert got
 }
@@ -246,6 +246,7 @@ test "worker task runs the core loop and reports through the ui channel" {
             .JobsLoaded { .. } => false,
             .SessionsLoaded { .. } => false,
             .ModelsLoaded { .. } => false,
+            .ProvidersLoaded { .. } => false,
             .JobFinished { .. } => false,
             .EffortsLoaded { .. } => false,
             .EffortChanged { .. } => false,
@@ -357,10 +358,10 @@ test "slash commands handle help, model, unknown, clear and quit" {
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     assert queued.len() == 4u64
-    let models = match queued[0] { .ListModels => true, .Ask { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false }
-    let path_ask = match queued[1] { .Ask { text, .. } => text == "/tmp/hello.txt里是什么？", .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false }
-    let hello_ask = match queued[2] { .Ask { text, .. } => text == "hello", .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false }
-    let has_reset = match queued[3] { .Reset => true, .Ask { .. } => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false }
+    let models = match queued[0] { .ListModels => true, .Ask { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let path_ask = match queued[1] { .Ask { text, .. } => text == "/tmp/hello.txt里是什么？", .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let hello_ask = match queued[2] { .Ask { text, .. } => text == "hello", .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let has_reset = match queued[3] { .Reset => true, .Ask { .. } => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
     assert models && path_ask && hello_ask && has_reset
 }
 
@@ -440,7 +441,7 @@ test "/model with arguments queues a switch and ModelChanged updates the header"
         .ListEfforts => false,
         .SetEffort { .. } => false,
         .CycleEffort => false,
-        .SetApprovalMode { .. } => false, .Rewind { .. } => false,
+        .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false,
     }
     assert spec_ok
     assert on_ui(mut state, UiMsg.ModelChanged { model: "deepseek-v4.1-flash · high", message: "model set to deepseek-v4.1-flash · high" }) is .Redraw
@@ -1785,4 +1786,75 @@ test "model usage shows cache hit rate in the status row" {
     assert state.cache_hit_percent is .None
     std.sync.Sink.release(move sink)
     std.sync.Channel.release(jobs)
+}
+
+test "provider panel switches active provider and /model accepts provider/model" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", model: "opencode/iceman-contributor-free · high", input: tui.TextInputState.multiline() }
+    state.input.set_text("/provider")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .Providers
+    assert state.status == "loading providers..."
+    assert on_ui(mut state, UiMsg.ProvidersLoaded { providers: ["opencode", "vercel"] }) is .Redraw
+    assert state.panel_items.len() == 2u64
+    assert state.panel_items[0].value == "opencode"
+    assert state.panel_items[0].label.contains("current")
+    assert state.panel_items[1].value == "vercel"
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("providers")
+    assert app.contains("opencode")
+    assert app.contains("vercel")
+    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
+    assert state.panel_cursor == 1u64
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .None
+    assert state.status == "switching provider..."
+    // /model accepts explicit provider-qualified specs and the panel emits them.
+    state.input.set_text("/model vercel/deepseek/deepseek-v4.1-flash high")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.status == "switching model..."
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 3u64
+    let p0 = match queued[0] { .ListProviders => true, _ => false }
+    let p1 = match queued[1] { .SetProvider { provider } => provider == "vercel", _ => false }
+    let p2 = match queued[2] { .SetModel { spec } => spec == "vercel/deepseek/deepseek-v4.1-flash high", _ => false }
+    assert p0 && p1 && p2
+}
+
+test "model panel shows provider-qualified choices and marks the active route" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", model: "vercel/deepseek/deepseek-v4.1-flash · high", input: tui.TextInputState.multiline() }
+    state.input.set_text("/model")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert on_ui(mut state, UiMsg.ModelsLoaded { choices: [
+        writ.core.ModelChoice { provider: "opencode", model: "iceman-contributor-free", label: "free" },
+        writ.core.ModelChoice { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
+    ] }) is .Redraw
+    assert state.panel_items.len() == 2u64
+    assert state.panel_items[0].value == "opencode/iceman-contributor-free"
+    assert state.panel_items[0].label == "opencode · free"
+    assert state.panel_items[1].value == "vercel/deepseek/deepseek-v4.1-flash"
+    assert state.panel_items[1].label.contains("vercel · DeepSeek V4.1 Flash")
+    assert state.panel_items[1].label.contains("current")
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "auto profile builds every provider route with credentials" {
+    let oc = writ.opencode.OpenCodeConfig { api_key: "oc-key", model: "oc-model", effort: "low" }
+    let vx = writ.vercel.VercelConfig { api_key: "vx-key", model: "vx/model", effort: "high" }
+    let both = build_provider_routes(true, true, oc, vx)
+    assert both.len() == 2u64
+    assert both[0].id == "opencode"
+    assert both[1].id == "vercel"
+    assert both[1].config.model == "vx/model"
+    let only_vx = build_provider_routes(false, true, oc, vx)
+    assert only_vx.len() == 1u64
+    assert only_vx[0].id == "vercel"
+    let none = build_provider_routes(false, false, oc, vx)
+    assert none.len() == 0u64
 }

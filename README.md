@@ -35,18 +35,20 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 
 | Seam | Default / current layer | Purpose |
 |---|---|---|
-| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel` (both over `writ.openai`) | complete/stream and switch models at runtime |
+| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel`, `writ.openai.MultiOpenAiModel` (composite over provider routes) | complete/stream and switch provider/model at runtime |
 | `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls |
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
 | `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
 | `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
 
-TUI startup picks the OpenCode model layer when its credential is reachable, then the Vercel AI
-Gateway layer when `AI_GATEWAY_API_KEY` / `WRIT_VERCEL_*` / pi auth is available, and otherwise
-falls back to `EchoModel` so the TUI still runs offline. `profile.model` can force `opencode`,
-`vercel` (alias `vercel-ai-gateway`) or `echo`. Tools are always the built-in layer in the current
-composition.
+TUI startup activates **every** provider whose credential is reachable: OpenCode when its
+credential is available and Vercel AI Gateway when `AI_GATEWAY_API_KEY` / `WRIT_VERCEL_*` / pi
+auth is available. Both are composed into one `writ.openai.MultiOpenAiModel` layer (one engine per
+provider route) so `/model` can switch between them at runtime; when neither credential exists it
+falls back to `EchoModel` so the TUI still runs offline. `profile.model` can force a single route
+with `opencode`, `vercel` (alias `vercel-ai-gateway`) or `echo`; the default `auto` activates all
+credential-backed routes. Tools are always the built-in layer in the current composition.
 
 Today's wiring is static (Blood compiles trusted plugins into the binary). The manifest host is
 the contract for composition and validation; a future CLI/profile loader can use it to select
@@ -146,11 +148,14 @@ Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens`, `
 `models`, `efforts` (all optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
 switches the active model at runtime (provider layer holds the config in a shared mutex;
 `ModelSwitch.current()` drives the header and `/model` output). `ModelSwitch` also exposes
-`choices()` (unique models), `current_model()`, `select_model()`, `current_effort()`,
-`select_effort()` and `efforts()` for the separate model and effort panels / `Ctrl-T`.
-The selected model and effort are saved per session in `<session>.jsonl.state.json` whenever they
-change (also copied on branch/rewind and initialized on `/new`), and restored automatically when
-that session is resumed or when writ restarts into it.
+`choices()` (unique models, each tagged with its provider), `current_provider()`, `providers()`,
+`select_provider()`, `current_model()`, `select_model()`, `current_effort()`, `select_effort()` and
+`efforts()` for `/provider`, `/model` and `Ctrl-T`. Provider-qualified specs such as
+`/model vercel/deepseek/deepseek-v4.1-flash high` switch both provider and model; a bare model id
+applies to the active provider. The selected provider, model and effort are saved per session in
+`<session>.jsonl.state.json` whenever they change (also copied on branch/rewind and initialized on
+`/new`), and restored automatically when that session is resumed or when writ restarts into it.
+Legacy state files without `provider` restore against the active provider.
 
 ### Reasoning effort levels and model profiles
 
@@ -230,6 +235,38 @@ catalog is cached at `~/.cache/writ/vercel-models.json` (`WRIT_VERCEL_MODELS_CAC
 discovery fails, it falls back to built-in DeepSeek/GLM choices. Use `WRIT_VERCEL_*` to avoid
 sharing OpenCode's `WRIT_MODEL_BASE_URL`/`WRIT_MODELS` overrides when both providers are
 configured.
+
+## Multi-provider activation
+
+The TUI uses `writ.openai.MultiOpenAiModel` (`plugins/openai/multi.blood`) whenever at least one
+credential-backed provider is available. Each `ProviderRoute` carries an id (`opencode`,
+`vercel`), display name and its own `OpenAiConfig`/engine, so providers keep independent model,
+effort, catalog cache, context-window and output-reserve state.
+
+- `profile.model = "auto"` (default) activates **all** routes with usable credentials. Explicit
+  `opencode` / `vercel` profiles activate just that route; `echo` stays offline.
+- `ModelSwitch.current()` reports `provider/model · effort` (e.g.
+  `opencode/iceman-contributor-free · high` or `vercel/deepseek/deepseek-v4.1-flash · high`).
+  `ModelSwitch.choices()` and `refresh_choices()` aggregate every active provider and annotate
+  each `ModelChoice` with `provider`.
+- Selection parsing matches known provider ids longest-first before the `/`, so model ids that
+  contain `/` (Vercel gateway ids) remain intact; `vercel-ai-gateway` is accepted as an alias for
+  `vercel` in `/provider` and `/model`. `/provider <id>` switches route while keeping that
+  provider's own selected model/effort; `/model` without a provider prefix targets the active
+  provider.
+- TUI interaction: `/provider` opens a small panel listing active routes with the current one
+  marked; `/model` opens the usual model panel with provider-qualified values (`provider/model`)
+  and labels (`opencode · <label>`), so picking an entry switches provider when needed. The
+  header/status row shows the provider-qualified label, and `/model <provider>/<id> [effort]`,
+  `/provider <id>`, `/provider` all persist the selection to the session state file.
+- Provider-specific effort rules, context window and output reserve are applied when the active
+  provider changes, so compaction budgets follow the selected route.
+- Provider-private replay state is route-scoped: `ModelReply.provider` is stored on each
+  assistant `Message.provider`, and `writ.openai` only sends an assistant message's
+  `reasoning` back as `reasoning_content` when the target engine's provider id matches. Switching
+  `/provider` or `/model` to another route drops the old route's reasoning replay (the text stays
+  in session history and the TUI thinking block); legacy messages with no provider stamp are
+  treated as unattributed and are not replayed to a configured route.
 
 ## Built-in tools
 
@@ -420,6 +457,10 @@ channel, so model and tool calls do not block rendering.
   it in the same input burst, and on Kitty-capable terminals an Enter/newline event without a
   physical `us_key` identity is treated as a line break rather than submit, so voice input
   methods that emit a newline/Enter between phrases no longer submit the previous phrase.
+- **Multi-provider selection**: the header shows `provider/model · effort`; `/provider` opens the
+  active-route picker (current route marked), while `/model` lists provider-qualified choices and
+  `/model <provider>/<id> [effort]` switches directly. Session state records provider + model +
+  effort and restores it on resume/restart.
 - **Scrolling**: the transcript follows the newest entry; `PgUp` / `PgDn` scroll manually.
 - **Streaming**: assistant text appears as `● writ (writing)` while deltas arrive; each model
   step emits `AssistantEnd` so a streamed block closes before its tool cards appear, and the
@@ -431,11 +472,13 @@ channel, so model and tool calls do not block rendering.
 - **Thinking / reasoning**: provider `reasoning_content` deltas accumulate into a
   `▸ thinking (N chars) — click to show` block above the assistant text; clicking it toggles
   `▾ thinking ... click to hide` and shows the full reasoning in faint text. Reasoning is
-  persisted on assistant `Message.reasoning` in the session and replayed as
-  `reasoning_content` on subsequent provider requests (Pi/OPPI-style), so long tool loops keep
-  their plan across steps and resumes. Resumed sessions restore the collapsed thinking block
-  from history; compaction transcripts include reasoning (clipped per message) so summaries do
-  not lose the rationale behind earlier steps.
+  persisted on assistant `Message.reasoning` together with the producing provider route
+  (`Message.provider`), and replayed as `reasoning_content` **only to the same provider route**
+  (Pi/OPPI-style within a route; switching providers or legacy unattributed messages drops the
+  replay state before dispatch), so long tool loops keep their plan across steps and resumes
+  without leaking one provider's private replay text to another. Resumed sessions restore the
+  collapsed thinking block from history; compaction transcripts include reasoning (clipped per
+  message) so summaries do not lose the rationale behind earlier steps.
 - **Tool cards**: every tool call is a raised card with a running/done/failed marker and its
   output (display-capped at 3000 chars); `ToolEnd` updates the same card in place. The card
   header shows the actual call: `bash` displays its full command (wrapped if long/multiline),

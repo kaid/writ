@@ -243,6 +243,7 @@ pub fn engine_config(cfg: VercelConfig) -> writ.openai.OpenAiConfig {
         model_require_tool_use: true,
         fallback_models: fallback_models(),
         effort_rules: cfg.effort_rules.clone(),
+        provider_id: "vercel",
     }
 }
 
@@ -271,12 +272,24 @@ pub layer VercelModel(move cfg: VercelConfig): writ.core.Model, writ.core.ModelS
         writ.openai.current(engine)
     }
 
+    fn current_provider() -> str {
+        "vercel"
+    }
+
     fn current_model() -> str {
         writ.openai.current_model(engine)
     }
 
     fn select(spec: str) -> bool {
         writ.openai.select(engine, spec)
+    }
+
+    fn select_provider(provider: str) -> bool {
+        provider == "vercel" || provider == "vercel-ai-gateway"
+    }
+
+    fn providers() -> Vec<str> {
+        ["vercel"]
     }
 
     fn choices() -> Vec<writ.core.ModelChoice> {

@@ -1613,6 +1613,27 @@ fn Compiler.compile_expr(mut c: Compiler, eid: u32) {
         return
     }
     if k == NK_UNARY {
+        if e.a == U_DELETE {
+            let t = c.node(e.b)
+            if t.kind == NK_MEMBER {
+                c.compile_expr(t.a)
+                let nm = c.src_text(t.b, t.c)
+                let kidx = c.intern(nm)
+                c.emit(IA(OP_CONST_STR, kidx))
+                c.emit(I0(OP_DELETE_ELEM))
+                return
+            }
+            if t.kind == NK_INDEX {
+                c.compile_expr(t.a)
+                c.compile_expr(t.b)
+                c.emit(I0(OP_DELETE_ELEM))
+                return
+            }
+            c.compile_expr(e.b)
+            c.emit(I0(OP_POP))
+            c.emit(IA(OP_CONST_BOOL, 1u32))
+            return
+        }
         c.compile_expr(e.b)
         c.emit(IA(OP_UNARY, e.a))
         return
@@ -1782,8 +1803,7 @@ fn Compiler.compile_chain(mut c: Compiler, eid: u32) {
                 c.emit(I0(OP_DUP))
                 let nm = c.src_text(n.b, n.c)
                 let idx = c.intern(nm)
-                c.emit(IA(OP_CONST_STR, idx))
-                c.emit(I0(OP_GET_PROP))
+                c.emit(IA(OP_GET_PROP_K, idx))
                 if (call.c & OPTIONAL) != 0u32 {
                     c.emit(I0(OP_DUP))
                     let jnull2 = c.pc()
@@ -1812,8 +1832,7 @@ fn Compiler.compile_chain(mut c: Compiler, eid: u32) {
             }
             let nm = c.src_text(n.b, n.c)
             let idx = c.intern(nm)
-            c.emit(IA(OP_CONST_STR, idx))
-            c.emit(I0(OP_GET_PROP))
+            c.emit(IA(OP_GET_PROP_K, idx))
             i -= 1i64
             continue
         }
@@ -1922,8 +1941,7 @@ fn Compiler.compile_member(mut c: Compiler, e: Node) {
         c.emit(IA(OP_JIF_NULLISH, 0u32))
         let nm = c.src_text(e.b, e.c)
         let idx = c.intern(nm)
-        c.emit(IA(OP_CONST_STR, idx))
-        c.emit(I0(OP_GET_PROP))
+        c.emit(IA(OP_GET_PROP_K, idx))
         let jend = c.pc()
         c.emit(IA(OP_JUMP, 0u32))
         let null_pc = c.pc()
@@ -1936,8 +1954,7 @@ fn Compiler.compile_member(mut c: Compiler, e: Node) {
     }
     let nm = c.src_text(e.b, e.c)
     let idx = c.intern(nm)
-    c.emit(IA(OP_CONST_STR, idx))
-    c.emit(I0(OP_GET_PROP))
+    c.emit(IA(OP_GET_PROP_K, idx))
 }
 
 fn Compiler.compile_index(mut c: Compiler, e: Node) {
@@ -2004,8 +2021,7 @@ fn Compiler.compile_call(mut c: Compiler, e: Node) {
         c.emit(I0(OP_DUP))
         let nm = c.src_text(callee.b, callee.c)
         let idx = c.intern(nm)
-        c.emit(IA(OP_CONST_STR, idx))
-        c.emit(I0(OP_GET_PROP))
+        c.emit(IA(OP_GET_PROP_K, idx))
         // stack: this, fn
         if optional_call {
             c.emit(I0(OP_DUP))
@@ -2149,12 +2165,129 @@ fn assign_bin(op: u32) -> u32 {
     255u32
 }
 
+/// Assign the value on top of the stack to a destructuring target, consuming it.
+fn Compiler.assign_destructure(mut c: Compiler, target_id: u32) {
+    let t = c.node(target_id)
+    if t.kind == NK_ARRAY {
+        let items = c.list_items(t.a)
+        let index = 0u64
+        let i = 0u64
+        while i < items.len() {
+            let it = c.node(items[i])
+            if it.kind == NK_SPREAD {
+                c.emit(I0(OP_DUP))
+                c.emit(INum(index.to_f64()))
+                c.emit(I0(OP_REST_FROM))
+                c.assign_value(it.a)
+                break
+            }
+            c.emit(I0(OP_DUP))
+            c.emit(INum(index.to_f64()))
+            c.emit(I0(OP_GET_ELEM))
+            c.assign_value(items[i])
+            index += 1u64
+            i += 1u64
+        }
+        c.emit(I0(OP_POP))
+        return
+    }
+    if t.kind == NK_OBJECT {
+        let items = c.list_items(t.a)
+        let seen: Vec<str> = Vec.new<str>()
+        let i = 0u64
+        while i < items.len() {
+            let it = c.node(items[i])
+            if it.kind == NK_SPREAD {
+                c.emit(I0(OP_DUP))
+                c.emit(I0(OP_CLONE_OBJ))
+                let si = 0u64
+                while si < seen.len() {
+                    let kidx = c.intern(seen[si].clone())
+                    c.emit(I0(OP_DUP))
+                    c.emit(IA(OP_CONST_STR, kidx))
+                    c.emit(I0(OP_DELETE_PROP))
+                    si += 1u64
+                }
+                c.assign_value(it.a)
+                i += 1u64
+                continue
+            }
+            if it.kind == NK_PROP {
+                c.emit(I0(OP_DUP))
+                if it.d == 2u32 {
+                    c.compile_expr(it.a)
+                    c.emit(I0(OP_GET_ELEM))
+                } else {
+                    let key: str = if it.d == 1u32 {
+                        c.pool_text(it.a, it.b)
+                    } else {
+                        c.src_text(it.a, it.b)
+                    }
+                    let kidx = c.intern(key.clone())
+                    c.emit(IA(OP_CONST_STR, kidx))
+                    c.emit(I0(OP_GET_PROP))
+                    seen.push(key)
+                }
+                c.assign_value(it.c)
+            }
+            i += 1u64
+        }
+        c.emit(I0(OP_POP))
+        return
+    }
+    c.assign_value(target_id)
+}
+
+/// Assign the value on top of the stack to an assignment target expression.
+fn Compiler.assign_value(mut c: Compiler, target_id: u32) {
+    let t = c.node(target_id)
+    if t.kind == NK_ARRAY || t.kind == NK_OBJECT {
+        c.assign_destructure(target_id)
+        return
+    }
+    if t.kind == NK_IDENT {
+        let nm = c.src_text(t.a, t.b)
+        c.emit_store_name(nm)
+        c.emit(I0(OP_POP))
+        return
+    }
+    if t.kind == NK_MEMBER {
+        let tmp: u32 = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, tmp))
+        c.compile_expr(t.a)
+        let nm = c.src_text(t.b, t.c)
+        let kidx = c.intern(nm)
+        c.emit(IA(OP_CONST_STR, kidx))
+        c.emit(IA(OP_TEMP_GET, tmp))
+        c.emit(I0(OP_SET_PROP))
+        c.emit(I0(OP_POP))
+        return
+    }
+    if t.kind == NK_INDEX {
+        let tmp: u32 = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, tmp))
+        c.compile_expr(t.a)
+        c.compile_expr(t.b)
+        c.emit(IA(OP_TEMP_GET, tmp))
+        c.emit(I0(OP_SET_ELEM))
+        c.emit(I0(OP_POP))
+        return
+    }
+    c.emit(I0(OP_POP))
+}
+
 fn Compiler.compile_assign(mut c: Compiler, e: Node) {
     let op: u32 = e.a
     let target = c.node(e.b)
     let rhs = e.c
     if op >= A_AND {
         c.compile_logical_assign(target, rhs, op)
+        return
+    }
+    if op == A_SET && (target.kind == NK_ARRAY || target.kind == NK_OBJECT) {
+        c.compile_expr(rhs)
+        c.emit(I0(OP_DUP))
+        c.assign_destructure(e.b)
         return
     }
     if target.kind == NK_IDENT {
@@ -2174,17 +2307,16 @@ fn Compiler.compile_assign(mut c: Compiler, e: Node) {
         c.compile_expr(target.a)
         let nm = c.src_text(target.b, target.c)
         let kidx = c.intern(nm)
-        c.emit(IA(OP_CONST_STR, kidx))
         if op == A_SET {
             c.compile_expr(rhs)
-            c.emit(I0(OP_SET_PROP))
+            c.emit(IA(OP_SET_PROP_K, kidx))
             return
         }
-        c.emit(I0(OP_DUP2))
-        c.emit(I0(OP_GET_PROP))
+        c.emit(I0(OP_DUP))
+        c.emit(IA(OP_GET_PROP_K, kidx))
         c.compile_expr(rhs)
         c.emit(IA(OP_BINARY, assign_bin(op)))
-        c.emit(I0(OP_SET_PROP))
+        c.emit(IA(OP_SET_PROP_K, kidx))
         return
     }
     if target.kind == NK_INDEX {

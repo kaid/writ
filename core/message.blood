@@ -42,8 +42,12 @@ pub struct Message {
     pub name: str = "",
     /// Effort used for the assistant/tool message (empty for legacy/user/system messages).
     @std.Json(omit_empty: true) pub effort: str = "",
-    /// Provider reasoning/thinking text for assistant messages; persisted and replayed to the model.
+    /// Provider reasoning/thinking text for assistant messages; persisted and replayed only to the
+    /// same provider route (see `provider`).
     @std.Json(omit_empty: true) pub reasoning: str = "",
+    /// Provider route (adapter id) that produced an assistant message. Empty on legacy/user/tool
+    /// messages; replay of provider-private reasoning is scoped to this route.
+    @std.Json(omit_empty: true) pub provider: str = "",
 }
 
 /// One context file (AGENTS.md and friends) included by the prompt builder.

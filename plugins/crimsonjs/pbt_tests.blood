@@ -1,0 +1,284 @@
+/// Property and differential tests for crimsonjs using `pkg/verify`.
+///
+/// These complement the static assertions in `engine_tests.blood`: they draw arbitrary
+/// structures from a `std.Tape`, run them through the real engine, and compare against a
+/// simple Blood oracle. Refinement types pin the generator invariants the engine relies on
+/// (array lengths and sort keys fit the subset's ranges).
+namespace crimsonjs
+
+/// Array length drawn for property tests; the engine stores lengths in `u32`.
+type ArrayLength = u64 where self <= 32u64;
+
+/// Sort key range for stability trials.
+type SortKey = u64 where self <= 8u64;
+
+fn runjs_pbt(src: str) -> str fails { Fault, JsThrow, ParseErr, LexErr } {
+    let pr = parse(src)?
+    let c = compile(pr)
+    let e = Engine.new(move c, 8u64 * 1024u64 * 1024u64, 10_000_000u64)?
+    let v = Engine.run(mut e)?
+    e.eval_value(v)?
+}
+
+fn draw_array_len(mut t: std.Tape) -> u64 {
+    let n: u64 = t.uint_span(0u64, 32u64)
+    ArrayLength(n)
+    n
+}
+
+fn draw_sort_key(mut t: std.Tape) -> u64 {
+    let k: u64 = t.pick(9u64)
+    SortKey(k)
+    k
+}
+
+// ----- JSON roundtrip: engine vs identity on canonical generated JSON -----
+
+fn draw_json_text(mut t: std.Tape) -> str {
+    let alphabet: str = "abcxyz 019"
+    let n: u64 = t.pick(7u64)
+    let out: str = ""
+    let i = 0u64
+    while i < n {
+        let idx: u64 = t.uint_span(0u64, alphabet.len() - 1u64)
+        out.push(alphabet[idx..idx + 1u64])
+        i += 1u64
+    }
+    "\"${out}\""
+}
+
+fn draw_json_value(mut t: std.Tape, depth: u64) -> str {
+    let leaf_only: bool = depth >= 2u64
+    let kind: u64 = if leaf_only { t.pick(4u64) } else { t.pick(6u64) }
+    if kind == 0u64 { return "null" }
+    if kind == 1u64 {
+        if t.bool() { return "true" }
+        return "false"
+    }
+    if kind == 2u64 {
+        let n: u64 = t.uint_span(0u64, 9999u64)
+        return std.text.show(n)
+    }
+    if kind == 3u64 {
+        return draw_json_text(mut t)
+    }
+    if kind == 4u64 {
+        let n: u64 = t.pick(4u64)
+        let out: str = "["
+        let i = 0u64
+        while i < n {
+            if i > 0u64 { out.push(",") }
+            let child: str = draw_json_value(mut t, depth + 1u64)
+            out.push(child)
+            i += 1u64
+        }
+        out.push("]")
+        return out
+    }
+    let n2: u64 = t.pick(4u64)
+    let keys: [str] = ["a", "b", "c"]
+    let out2: str = "{"
+    let j = 0u64
+    while j < n2 {
+        if j > 0u64 { out2.push(",") }
+        out2.push("\"")
+        out2.push(keys[j])
+        out2.push("\":")
+        let child2: str = draw_json_value(mut t, depth + 1u64)
+        out2.push(child2)
+        j += 1u64
+    }
+    out2.push("}")
+    out2
+}
+
+fn json_roundtrip_fast(src: str) -> str {
+    runjs_pbt("JSON.stringify(JSON.parse('${src}'))") ?? "ERR"
+}
+
+fn json_roundtrip_full(src: str) -> str {
+    src.clone()
+}
+
+test "proof: JSON parse/stringify roundtrip is the identity on canonical JSON" {
+    let proof: verify.Proof<()> = verify.check_compare<str, str>(
+        .{ name: "crimsonjs_json_roundtrip", seed: 0x6372_6a73_0001u64, trials: 96u64, shrink_replays: 128u64 },
+        |mut t: std.Tape| -> str { draw_json_value(mut t, 0u64) },
+        |src: str| -> str { json_roundtrip_fast(src) },
+        |src: str| -> str { json_roundtrip_full(src) },
+    )
+    assert proof is verify.Proof.Sampled { accepted: 96u64, rejected: 0u64, masked: 0u64 }
+    proof.assert_ok()
+}
+
+// ----- JSON reviver/replacer laws -----
+
+test "property: JSON reviver scales numbers and replacer filters/reorders keys" {
+    verify.property(name: "crimsonjs_json_reviver_replacer", seed: 0x6372_6a73_0002u64, trials: 80u64, shrink_replays: 128u64) { mut t =>
+        let a: u64 = t.uint_span(0u64, 999u64)
+        let b: u64 = t.uint_span(0u64, 999u64)
+        let c: u64 = t.uint_span(0u64, 999u64)
+        let m: u64 = t.uint_span(2u64, 5u64)
+        let reviver_js: str = "let o=JSON.parse('{\"a\":${a},\"b\":${b},\"c\":${c}}', (k,v)=> typeof v === 'number' ? v * ${m} : v); [o.a,o.b,o.c].join(',')"
+        let got: str = runjs_pbt(reviver_js) ?? "ERR"
+        let want: str = "${a * m},${b * m},${c * m}"
+        let rev_ok: bool = got == want
+        let mode: u64 = t.pick(3u64)
+        let rep: str = if mode == 0u64 { "['c','a']" } else if mode == 1u64 { "['b']" } else { "['a','b','c']" }
+        let want_rep: str = if mode == 0u64 {
+            "{\"c\":${c},\"a\":${a}}"
+        } else if mode == 1u64 {
+            "{\"b\":${b}}"
+        } else {
+            "{\"a\":${a},\"b\":${b},\"c\":${c}}"
+        }
+        let got_rep: str = runjs_pbt("JSON.stringify({a:${a},b:${b},c:${c}}, ${rep})") ?? "ERR"
+        let rep_ok: bool = got_rep == want_rep
+        let del_ok: bool = (runjs_pbt("let o=JSON.parse('{\"a\":${a},\"b\":${b}}', (k,v)=> k === 'a' ? undefined : v); ('a' in o) ? 'kept' : 'deleted:' + o.b") ?? "ERR") == "deleted:${b}"
+        rev_ok && rep_ok && del_ok
+    }
+}
+
+// ----- stable sort property -----
+
+test "property: Array.prototype.sort with comparator is stable" {
+    verify.property(name: "crimsonjs_sort_stability", seed: 0x6372_6a73_0003u64, trials: 96u64, shrink_replays: 128u64) { mut t =>
+        let n: u64 = 2u64 + draw_array_len(mut t) % 15u64
+        let keys: Vec<u64> = Vec.new<u64>()
+        let src: str = "let a=["
+        let i = 0u64
+        while i < n {
+            let k: u64 = draw_sort_key(mut t)
+            keys.push(k)
+            if i > 0u64 { src.push(",") }
+            src.push("{k:${k},i:${i}}")
+            i += 1u64
+        }
+        src.push("];a.sort((x,y)=>x.k-y.k);a.map(p=>p.k+':'+p.i).join(',')")
+        // Blood reference: stable insertion into sorted order by key.
+        let order: Vec<u64> = Vec.new<u64>()
+        i = 0u64
+        while i < n {
+            let pos: u64 = order.len()
+            let j = 0u64
+            while j < order.len() {
+                if keys[order[j]] > keys[i] {
+                    pos = j
+                    break
+                }
+                j += 1u64
+            }
+            order.push(i)
+            let k2: u64 = order.len() - 1u64
+            while k2 > pos {
+                order[k2] = order[k2 - 1u64]
+                k2 -= 1u64
+            }
+            order[pos] = i
+            i += 1u64
+        }
+        let want: str = ""
+        let oi = 0u64
+        while oi < order.len() {
+            if oi > 0u64 { want.push(",") }
+            let idx: u64 = order[oi]
+            want.push("${keys[idx]}:${idx}")
+            oi += 1u64
+        }
+        let got: str = runjs_pbt(src) ?? "ERR"
+        got == want
+    }
+}
+
+// ----- Array.from property -----
+
+test "property: Array.from over arrays, mapFn and strings" {
+    verify.property(name: "crimsonjs_array_from", seed: 0x6372_6a73_0004u64, trials: 96u64, shrink_replays: 128u64) { mut t =>
+        let n: u64 = draw_array_len(mut t) % 9u64
+        let vals: Vec<u64> = Vec.new<u64>()
+        let lit: str = ""
+        let i = 0u64
+        while i < n {
+            let v: u64 = t.uint_span(0u64, 50u64)
+            vals.push(v)
+            if i > 0u64 { lit.push(",") }
+            lit.push("${v}")
+            i += 1u64
+        }
+        let got: str = runjs_pbt("Array.from([${lit}]).join(',')") ?? "ERR"
+        let want: str = ""
+        i = 0u64
+        while i < vals.len() {
+            if i > 0u64 { want.push(",") }
+            want.push("${vals[i]}")
+            i += 1u64
+        }
+        let got_map: str = runjs_pbt("Array.from([${lit}], (x,i)=>x*2+i).join(',')") ?? "ERR"
+        let want_map: str = ""
+        i = 0u64
+        while i < vals.len() {
+            if i > 0u64 { want_map.push(",") }
+            want_map.push("${vals[i] * 2u64 + i}")
+            i += 1u64
+        }
+        let chars: str = ""
+        let cn: u64 = t.pick(5u64)
+        let alphabet: str = "abcdef"
+        i = 0u64
+        while i < cn {
+            let ci: u64 = t.uint_span(0u64, alphabet.len() - 1u64)
+            chars.push(alphabet[ci..ci + 1u64])
+            i += 1u64
+        }
+        let got_str: str = runjs_pbt("Array.from('${chars}').join('|')") ?? "ERR"
+        let want_str: str = ""
+        i = 0u64
+        while i < cn {
+            if i > 0u64 { want_str.push("|") }
+            want_str.push(chars[i..i + 1u64])
+            i += 1u64
+        }
+        got == want && got_map == want_map && got_str == want_str
+    }
+}
+
+// ----- optional chaining property -----
+
+fn draw_chain_state(mut t: std.Tape) -> u64 {
+    // 0 = missing, 1 = null, 2 = number
+    t.pick(3u64)
+}
+
+test "property: optional chaining short-circuits on missing and null links" {
+    verify.property(name: "crimsonjs_optional_chaining", seed: 0x6372_6a73_0005u64, trials: 96u64, shrink_replays: 128u64) { mut t =>
+        let sa: u64 = draw_chain_state(mut t)
+        let sb: u64 = draw_chain_state(mut t)
+        let sc: u64 = draw_chain_state(mut t)
+        let va: u64 = t.uint_span(1u64, 99u64)
+        let vb: u64 = t.uint_span(1u64, 99u64)
+        let vc: u64 = t.uint_span(1u64, 99u64)
+        // build o = { a: { b: { c: vc } } } with random truncation at each link
+        let c_part: str = if sc == 2u64 { "${vc}" } else if sc == 1u64 { "null" } else { "" }
+        let b_obj: str = if sc == 0u64 { "{}" } else { "{c:${c_part}}" }
+        let b_val: str = if sb == 2u64 { b_obj } else if sb == 1u64 { "null" } else { "undefined" }
+        let b_prop: str = if sb == 0u64 { "" } else { "b:${b_val}," }
+        let a_obj: str = if sb == 0u64 { "{}" } else { "{${b_prop}}" }
+        let a_val: str = if sa == 2u64 { a_obj } else if sa == 1u64 { "null" } else { "undefined" }
+        let a_prop: str = if sa == 0u64 { "" } else { "a:${a_val}," }
+        let src: str = "let o={${a_prop}}; String(o?.a?.b?.c)"
+        let got: str = runjs_pbt(src) ?? "ERR"
+        // Reference: walk a -> b -> c, stopping at nullish or missing.
+        let want: str = if sa != 2u64 {
+            "undefined"
+        } else if sb != 2u64 {
+            // A non-terminal null link is consumed by the next `?.`, so it yields undefined.
+            "undefined"
+        } else if sc != 2u64 {
+            if sc == 1u64 { "null" } else { "undefined" }
+        } else {
+            "${vc}"
+        }
+        // `null?.x` is undefined, so only a terminal null link can stay null (missing property is undefined).
+        got == want
+    }
+}

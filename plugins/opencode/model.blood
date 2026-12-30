@@ -310,6 +310,7 @@ pub fn engine_config(cfg: OpenCodeConfig) -> writ.openai.OpenAiConfig {
         model_require_tool_use: false,
         fallback_models: opencode_fallback_models(),
         effort_rules: cfg.effort_rules.clone(),
+        provider_id: "opencode",
     }
 }
 
@@ -338,12 +339,24 @@ pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.Mo
         writ.openai.current(engine)
     }
 
+    fn current_provider() -> str {
+        "opencode"
+    }
+
     fn current_model() -> str {
         writ.openai.current_model(engine)
     }
 
     fn select(spec: str) -> bool {
         writ.openai.select(engine, spec)
+    }
+
+    fn select_provider(provider: str) -> bool {
+        provider == "opencode"
+    }
+
+    fn providers() -> Vec<str> {
+        ["opencode"]
     }
 
     fn choices() -> Vec<writ.core.ModelChoice> {

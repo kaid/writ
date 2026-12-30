@@ -410,6 +410,9 @@ pub struct OpenAiConfig {
     pub fallback_models: Vec<writ.core.ModelChoice> = [],
     /// Optional per-model effort capability rules (exact id or glob, first exact / most specific glob).
     pub effort_rules: Vec<EffortRule> = [],
+    /// Provider route id (`opencode`, `vercel`, ...). Assistant reasoning is replayed only from
+    /// messages stamped with this same route; empty preserves legacy unscoped replay.
+    pub provider_id: str = "",
 }
 
 pub struct Engine {
@@ -434,7 +437,7 @@ pub fn release_engine(move engine: Engine) {
     std.sync.Shared.release_mutex(move engine.models_fetched_ns)
 }
 
-priv fn to_api_message(m: writ.core.Message) -> ApiMessage {
+priv fn to_api_message(m: writ.core.Message, provider_id: str) -> ApiMessage {
     match m.role {
         .System => ApiMessage { role: "system", content: .Some(m.content.clone()) },
         .User => ApiMessage { role: "user", content: .Some(m.content.clone()) },
@@ -447,7 +450,10 @@ priv fn to_api_message(m: writ.core.Message) -> ApiMessage {
                 })
             }
             let content: Option<str> = if m.content.len() > 0 { .Some(m.content.clone()) } else { .None }
-            let reasoning: Option<str> = if m.reasoning.len() > 0 { .Some(m.reasoning.clone()) } else { .None }
+            // Provider-private replay state (reasoning) only travels within the same route.
+            let replay_reasoning: bool = m.reasoning.len() > 0 &&
+                (provider_id.len() == 0u64 || m.provider == provider_id)
+            let reasoning: Option<str> = if replay_reasoning { .Some(m.reasoning.clone()) } else { .None }
             ApiMessage { role: "assistant", content, reasoning, tool_calls: calls }
         },
         .Tool => ApiMessage {
@@ -465,11 +471,12 @@ priv fn build_api_request(
     max_tokens: u64,
     stream: bool,
     req: writ.core.ModelRequest,
+    provider_id: str,
 ) -> ApiRequest {
     let messages: Vec<ApiMessage> = []
     messages.push(ApiMessage { role: "system", content: .Some(req.system.clone()) })
     for m in req.messages {
-        messages.push(to_api_message(m))
+        messages.push(to_api_message(m, provider_id))
     }
     let tools: Vec<ApiTool> = []
     for t in req.tools {
@@ -931,7 +938,7 @@ pub fn complete(engine: Engine, req: writ.core.ModelRequest) -> writ.core.ModelR
         if cfg.api_key.len() == 0 {
             fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
         }
-        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, false, req)
+        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, false, req, cfg.provider_id)
         let body: str = std.json.encode<ApiRequest>(api_req)
         let request: http.ClientRequest = build_http_request(cfg, body, false)?
 
@@ -983,7 +990,7 @@ pub fn complete(engine: Engine, req: writ.core.ModelRequest) -> writ.core.ModelR
         if decoded.usage is .Some(u) {
             usage = normalize_usage(u)
         }
-        writ.core.ModelReply { text: text.clone(), tool_calls: calls, reasoning: reasoning.clone(), effort: cfg.effort.clone(), finish_reason: choice.finish_reason.clone(), usage }
+        writ.core.ModelReply { text: text.clone(), tool_calls: calls, reasoning: reasoning.clone(), effort: cfg.effort.clone(), finish_reason: choice.finish_reason.clone(), usage, provider: cfg.provider_id.clone() }
     }
 pub fn stream(
     engine: Engine,
@@ -998,7 +1005,7 @@ pub fn stream(
         if cfg.api_key.len() == 0 {
             fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
         }
-        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, true, req)
+        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, true, req, cfg.provider_id)
         let body: str = std.json.encode<ApiRequest>(api_req)
         let request: http.ClientRequest = build_http_request(cfg, body, true)?
 
@@ -1154,7 +1161,7 @@ pub fn stream(
         if usage_raw is .Some(u) {
             usage = normalize_usage(u)
         }
-        writ.core.ModelReply { text: full_text.clone(), tool_calls: out_calls, reasoning: full_reasoning.clone(), effort: cfg.effort.clone(), finish_reason: finish_reason.clone(), usage }
+        writ.core.ModelReply { text: full_text.clone(), tool_calls: out_calls, reasoning: full_reasoning.clone(), effort: cfg.effort.clone(), finish_reason: finish_reason.clone(), usage, provider: cfg.provider_id.clone() }
     }
 
 pub fn context_window(engine: Engine) -> u64 {

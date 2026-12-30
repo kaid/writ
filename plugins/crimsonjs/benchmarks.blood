@@ -9,7 +9,7 @@ struct BenchRun {
 fn run_src(src: str) -> BenchRun fails { Fault, JsThrow, ParseErr, LexErr } {
     let pr = parse(src)?
     let c = compile(pr)
-    let e = Engine.new(c, 64u64 * 1024u64 * 1024u64, 0u64)?
+    let e = Engine.new(move c, 64u64 * 1024u64 * 1024u64, 0u64)?
     let v = Engine.run(mut e)?
     let value: str = e.eval_value(v)?
     BenchRun { value: value, used: e.heap.used, peak: e.heap.peak_used }

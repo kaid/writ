@@ -5,7 +5,8 @@ namespace writ.core
 pub struct Profile {
     /// Plugin ids this profile expects to be present in the manifest host.
     pub plugins: Vec<str> = [],
-    /// `auto` (OpenCode when credentials exist, then Vercel, else echo), `opencode`, `vercel`, or `echo`.
+    /// `auto` activates every provider with usable credentials (OpenCode and/or Vercel, else
+    /// echo); `opencode`, `vercel` or `echo` force a single route.
     pub model: str = "auto",
     /// `builtin` (bash/read/edit/write) or `none`.
     pub tools: str = "builtin",

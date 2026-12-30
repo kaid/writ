@@ -46,6 +46,10 @@ test "vercel config efforts map overrides model effort profiles" {
         assert cfg.effort == "xhigh"
         assert cfg.effort_rules.len() == 2u64
         provide { std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+            assert writ.core.ModelSwitch.current_provider() == "vercel"
+            assert writ.core.ModelSwitch.providers() == ["vercel"]
+            assert writ.core.ModelSwitch.select_provider("vercel-ai-gateway")
+            assert !writ.core.ModelSwitch.select_provider("opencode")
             assert writ.core.ModelSwitch.efforts() == ["off", "low", "high"]
             assert writ.core.ModelSwitch.current_effort() == "high"
             assert writ.core.ModelSwitch.select_model("gpt-5.2")

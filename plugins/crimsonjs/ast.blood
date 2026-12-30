@@ -90,6 +90,7 @@ pub const U_NOT: u32 = 2u32
 pub const U_BNOT: u32 = 3u32
 pub const U_TYPEOF: u32 = 4u32
 pub const U_VOID: u32 = 5u32
+pub const U_DELETE: u32 = 6u32
 
 // Assignment operators
 pub const A_SET: u32 = 0u32

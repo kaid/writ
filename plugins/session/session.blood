@@ -474,8 +474,8 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         read_prefs(cfg.path)
     }
 
-    fn save(model: str, effort: str) {
+    fn save(provider: str, model: str, effort: str) {
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        persist_prefs(cfg.path, writ.core.ModelPrefs { model: model.clone(), effort: effort.clone() })
+        persist_prefs(cfg.path, writ.core.ModelPrefs { provider: provider.clone(), model: model.clone(), effort: effort.clone() })
     }
 }

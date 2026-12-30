@@ -44,6 +44,8 @@ pub const OP_GET_ELEM: u32 = 42u32
 pub const OP_SET_ELEM: u32 = 43u32
 pub const OP_TYPEOF: u32 = 44u32
 pub const OP_DELETE_ELEM: u32 = 45u32
+pub const OP_GET_PROP_K: u32 = 46u32
+pub const OP_SET_PROP_K: u32 = 47u32
 
 // ----- operators -----
 pub const OP_UNARY: u32 = 50u32

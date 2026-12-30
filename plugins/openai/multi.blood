@@ -1,0 +1,293 @@
+/// Multi-provider model layer over the shared OpenAI-compatible engine.
+///
+/// `writ.tui` activates every provider whose credentials are present (OpenCode and/or Vercel)
+/// inside one `writ.core.Model` + `writ.core.ModelSwitch` layer. Selection is provider-qualified
+/// (`provider/model [effort]`), while each provider keeps its own model, effort and catalog state
+/// in its own engine.
+namespace writ.openai
+
+/// One provider route activated by the composite layer.
+pub struct ProviderRoute {
+    pub id: str = "",
+    pub name: str = "",
+    pub config: OpenAiConfig = OpenAiConfig {},
+}
+
+priv struct ProviderEntry {
+    id: str,
+    name: str,
+    engine: Engine,
+}
+
+priv fn multi_index(entries: Vec<ProviderEntry>, id: str) -> Option<u64> {
+    let want: str = if id == "vercel-ai-gateway" { "vercel" } else { id }
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].id == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn multi_current(entries: Vec<ProviderEntry>, active: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    if entries.len() == 0u64 {
+        return 0u64
+    }
+    let cur: u64 = std.sync.Shared.with_mutex(active, { v => v })
+    if cur >= entries.len() {
+        return 0u64
+    }
+    cur
+}
+
+/// Splits a leading `provider/` prefix using known provider ids (longest match first), because
+/// model ids themselves may contain `/` (for example `deepseek/deepseek-v4.1-flash`).
+priv fn multi_split(entries: Vec<ProviderEntry>, text: str) -> Option<(u64, str)> {
+    let best_idx: u64 = 0u64
+    let best_len: u64 = 0u64
+    let found = false
+    let i = 0u64
+    while i < entries.len() {
+        let id = entries[i].id.clone()
+        let plen: u64 = id.len()
+        if plen > best_len && text.len() > plen + 1u64 && text.starts_with("${id}/") {
+            best_len = plen
+            best_idx = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        return .None
+    }
+    let rest: str = text[best_len + 1u64..text.len()].clone()
+    if rest.len() == 0u64 {
+        return .None
+    }
+    .Some((best_idx, rest))
+}
+
+priv fn build_multi(move routes: Vec<ProviderRoute>) -> Vec<ProviderEntry> {
+    let entries: Vec<ProviderEntry> = Vec.new<ProviderEntry>()
+    for route in move routes {
+        let id: str = route.id.clone()
+        let name: str = route.name.clone()
+        let cfg0: OpenAiConfig = route.config
+        let cfg = cfg0
+        if cfg.provider_id.len() == 0u64 {
+            cfg.provider_id = id.clone()
+        }
+        let engine: Engine = engine_new(move cfg)
+        entries.push(ProviderEntry { id: id, name: name, engine: engine })
+    }
+    entries
+}
+
+priv fn release_multi(move entries: Vec<ProviderEntry>, move active: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex(move active)
+    for e in move entries {
+        release_engine(move e.engine)
+    }
+}
+
+/// Composite `Model` + `ModelSwitch`: one live engine per configured provider route.
+pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs } {
+    let entries: Vec<ProviderEntry> = build_multi(move routes)
+    let active: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64);
+    defer release_multi(move entries, move active);
+
+    fn complete(req: writ.core.ModelRequest) -> writ.core.ModelReply fails { writ.core.ModelError } {
+        if entries.len() == 0u64 {
+            fail writ.core.ModelError { message: "no model provider is active" }
+        }
+        let idx: u64 = multi_current(entries, active)
+        writ.openai.complete(entries[idx].engine, req)?
+    }
+
+    fn stream(
+        req: writ.core.ModelRequest,
+        on_event: |writ.core.ModelStreamEvent| -> (),
+        cancelled: || -> bool,
+    ) -> writ.core.ModelReply fails { writ.core.ModelError } {
+        if entries.len() == 0u64 {
+            fail writ.core.ModelError { message: "no model provider is active" }
+        }
+        let idx: u64 = multi_current(entries, active)
+        writ.openai.stream(entries[idx].engine, req, on_event, cancelled)?
+    }
+
+    fn current() -> str {
+        if entries.len() == 0u64 {
+            return "echo (offline)"
+        }
+        let idx: u64 = multi_current(entries, active)
+        let id: str = entries[idx].id.clone()
+        let label: str = writ.openai.current(entries[idx].engine)
+        "${id}/${label}"
+    }
+
+    fn current_provider() -> str {
+        if entries.len() == 0u64 {
+            return ""
+        }
+        let idx: u64 = multi_current(entries, active)
+        entries[idx].id.clone()
+    }
+
+    fn current_model() -> str {
+        if entries.len() == 0u64 {
+            return ""
+        }
+        let idx: u64 = multi_current(entries, active)
+        writ.openai.current_model(entries[idx].engine)
+    }
+
+    fn select(spec: str) -> bool {
+        let parts: Vec<str> = spec.trim().split_whitespace()
+        if parts.len() == 0u64 || parts.len() > 2u64 || entries.len() == 0u64 {
+            return false
+        }
+        let effort: str = if parts.len() == 2u64 { parts[1].clone() } else { "" }
+        match multi_split(entries, parts[0].clone()) {
+            .Some(pair) => {
+                let idx: u64 = pair.0
+                let rest: str = pair.1
+                let engine_spec: str = if effort.len() > 0u64 { "${rest} ${effort}" } else { rest }
+                let ok: bool = writ.openai.select(entries[idx].engine, engine_spec)
+                if ok {
+                    let _ = std.sync.Shared.with_mutex(active, { mut v => v = idx })
+                }
+                ok
+            }
+            .None => {
+                let idx: u64 = multi_current(entries, active)
+                writ.openai.select(entries[idx].engine, spec)
+            }
+        }
+    }
+
+    fn select_provider(provider: str) -> bool {
+        let trimmed: str = provider.trim().clone()
+        match multi_index(entries, trimmed) {
+            .Some(idx) => {
+                let _ = std.sync.Shared.with_mutex(active, { mut v => v = idx })
+                true
+            }
+            .None => false,
+        }
+    }
+
+    fn providers() -> Vec<str> {
+        let out: Vec<str> = Vec.new<str>()
+        let i = 0u64
+        while i < entries.len() {
+            out.push(entries[i].id.clone())
+            i += 1u64
+        }
+        out
+    }
+
+    fn choices() -> Vec<writ.core.ModelChoice> {
+        let out: Vec<writ.core.ModelChoice> = Vec.new<writ.core.ModelChoice>()
+        let i = 0u64
+        while i < entries.len() {
+            let cs: Vec<writ.core.ModelChoice> = writ.openai.choices(entries[i].engine)
+            let j = 0u64
+            while j < cs.len() {
+                let c = cs[j]
+                out.push(writ.core.ModelChoice {
+                    provider: entries[i].id.clone(),
+                    model: c.model.clone(),
+                    effort: c.effort.clone(),
+                    label: c.label.clone(),
+                })
+                j += 1u64
+            }
+            i += 1u64
+        }
+        out
+    }
+
+    fn refresh_choices() -> Vec<writ.core.ModelChoice> {
+        let out: Vec<writ.core.ModelChoice> = Vec.new<writ.core.ModelChoice>()
+        let i = 0u64
+        while i < entries.len() {
+            let cs: Vec<writ.core.ModelChoice> = writ.openai.refresh_choices(entries[i].engine)
+            let j = 0u64
+            while j < cs.len() {
+                let c = cs[j]
+                out.push(writ.core.ModelChoice {
+                    provider: entries[i].id.clone(),
+                    model: c.model.clone(),
+                    effort: c.effort.clone(),
+                    label: c.label.clone(),
+                })
+                j += 1u64
+            }
+            i += 1u64
+        }
+        out
+    }
+
+    fn current_effort() -> str {
+        if entries.len() == 0u64 {
+            return ""
+        }
+        let idx: u64 = multi_current(entries, active)
+        writ.openai.current_effort(entries[idx].engine)
+    }
+
+    fn select_model(model: str) -> bool {
+        if entries.len() == 0u64 {
+            return false
+        }
+        match multi_split(entries, model.trim().clone()) {
+            .Some(pair) => {
+                let idx: u64 = pair.0
+                let ok: bool = writ.openai.select_model(entries[idx].engine, pair.1)
+                if ok {
+                    let _ = std.sync.Shared.with_mutex(active, { mut v => v = idx })
+                }
+                ok
+            }
+            .None => {
+                let idx: u64 = multi_current(entries, active)
+                writ.openai.select_model(entries[idx].engine, model)
+            }
+        }
+    }
+
+    fn select_effort(effort: str) -> bool {
+        if entries.len() == 0u64 {
+            return false
+        }
+        let idx: u64 = multi_current(entries, active)
+        writ.openai.select_effort(entries[idx].engine, effort)
+    }
+
+    fn efforts() -> Vec<str> {
+        if entries.len() == 0u64 {
+            return []
+        }
+        let idx: u64 = multi_current(entries, active)
+        writ.openai.efforts(entries[idx].engine)
+    }
+
+    fn context_window() -> u64 {
+        if entries.len() == 0u64 {
+            return writ.core.DEFAULT_CONTEXT_WINDOW
+        }
+        let idx: u64 = multi_current(entries, active)
+        writ.openai.context_window(entries[idx].engine)
+    }
+
+    fn output_reserve() -> u64 {
+        if entries.len() == 0u64 {
+            return writ.core.DEFAULT_OUTPUT_RESERVE
+        }
+        let idx: u64 = multi_current(entries, active)
+        writ.openai.output_reserve(entries[idx].engine)
+    }
+}

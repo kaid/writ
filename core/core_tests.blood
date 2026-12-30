@@ -1049,3 +1049,29 @@ test "compaction refuses to commit a checkpoint whose projection is not smaller"
         assert after_msgs[0].content == "turn 1"
     }
 }
+
+/// Model that stamps a provider route on its replies.
+layer ProviderTagModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "tagged", provider: "vercel" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "tagged" })
+        ModelReply { text: "tagged", provider: "vercel" }
+    }
+}
+
+test "assistant messages keep the reply provider for route-scoped replay" {
+    provide { MemorySession, NoTools, MinimalPrompt, ProviderTagModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let report = AgentLoop.run_turn("tag it", "/work")?
+        assert report.text == "tagged"
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 2u64
+        assert msgs[1].role is Role.Assistant
+        assert msgs[1].provider == "vercel"
+        assert msgs[1].reasoning == ""
+    }
+}
