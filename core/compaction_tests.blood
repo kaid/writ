@@ -180,6 +180,9 @@ layer ChainCheckModel: Model {
         if !content.contains("OLD SUMMARY") || !content.contains("newer question") {
             fail ModelError { message: "summarizer did not chain previous summary and older messages" }
         }
+        if !content.contains("/a.txt") || !content.contains("/b.txt") {
+            fail ModelError { message: "summarizer did not include cumulative file operations" }
+        }
         ModelReply { text: "MERGED SUMMARY" }
     }
 
@@ -196,6 +199,8 @@ test "pi summarizer chains the previous summary and older messages" {
         let res = Summarizer.summarize(SummaryRequest {
             older_messages: [Message { role: .User, content: "newer question" }],
             previous_summary: "OLD SUMMARY",
+            read_files: ["/a.txt"],
+            modified_files: ["/b.txt"],
             strategy: "pi-default",
         })?
         assert res.text == "MERGED SUMMARY"
@@ -264,5 +269,165 @@ test "turn report carries provider usage snapshot for the next turn budget" {
         assert first.last_prompt_cut_seq > 0u64
         let second = AgentLoop.run_turn("again", "/work")?
         assert second.last_prompt_tokens == Option.Some(1_000u64)
+    }
+}
+
+
+test "file operations extraction merges and formats cumulative paths" {
+    let msgs: Vec<Message> = [
+        Message {
+            role: .Assistant,
+            tool_calls: [
+                ToolCall { id: "c1", name: "read", arguments: r#"{"path":"/a.txt"}"# },
+                ToolCall { id: "c2", name: "edit", arguments: r#"{"file_path":"/b.txt"}"# },
+                ToolCall { id: "c3", name: "write", arguments: r#"{"filePath":"/c.txt"}"# },
+                ToolCall { id: "c4", name: "read", arguments: r#"{"path":"/b.txt"}"# },
+            ],
+        },
+    ]
+    let ops: CompactionFileOps = extract_file_operations(msgs)
+    assert ops.read_files == ["/a.txt"]
+    assert ops.modified_files == ["/b.txt", "/c.txt"]
+    let prev_read: Vec<str> = ["/old.txt"]
+    let prev_mod: Vec<str> = ["/b.txt"]
+    let newer: Vec<Message> = [
+        Message {
+            role: .Assistant,
+            tool_calls: [
+                ToolCall { id: "c5", name: "read", arguments: r#"{"path":"/a.txt"}"# },
+                ToolCall { id: "c6", name: "write", arguments: r#"{"file":"/d.txt"}"# },
+            ],
+        },
+    ]
+    let merged: CompactionFileOps = merge_file_operations(prev_read, prev_mod, newer)
+    assert merged.read_files == ["/a.txt", "/old.txt"]
+    assert merged.modified_files == ["/b.txt", "/d.txt"]
+    let formatted: str = format_file_operations(ops)
+    assert formatted.contains("<read-files>")
+    assert formatted.contains("/a.txt")
+    assert formatted.contains("<modified-files>")
+    assert formatted.contains("/b.txt")
+}
+
+test "compaction carries cumulative file operations across recompaction" {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "read a" })
+        SessionStore.append(Message {
+            role: Role.Assistant,
+            tool_calls: [ToolCall { id: "c1", name: "read", arguments: r#"{"path":"/a.txt"}"# }],
+        })
+        SessionStore.append(Message { role: Role.Tool, content: "content", tool_call_id: "c1", name: "read" })
+        SessionStore.append(Message { role: Role.Assistant, content: "done" })
+        SessionStore.append(Message { role: Role.User, content: "edit b" })
+        SessionStore.append(Message {
+            role: Role.Assistant,
+            tool_calls: [ToolCall { id: "c2", name: "edit", arguments: r#"{"file_path":"/b.txt"}"# }],
+        })
+        SessionStore.append(Message { role: Role.Tool, content: "ok", tool_call_id: "c2", name: "edit" })
+        SessionStore.append(Message { role: Role.Assistant, content: "done2" })
+        let report = AgentLoop.compact()?
+        assert report.compacted
+        let msgs = SessionStore.messages()
+        assert msgs[0].content.contains("<read-files>")
+        assert msgs[0].content.contains("/a.txt")
+        let events = SessionStore.events()
+        let saw_cp = false
+        for ev in events {
+            if ev.kind == "compaction" && ev.compaction is .Some(cp) {
+                saw_cp = true
+                assert cp.read_files == ["/a.txt"]
+                assert cp.modified_files.len() == 0u64
+            }
+        }
+        assert saw_cp
+
+        SessionStore.append(Message { role: Role.User, content: "write c" })
+        SessionStore.append(Message {
+            role: Role.Assistant,
+            tool_calls: [ToolCall { id: "c3", name: "write", arguments: r#"{"path":"/c.txt"}"# }],
+        })
+        SessionStore.append(Message { role: Role.Tool, content: "ok", tool_call_id: "c3", name: "write" })
+        SessionStore.append(Message { role: Role.Assistant, content: "done3" })
+        SessionStore.append(Message { role: Role.User, content: "read d" })
+        SessionStore.append(Message {
+            role: Role.Assistant,
+            tool_calls: [ToolCall { id: "c4", name: "read", arguments: r#"{"path":"/d.txt"}"# }],
+        })
+        SessionStore.append(Message { role: Role.Tool, content: "ok", tool_call_id: "c4", name: "read" })
+        SessionStore.append(Message { role: Role.Assistant, content: "done4" })
+        let report2 = AgentLoop.compact()?
+        assert report2.compacted
+        let latest = SessionStore.messages()
+        assert latest[0].content.contains("/a.txt")
+        assert latest[0].content.contains("/b.txt")
+        assert latest[0].content.contains("/c.txt")
+        let events2 = SessionStore.events()
+        let latest_cp: CompactionCheckpoint = CompactionCheckpoint {}
+        let found = false
+        for ev in events2 {
+            if ev.kind == "compaction" && ev.compaction is .Some(cp) {
+                found = true
+                latest_cp = cp.clone()
+            }
+        }
+        assert found
+        assert latest_cp.read_files == ["/a.txt"]
+        assert latest_cp.modified_files == ["/b.txt", "/c.txt"]
+    }
+}
+
+layer ReplayCheckModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        if req.system != "MAIN SYSTEM" {
+            fail ModelError { message: "replay summarizer did not reuse system prompt" }
+        }
+        if req.tools.len() != 1u64 || req.tools[0].name != "bash" {
+            fail ModelError { message: "replay summarizer did not reuse tool schemas" }
+        }
+        if req.messages.len() != 3u64 {
+            fail ModelError { message: "replay summarizer message prefix mismatch" }
+        }
+        if !(req.messages[0].role is .User) || req.messages[0].content != "u1" {
+            fail ModelError { message: "replay summarizer did not replay first prefix message" }
+        }
+        if !(req.messages[1].role is .Assistant) || req.messages[1].content != "a1" {
+            fail ModelError { message: "replay summarizer did not replay second prefix message" }
+        }
+        if !(req.messages[2].role is .User) || !req.messages[2].content.contains("Do not continue") {
+            fail ModelError { message: "replay summarizer did not append instruction last" }
+        }
+        if !req.messages[2].content.contains("/a.txt") {
+            fail ModelError { message: "replay summarizer did not include cumulative file ops" }
+        }
+        ModelReply { text: "REPLAY SUMMARY" }
+    }
+
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "REPLAY SUMMARY" })
+        ModelReply { text: "REPLAY SUMMARY" }
+    }
+}
+
+test "replay prefix summarizer reuses the original system, tools and message prefix" {
+    provide { ReplayCheckModel, ReplayPrefixSummarizer } {
+        let res = Summarizer.summarize(SummaryRequest {
+            older_messages: [
+                Message { role: .User, content: "u1" },
+                Message { role: .Assistant, content: "a1" },
+            ],
+            prefix_messages: [
+                Message { role: .User, content: "u1" },
+                Message { role: .Assistant, content: "a1" },
+            ],
+            system: "MAIN SYSTEM",
+            tools: [ToolSpec { name: "bash", description: "Run a command." }],
+            previous_summary: "",
+            read_files: ["/a.txt"],
+            modified_files: [],
+            strategy: "pi-default",
+        })?
+        assert res.text == "REPLAY SUMMARY"
     }
 }

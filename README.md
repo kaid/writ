@@ -263,8 +263,9 @@ overrides the directory.
 
 - Every log record is a `SessionEvent` with monotonic `seq` and `kind`: `meta` (v2 header),
   `message` (verbatim `Message`), `compaction` (`CompactionCheckpoint` with `shadowFromSeq`,
-  `shadowThroughSeq`, `summary`, `keptFromSeq`, optional `anchorSeq`, `strategy`, `tokensBefore`,
-  `tokensAfter`, message counts), or `shadow` (`fromSeq`/`throughSeq`/`reason`).
+  `shadowThroughSeq`, `summary`, cumulative `readFiles`/`modifiedFiles`, `keptFromSeq`, optional
+  `anchorSeq`, `strategy`, `tokensBefore`, `tokensAfter`, message counts), or `shadow`
+  (`fromSeq`/`throughSeq`/`reason`).
 - `SessionStore.messages()` is derived by the pure functions `writ.core.project_log` /
   `project_messages`: apply shadow ranges, apply the latest active compaction checkpoint
   (summary system message + optional verbatim goal anchor + message events from `keptFromSeq`
@@ -356,8 +357,14 @@ The session architecture is intentionally split into three layers:
      token-budget recent tail with a 4-message protection floor, verbatim goal anchor for
      single-turn splits, and previous-summary chaining on repeated compactions.
    - Default `PiSummarizer`: independent summary request (Pi-style), carrying the previous
-     summary forward when recompacting; replace either layer in `provide { ... }` while keeping
-     the immutable log and executor invariants.
+     summary and cumulative file operation list forward when recompacting; the executor also
+     appends deterministic `<read-files>` / `<modified-files>` path lists to the checkpoint
+     summary and stores them on the checkpoint.
+   - Optional `ReplayPrefixSummarizer`: replays the exact main request prefix (same system
+     prompt, tool schemas and projected messages up to the cut) and appends only a short summary
+     instruction, so providers with prefix KV caching can reuse the main conversation prefix;
+     replace either summarizer layer in `provide { ... }` while keeping the immutable log and
+     executor invariants.
    - Budgets are model-window aware: providers expose `ModelSwitch.context_window()` /
      `output_reserve()` (config/env, default 128000/16384). `reserve = max(output reserve,
      min(16384, window/4))`, `keepRecent = min(20000, floor(window * 16%))`, and auto threshold =

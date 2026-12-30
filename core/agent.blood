@@ -116,9 +116,16 @@ struct CompactionConfig {
 priv fn build_compaction_view(cwd: str) -> CompactionView needs { Tools, Prompt, SessionStore } {
     let events: Vec<SessionEvent> = SessionStore.events()
     let entries: Vec<ProjectedMessage> = project_log(events)
-    let previous_summary: str = match active_checkpoint(events) {
-        .Some(cp) => cp.summary.clone(),
-        .None => "",
+    let previous_summary: str = ""
+    let previous_read_files: Vec<str> = []
+    let previous_modified_files: Vec<str> = []
+    match active_checkpoint(events) {
+        .Some(cp) => {
+            previous_summary = cp.summary.clone()
+            previous_read_files = cp.read_files.clone()
+            previous_modified_files = cp.modified_files.clone()
+        },
+        .None => (),
     }
     let specs: Vec<ToolSpec> = Tools.specs()
     let system: str = Prompt.build(PromptInput {
@@ -131,6 +138,8 @@ priv fn build_compaction_view(cwd: str) -> CompactionView needs { Tools, Prompt,
         system,
         tools: specs,
         previous_summary,
+        previous_read_files,
+        previous_modified_files,
     }
 }
 
@@ -201,16 +210,30 @@ priv fn compact_loop_with(
         },
     }
     let older: Vec<Message> = []
+    let prefix_messages: Vec<Message> = []
     for i in 0..plan.split_index {
-        if i < view.entries.len() && !view.entries[i].synthetic {
-            older.push(view.entries[i].message.clone())
+        if i < view.entries.len() {
+            prefix_messages.push(view.entries[i].message.clone())
+            if !view.entries[i].synthetic {
+                older.push(view.entries[i].message.clone())
+            }
         }
     }
+    let ops: CompactionFileOps = merge_file_operations(
+        view.previous_read_files,
+        view.previous_modified_files,
+        older,
+    )
     let strategy_name: str = CompactionStrategy.name()
     let summary: SummaryResult = try {
         Summarizer.summarize(SummaryRequest {
             older_messages: older,
+            prefix_messages,
+            system: view.system.clone(),
+            tools: view.tools.clone(),
             previous_summary: plan.previous_summary.clone(),
+            read_files: ops.read_files.clone(),
+            modified_files: ops.modified_files.clone(),
             strategy: strategy_name.clone(),
         })?
     } catch {
@@ -229,12 +252,20 @@ priv fn compact_loop_with(
             after_messages: count_before,
         }
     }
+    let ops_text: str = format_file_operations(ops)
+    let summary_text: str = if ops_text.len() > 0u64 {
+        "${summary.text.trim_end()}${ops_text}"
+    } else {
+        summary.text.clone()
+    }
     let events: Vec<SessionEvent> = SessionStore.events()
     let candidate_seq: u64 = next_event_seq(events)
     let candidate_cp: CompactionCheckpoint = CompactionCheckpoint {
         shadow_from_seq: plan.shadow_from_seq,
         shadow_through_seq: plan.shadow_through_seq,
-        summary: summary.text.clone(),
+        summary: summary_text.clone(),
+        read_files: ops.read_files.clone(),
+        modified_files: ops.modified_files.clone(),
         kept_from_seq: plan.kept_from_seq,
         anchor_seq: plan.anchor_seq,
         strategy: strategy_name.clone(),
@@ -260,7 +291,9 @@ priv fn compact_loop_with(
     let committed: CompactionCheckpoint = CompactionCheckpoint {
         shadow_from_seq: plan.shadow_from_seq,
         shadow_through_seq: plan.shadow_through_seq,
-        summary: summary.text.clone(),
+        summary: summary_text.clone(),
+        read_files: ops.read_files.clone(),
+        modified_files: ops.modified_files.clone(),
         kept_from_seq: plan.kept_from_seq,
         anchor_seq: plan.anchor_seq,
         strategy: strategy_name,

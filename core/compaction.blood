@@ -44,6 +44,15 @@ pub struct CompactionView {
     pub tools: Vec<ToolSpec> = [],
     /// Summary from the latest active checkpoint (for previousSummary chaining).
     pub previous_summary: str = "",
+    /// Cumulative file operations from the previous checkpoint chain.
+    pub previous_read_files: Vec<str> = [],
+    pub previous_modified_files: Vec<str> = [],
+}
+
+@derive(std.Show, std.Eq)
+pub struct CompactionFileOps {
+    pub read_files: Vec<str> = [],
+    pub modified_files: Vec<str> = [],
 }
 
 /// Pure selection result: where to split the projected view and what to keep verbatim.
@@ -72,8 +81,17 @@ pub struct CompactionError {
 }
 
 pub struct SummaryRequest {
+    /// The messages being shadowed, used by independent (Pi-style) summarizers.
     pub older_messages: Vec<Message> = [],
+    /// The exact projected prefix up to the split (including a previous checkpoint summary),
+    /// used by cache-friendly prefix-replay summarizers.
+    pub prefix_messages: Vec<Message> = [],
+    pub system: str = "",
+    pub tools: Vec<ToolSpec> = [],
     pub previous_summary: str = "",
+    /// Cumulative file operations (previous checkpoint + newly shadowed messages).
+    pub read_files: Vec<str> = [],
+    pub modified_files: Vec<str> = [],
     pub strategy: str = "",
 }
 
@@ -177,6 +195,125 @@ pub fn build_compaction_budget(
         tail_tokens,
         explicit_limit,
     }
+}
+
+@derive(std.Json)
+struct ToolFileArgs {
+    pub path: Option<str> = .None,
+    @std.Json(rename: "file_path") pub file_path: Option<str> = .None,
+    @std.Json(rename: "filePath") pub file_path_camel: Option<str> = .None,
+    pub filename: Option<str> = .None,
+    pub file: Option<str> = .None,
+    @std.Json(rename: "absolute_path") pub absolute_path: Option<str> = .None,
+}
+
+priv fn tool_call_path(arguments: str) -> str {
+    let args: ToolFileArgs = try {
+        std.json.decode<ToolFileArgs>(arguments)?
+    } catch {
+        std.json.Bad { .. } => return "",
+    }
+    if args.path is .Some(v) {
+        if v.trim().len() > 0u64 { return v.trim().clone() }
+    }
+    if args.file_path is .Some(v) {
+        if v.trim().len() > 0u64 { return v.trim().clone() }
+    }
+    if args.file_path_camel is .Some(v) {
+        if v.trim().len() > 0u64 { return v.trim().clone() }
+    }
+    if args.filename is .Some(v) {
+        if v.trim().len() > 0u64 { return v.trim().clone() }
+    }
+    if args.file is .Some(v) {
+        if v.trim().len() > 0u64 { return v.trim().clone() }
+    }
+    if args.absolute_path is .Some(v) {
+        if v.trim().len() > 0u64 { return v.trim().clone() }
+    }
+    ""
+}
+
+/// Extracts read/modified file paths from assistant tool calls (`read` vs `write`/`edit`).
+pub fn extract_file_operations(msgs: Vec<Message>) -> CompactionFileOps {
+    let reads: Vec<str> = []
+    let mods: Vec<str> = []
+    for m in msgs {
+        if !(m.role is .Assistant) { continue }
+        for tc in m.tool_calls {
+            if tc.name == "read" {
+                let path: str = tool_call_path(tc.arguments)
+                if path.len() > 0u64 && !reads.contains(path) { reads.push(path) }
+            } else if tc.name == "write" || tc.name == "edit" {
+                let path: str = tool_call_path(tc.arguments)
+                if path.len() > 0u64 && !mods.contains(path) { mods.push(path) }
+            }
+        }
+    }
+    let read_only: Vec<str> = []
+    for r in reads {
+        if !mods.contains(r) && !read_only.contains(r) { read_only.push(r.clone()) }
+    }
+    read_only.sort()
+    mods.sort()
+    CompactionFileOps { read_files: read_only, modified_files: mods }
+}
+
+/// Merges previous checkpoint file lists with newly shadowed messages; modified files win over
+/// read-only entries, and paths are deduplicated/sorted for deterministic summaries.
+pub fn merge_file_operations(previous_read: Vec<str>, previous_modified: Vec<str>, msgs: Vec<Message>) -> CompactionFileOps {
+    let all_reads: Vec<str> = []
+    let all_mods: Vec<str> = []
+    for p in previous_read {
+        if p.len() > 0u64 && !all_reads.contains(p) { all_reads.push(p.clone()) }
+    }
+    for p in previous_modified {
+        if p.len() > 0u64 && !all_mods.contains(p) { all_mods.push(p.clone()) }
+    }
+    let new_ops: CompactionFileOps = extract_file_operations(msgs)
+    for p in new_ops.read_files {
+        if !all_reads.contains(p) { all_reads.push(p.clone()) }
+    }
+    for p in new_ops.modified_files {
+        if !all_mods.contains(p) { all_mods.push(p.clone()) }
+    }
+    let read_only: Vec<str> = []
+    for p in all_reads {
+        if !all_mods.contains(p) && !read_only.contains(p) { read_only.push(p.clone()) }
+    }
+    read_only.sort()
+    all_mods.sort()
+    CompactionFileOps { read_files: read_only, modified_files: all_mods }
+}
+
+pub fn format_file_operations(ops: CompactionFileOps) -> str {
+    let out: str = ""
+    if ops.read_files.len() > 0u64 {
+        out.push("\n\n<read-files>\n")
+        out.push(std.text.join(ops.read_files, "\n"))
+        out.push("\n</read-files>")
+    }
+    if ops.modified_files.len() > 0u64 {
+        out.push("\n\n<modified-files>\n")
+        out.push(std.text.join(ops.modified_files, "\n"))
+        out.push("\n</modified-files>")
+    }
+    out
+}
+
+priv fn file_ops_context(read_files: Vec<str>, modified_files: Vec<str>) -> str {
+    let out: str = ""
+    if modified_files.len() > 0u64 {
+        out.push("Modified files (exact paths):\n- ")
+        out.push(std.text.join(modified_files, "\n- "))
+        out.push("\n")
+    }
+    if read_files.len() > 0u64 {
+        out.push("Read files (exact paths):\n- ")
+        out.push(std.text.join(read_files, "\n- "))
+        out.push("\n")
+    }
+    out
 }
 
 /// Pi-style strategy: token budget chooses the recent tail, with a 4-message protection floor;
@@ -364,12 +501,51 @@ pub layer PiSummarizer: Summarizer needs { Model } {
             body.push(req.previous_summary)
             body.push("\n\nNewer messages to incorporate:\n")
         }
+        let ops_text: str = file_ops_context(req.read_files, req.modified_files)
+        if ops_text.len() > 0u64 {
+            body.push("Cumulative file operations (preserve exact paths):\n")
+            body.push(ops_text)
+            body.push("\nNewer messages to incorporate:\n")
+        }
         body.push(compaction_transcript(req.older_messages))
         let reply: ModelReply = try {
             Model.complete(ModelRequest {
                 system: PI_SUMMARY_SYSTEM,
                 messages: [Message { role: .User, content: body }],
                 tools: [],
+            })?
+        } catch {
+            ModelError { message, kind, retryable, .. } => fail CompactionError {
+                message,
+                kind,
+                retryable,
+            },
+        }
+        SummaryResult { text: reply.text }
+    }
+}
+
+/// Cache-friendly prefix replay summarizer: replays the exact system prompt + projected prefix
+/// (same tools/messages prefix as the main request) and appends only a short summary instruction,
+/// so providers with prefix KV caching can reuse the main conversation prefix.
+pub layer ReplayPrefixSummarizer: Summarizer needs { Model } {
+    fn summarize(req: SummaryRequest) -> SummaryResult fails { CompactionError } {
+        let messages: Vec<Message> = []
+        for m in req.prefix_messages {
+            messages.push(m.clone())
+        }
+        let instruction: str = "Do not continue the task or call tools. Produce a compact structured summary of the conversation above so work can continue. Use short sections: Goal; User instructions/constraints; Decisions; Files/paths (exact); Commands/results; Errors/fixes; Open tasks. Carry forward still-relevant details from any previous summary and preserve exact paths, identifiers, command lines and user promises; do not invent facts or drop unresolved tasks."
+        let ops_text: str = file_ops_context(req.read_files, req.modified_files)
+        if ops_text.len() > 0u64 {
+            instruction.push("\n\nCumulative file operations to preserve:\n")
+            instruction.push(ops_text)
+        }
+        messages.push(Message { role: .User, content: instruction })
+        let reply: ModelReply = try {
+            Model.complete(ModelRequest {
+                system: req.system.clone(),
+                messages,
+                tools: req.tools.clone(),
             })?
         } catch {
             ModelError { message, kind, retryable, .. } => fail CompactionError {

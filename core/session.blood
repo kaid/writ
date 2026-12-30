@@ -18,6 +18,9 @@ pub struct CompactionCheckpoint {
     @std.Json(rename: "shadowFromSeq") pub shadow_from_seq: u64 = 0u64,
     @std.Json(rename: "shadowThroughSeq") pub shadow_through_seq: u64 = 0u64,
     pub summary: str = "",
+    /// Cumulative file operations carried by the checkpoint chain (exact paths).
+    @std.Json(omit_empty: true, rename: "readFiles") pub read_files: Vec<str> = [],
+    @std.Json(omit_empty: true, rename: "modifiedFiles") pub modified_files: Vec<str> = [],
     @std.Json(rename: "keptFromSeq") pub kept_from_seq: u64 = 0u64,
     /// Optional user-message event seq injected verbatim after the summary (single-turn split
     /// keeps the exact original goal alongside the recent assistant/tool steps).
