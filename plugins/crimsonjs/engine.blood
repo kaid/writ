@@ -3443,8 +3443,9 @@ fn Engine.json_write(mut e: Engine, v0: Value, key: str, holder: Value, replacer
                         }
                         let child: Value = e.heap.arr_get(id, i)
                         let ik: str = std.text.show(i.to_f64())
-                        let wrote: bool = e.json_write(child, ik, mut_v, replacer, mut out, mut active, space, depth + 1u32)?
-                        if !wrote { out.push("null") }
+                        let child_out: str = ""
+                        let wrote: bool = e.json_write(child, ik, mut_v, replacer, mut child_out, mut active, space, depth + 1u32)?
+                        if wrote { out.push(child_out) } else { out.push("null") }
                         i += 1u32
                     }
                     if pretty {
@@ -3472,45 +3473,33 @@ fn Engine.json_write(mut e: Engine, v0: Value, key: str, holder: Value, replacer
                             keys = e.obj_keys_vec(id)
                         }
                     }
-                    let pairs: Vec<str> = Vec.new<str>()
-                    let vals: Vec<Value> = Vec.new<Value>()
+                    let pretty_all: bool = space.len() > 0u64
+                    out.push("{")
+                    let emitted = 0u64
                     let i = 0u64
                     while i < keys.len() {
-                        let kv: Value = if use_replacer {
-                            e.obj_lookup(id, keys[i].clone())?
-                        } else {
-                            match e.heap.obj_get(id, keys[i].clone()) {
-                                .Some(v) => v,
-                                .None => Value.Undefined,
+                        let k: str = keys[i].clone()
+                        let kv: Value = match e.heap.obj_get(id, k.clone()) {
+                            .Some(v) => v,
+                            .None => Value.Undefined,
+                        }
+                        let child_out: str = ""
+                        let wrote: bool = e.json_write(kv, k.clone(), mut_v, replacer, mut child_out, mut active, space, depth + 1u32)?
+                        if wrote {
+                            if emitted > 0u64 { out.push(",") }
+                            if pretty_all {
+                                out.push("\n")
+                                out.push(json_indent(space, depth + 1u32))
                             }
-                        }
-                        let piece: str = ""
-                        // test whether the property survives replacer/undefined omission
-                        let tmp_active: Vec<u32> = Vec.new<u32>()
-                        let keep: bool = e.json_is_emitted(kv, keys[i].clone(), mut_v, replacer)?
-                        if keep {
-                            pairs.push(keys[i].clone())
-                            vals.push(kv)
+                            out.push(json_quote(k.clone()))
+                            out.push(":")
+                            if space.len() > 0u64 { out.push(" ") }
+                            out.push(child_out)
+                            emitted += 1u64
                         }
                         i += 1u64
                     }
-                    let pretty: bool = space.len() > 0u64 && pairs.len() > 0u64
-                    out.push("{")
-                    i = 0u64
-                    while i < pairs.len() {
-                        if i > 0u64 { out.push(",") }
-                        if pretty {
-                            out.push("\n")
-                            out.push(json_indent(space, depth + 1u32))
-                        }
-                        out.push(json_quote(pairs[i].clone()))
-                        out.push(":")
-                        if space.len() > 0u64 { out.push(" ") }
-                        let w: bool = e.json_write(vals[i], pairs[i].clone(), mut_v, replacer, mut out, mut active, space, depth + 1u32)?
-                        if !w { out.push("null") }
-                        i += 1u64
-                    }
-                    if pretty {
+                    if pretty_all && emitted > 0u64 {
                         out.push("\n")
                         out.push(json_indent(space, depth))
                     }
@@ -3525,18 +3514,47 @@ fn Engine.json_write(mut e: Engine, v0: Value, key: str, holder: Value, replacer
     }
 }
 
-fn Engine.json_is_emitted(mut e: Engine, v: Value, key: str, holder: Value, replacer: Value) -> bool fails { Fault, JsThrow } {
-    let mut_v: Value = v
-    if e.is_callable(replacer) {
-        let rargs: Vec<Value> = Vec.new<Value>()
-        rargs.push(e.str_val(key)?)
-        rargs.push(mut_v)
-        mut_v = e.call_value(replacer, holder, rargs)?
+fn Engine.json_revive(mut e: Engine, holder: Value, name: str, reviver: Value) -> Value fails { Fault, JsThrow } {
+    let val: Value = e.get_prop(holder, name.clone())?
+    match val {
+        .Cell(id) => match e.heap.cell(id) {
+            .Arr(_) => {
+                let len: u32 = e.heap.arr_len(id)
+                let i = 0u32
+                while i < len {
+                    let old: Value = e.heap.arr_get(id, i)
+                    let ik: str = std.text.show(i.to_f64())
+                    let nv: Value = e.json_revive(val, ik, reviver)?
+                    if is_undef(nv) {
+                        e.heap.arr_set(id, i, Value.Undefined)?
+                    } else {
+                        e.heap.arr_set(id, i, nv)?
+                    }
+                    i += 1u32
+                }
+            }
+            .Obj(_) => {
+                let keys: Vec<str> = e.obj_keys_vec(id)
+                let i = 0u64
+                while i < keys.len() {
+                    let k: str = keys[i].clone()
+                    let nv: Value = e.json_revive(val, k.clone(), reviver)?
+                    if is_undef(nv) {
+                        e.heap.obj_delete(id, k)?
+                    } else {
+                        e.heap.obj_set(id, k, nv)?
+                    }
+                    i += 1u64
+                }
+            }
+            _ => {}
+        },
+        _ => {}
     }
-    if is_undef(mut_v) || e.is_callable(mut_v) {
-        return false
-    }
-    true
+    let rargs: Vec<Value> = Vec.new<Value>()
+    rargs.push(e.str_val(name)?)
+    rargs.push(val)
+    return e.call_value(reviver, holder, rargs)?
 }
 
 fn Engine.json_stringify_all(mut e: Engine, v: Value, replacer: Value, space: str) -> Value fails { Fault, JsThrow } {
@@ -3638,10 +3656,16 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
     }
     if id == N_JSON_PARSE {
         let src: str = e.to_string_val(a0)?
-        return e.json_parse_text(src)?
+        let parsed: Value = e.json_parse_text(src)?
+        if argc > 1u64 && e.is_callable(a1) {
+            let holder_id: u32 = e.heap.alloc_obj(0u32)?
+            e.heap.obj_set(holder_id, "", parsed)?
+            return e.json_revive(Value.Cell(holder_id), "", a1)?
+        }
+        return parsed
     }
     if id == N_JSON_STRINGIFY {
-        let rep: Value = if argc > 1u64 && e.is_callable(a1) { a1 } else { Value.Undefined }
+        let rep: Value = if argc > 1u64 { a1 } else { Value.Undefined }
         let sp: str = ""
         if argc > 2u64 {
             match a2 {
@@ -3744,7 +3768,42 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
         return Value.Bool(yes)
     }
     if id == N_ARRAY_FROM {
-        let mut_out: Vec<Value> = e.iter_values(a0)?
+        if is_undef(a0) || a0 == Value.Null {
+            let ev = e.make_error("TypeError", "undefined or null is not iterable")?
+            fail .Thrown(ev)
+        }
+        let use_iter: bool = false
+        match a0 {
+            .Cell(cid) => match e.heap.cell(cid) {
+                .Arr(_) => { use_iter = true }
+                .Str(_) => { use_iter = true }
+                _ => {
+                    let itf: Value = e.get_prop(a0, sym_iter_key())?
+                    if e.is_callable(itf) { use_iter = true }
+                }
+            },
+            _ => {
+                let itf: Value = e.get_prop(a0, sym_iter_key())?
+                if e.is_callable(itf) { use_iter = true }
+            }
+        }
+        let mut_out: Vec<Value> = Vec.new<Value>()
+        if use_iter {
+            mut_out = e.iter_values(a0)?
+        } else {
+            let lv: Value = e.get_prop(a0, "length")?
+            let ln: f64 = e.to_number(lv)?
+            let mut_len: i64 = 0i64
+            if ln == ln && ln > 0.0 {
+                if ln > 4294967295.0 { mut_len = 4294967295i64 } else { mut_len = ln.to_i64() }
+            }
+            let ii = 0i64
+            while ii < mut_len {
+                let iv: Value = e.get_prop(a0, format_num(ii.to_f64()))?
+                mut_out.push(iv)
+                ii += 1i64
+            }
+        }
         if e.is_callable(a1) {
             let n: u64 = mut_out.len()
             let j = 0u64
@@ -4437,30 +4496,71 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
             }
             let sn: u32 = e.heap.arr_len(arr)
             if sn > 1u32 {
-                let si = 1u32
-                while si < sn {
-                    let cur: Value = e.heap.arr_get(arr, si)
-                    let sj: u32 = si
-                    while sj > 0u32 {
-                        let prev: Value = e.heap.arr_get(arr, sj - 1u32)
-                        let cmp: f64 = if e.is_callable(a0) {
-                            let sargs: Vec<Value> = Vec.new<Value>()
-                            sargs.push(prev)
-                            sargs.push(cur)
-                            let rv: Value = e.call_value(a0, Value.Undefined, sargs)?
-                            let rn: f64 = e.to_number(rv)?
-                            if rn != rn { 0.0 } else { rn }
-                        } else {
-                            let sp: str = e.to_string_val(prev)?
-                            let sc: str = e.to_string_val(cur)?
-                            str_cmp(sp, sc).to_f64()
+                // Bottom-up merge sort: stable O(n log n) even with a JS comparator.
+                let src_vals: Vec<Value> = Vec.filled<Value>(sn.to_u64(), Value.Undefined)
+                let dst_vals: Vec<Value> = Vec.filled<Value>(sn.to_u64(), Value.Undefined)
+                let fi = 0u32
+                while fi < sn {
+                    src_vals[fi.to_u64()] = e.heap.arr_get(arr, fi)
+                    fi += 1u32
+                }
+                let width: u64 = 1u64
+                let total: u64 = sn.to_u64()
+                while width < total {
+                    let base: u64 = 0u64
+                    while base < total {
+                        let mid: u64 = if base + width < total { base + width } else { total }
+                        let end: u64 = if base + width + width < total { base + width + width } else { total }
+                        let li: u64 = base
+                        let ri: u64 = mid
+                        let oi: u64 = base
+                        while li < mid && ri < end {
+                            let lv: Value = src_vals[li]
+                            let rv: Value = src_vals[ri]
+                            let cmp: f64 = if e.is_callable(a0) {
+                                let sargs: Vec<Value> = Vec.new<Value>()
+                                sargs.push(lv)
+                                sargs.push(rv)
+                                let crv: Value = e.call_value(a0, Value.Undefined, sargs)?
+                                let rn: f64 = e.to_number(crv)?
+                                if rn != rn { 0.0 } else { rn }
+                            } else {
+                                let lstr: str = e.to_string_val(lv)?
+                                let rstr: str = e.to_string_val(rv)?
+                                str_cmp(lstr, rstr).to_f64()
+                            }
+                            if cmp <= 0.0 {
+                                dst_vals[oi] = lv
+                                li += 1u64
+                            } else {
+                                dst_vals[oi] = rv
+                                ri += 1u64
+                            }
+                            oi += 1u64
                         }
-                        if cmp <= 0.0 { break }
-                        e.heap.arr_set(arr, sj, prev)?
-                        sj -= 1u32
+                        while li < mid {
+                            dst_vals[oi] = src_vals[li]
+                            li += 1u64
+                            oi += 1u64
+                        }
+                        while ri < end {
+                            dst_vals[oi] = src_vals[ri]
+                            ri += 1u64
+                            oi += 1u64
+                        }
+                        base += width + width
                     }
-                    e.heap.arr_set(arr, sj, cur)?
-                    si += 1u32
+                    let ci = 0u64
+                    while ci < total {
+                        src_vals[ci] = dst_vals[ci]
+                        ci += 1u64
+                    }
+                    width += width
+                }
+                let wi = 0u32
+                while wi < sn {
+                    e.heap.arr_set(arr, wi, src_vals[wi.to_u64()])?
+                    wi += 1u32
                 }
             }
             return Value.Cell(arr)

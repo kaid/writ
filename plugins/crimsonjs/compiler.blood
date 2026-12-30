@@ -1672,6 +1672,12 @@ fn Compiler.compile_expr(mut c: Compiler, eid: u32) {
         c.compile_assign(e)
         return
     }
+    if k == NK_MEMBER || k == NK_INDEX || k == NK_CALL {
+        if c.chain_has_optional(eid) {
+            c.compile_chain(eid)
+            return
+        }
+    }
     if k == NK_MEMBER {
         c.compile_member(e)
         return
@@ -1713,13 +1719,207 @@ fn Compiler.compile_expr(mut c: Compiler, eid: u32) {
     c.emit(I0(OP_CONST_UNDEF))
 }
 
+fn Compiler.chain_has_optional(c: Compiler, eid: u32) -> bool {
+    let cur: u32 = eid
+    while cur != 0u32 {
+        let n = c.node(cur)
+        if n.kind == NK_MEMBER {
+            if (n.d & OPTIONAL) != 0u32 { return true }
+            cur = n.a
+        } else if n.kind == NK_INDEX {
+            if (n.c & OPTIONAL) != 0u32 { return true }
+            cur = n.a
+        } else if n.kind == NK_CALL {
+            if (n.c & OPTIONAL) != 0u32 { return true }
+            cur = n.a
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// Compile a postfix chain containing at least one optional step.
+/// Short-circuits jump to one chain end with a single undefined result, skipping
+/// key expressions, arguments and later property accesses in the chain.
+fn Compiler.compile_chain(mut c: Compiler, eid: u32) {
+    let ops: Vec<u32> = Vec.new<u32>()
+    let cur: u32 = eid
+    while cur != 0u32 {
+        let n = c.node(cur)
+        if n.kind == NK_MEMBER || n.kind == NK_INDEX || n.kind == NK_CALL {
+            ops.push(cur)
+            cur = n.a
+        } else {
+            break
+        }
+    }
+    let exits: Vec<u32> = Vec.new<u32>()
+    c.compile_expr(cur)
+    let i: i64 = ops.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let id: u32 = ops[i.to_u64()]
+        let n = c.node(id)
+        if n.kind == NK_MEMBER {
+            let has_call: bool = i > 0i64 && c.node(ops[(i - 1i64).to_u64()]).kind == NK_CALL
+            if (n.d & OPTIONAL) != 0u32 {
+                c.emit(I0(OP_DUP))
+                let jnull = c.pc()
+                c.emit(IA(OP_JIF_NULLISH, 0u32))
+                let jcont = c.pc()
+                c.emit(IA(OP_JUMP, 0u32))
+                let null_pc = c.pc()
+                c.patch(jnull, null_pc)
+                c.emit(I0(OP_POP))
+                c.emit(I0(OP_CONST_UNDEF))
+                exits.push(c.pc())
+                c.emit(IA(OP_JUMP, 0u32))
+                let cont_pc = c.pc()
+                c.patch(jcont, cont_pc)
+            }
+            if has_call {
+                let call = c.node(ops[(i - 1i64).to_u64()])
+                c.emit(I0(OP_DUP))
+                let nm = c.src_text(n.b, n.c)
+                let idx = c.intern(nm)
+                c.emit(IA(OP_CONST_STR, idx))
+                c.emit(I0(OP_GET_PROP))
+                if (call.c & OPTIONAL) != 0u32 {
+                    c.emit(I0(OP_DUP))
+                    let jnull2 = c.pc()
+                    c.emit(IA(OP_JIF_NULLISH, 0u32))
+                    let jcont2 = c.pc()
+                    c.emit(IA(OP_JUMP, 0u32))
+                    let null2_pc = c.pc()
+                    c.patch(jnull2, null2_pc)
+                    c.emit(I0(OP_POP))
+                    c.emit(I0(OP_POP))
+                    c.emit(I0(OP_CONST_UNDEF))
+                    exits.push(c.pc())
+                    c.emit(IA(OP_JUMP, 0u32))
+                    let cont2_pc = c.pc()
+                    c.patch(jcont2, cont2_pc)
+                }
+                let spread = c.compile_args(call.b)
+                if spread {
+                    c.emit(I0(OP_CALL_SPREAD))
+                } else {
+                    let argc = c.list_items(call.b).len().to_u32()
+                    c.emit(IA(OP_CALL, argc))
+                }
+                i -= 2i64
+                continue
+            }
+            let nm = c.src_text(n.b, n.c)
+            let idx = c.intern(nm)
+            c.emit(IA(OP_CONST_STR, idx))
+            c.emit(I0(OP_GET_PROP))
+            i -= 1i64
+            continue
+        }
+        if n.kind == NK_INDEX {
+            let has_call: bool = i > 0i64 && c.node(ops[(i - 1i64).to_u64()]).kind == NK_CALL
+            if (n.c & OPTIONAL) != 0u32 {
+                c.emit(I0(OP_DUP))
+                let jnull = c.pc()
+                c.emit(IA(OP_JIF_NULLISH, 0u32))
+                let jcont = c.pc()
+                c.emit(IA(OP_JUMP, 0u32))
+                let null_pc = c.pc()
+                c.patch(jnull, null_pc)
+                c.emit(I0(OP_POP))
+                c.emit(I0(OP_CONST_UNDEF))
+                exits.push(c.pc())
+                c.emit(IA(OP_JUMP, 0u32))
+                let cont_pc = c.pc()
+                c.patch(jcont, cont_pc)
+            }
+            c.compile_expr(n.b)
+            if has_call {
+                let call = c.node(ops[(i - 1i64).to_u64()])
+                c.emit(I0(OP_DUP2))
+                c.emit(I0(OP_GET_ELEM))
+                let kt = c.alloc_temp()
+                let ft = c.alloc_temp()
+                let tt = c.alloc_temp()
+                c.emit(IA(OP_TEMP_SET, ft))
+                c.emit(IA(OP_TEMP_SET, kt))
+                c.emit(IA(OP_TEMP_SET, tt))
+                c.emit(IA(OP_TEMP_GET, tt))
+                c.emit(IA(OP_TEMP_GET, ft))
+                if (call.c & OPTIONAL) != 0u32 {
+                    c.emit(I0(OP_DUP))
+                    let jnull2 = c.pc()
+                    c.emit(IA(OP_JIF_NULLISH, 0u32))
+                    let jcont2 = c.pc()
+                    c.emit(IA(OP_JUMP, 0u32))
+                    let null2_pc = c.pc()
+                    c.patch(jnull2, null2_pc)
+                    c.emit(I0(OP_POP))
+                    c.emit(I0(OP_POP))
+                    c.emit(I0(OP_CONST_UNDEF))
+                    exits.push(c.pc())
+                    c.emit(IA(OP_JUMP, 0u32))
+                    let cont2_pc = c.pc()
+                    c.patch(jcont2, cont2_pc)
+                }
+                let spread = c.compile_args(call.b)
+                if spread {
+                    c.emit(I0(OP_CALL_SPREAD))
+                } else {
+                    let argc = c.list_items(call.b).len().to_u32()
+                    c.emit(IA(OP_CALL, argc))
+                }
+                i -= 2i64
+                continue
+            }
+            c.emit(I0(OP_GET_ELEM))
+            i -= 1i64
+            continue
+        }
+        // Standalone call op.
+        if (n.c & OPTIONAL) != 0u32 {
+            c.emit(I0(OP_DUP))
+            let jnull = c.pc()
+            c.emit(IA(OP_JIF_NULLISH, 0u32))
+            let jcont = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            let null_pc = c.pc()
+            c.patch(jnull, null_pc)
+            c.emit(I0(OP_POP))
+            c.emit(I0(OP_CONST_UNDEF))
+            exits.push(c.pc())
+            c.emit(IA(OP_JUMP, 0u32))
+            let cont_pc = c.pc()
+            c.patch(jcont, cont_pc)
+        }
+        let ft = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, ft))
+        c.emit(I0(OP_CONST_UNDEF))
+        c.emit(IA(OP_TEMP_GET, ft))
+        let spread = c.compile_args(n.b)
+        if spread {
+            c.emit(I0(OP_CALL_SPREAD))
+        } else {
+            let argc = c.list_items(n.b).len().to_u32()
+            c.emit(IA(OP_CALL, argc))
+        }
+        i -= 1i64
+    }
+    let end_pc = c.pc()
+    let k = 0u64
+    while k < exits.len() {
+        c.patch(exits[k], end_pc)
+        k += 1u64
+    }
+}
+
 fn Compiler.compile_member(mut c: Compiler, e: Node) {
     c.compile_expr(e.a)
     if (e.d & OPTIONAL) != 0u32 {
         c.emit(I0(OP_DUP))
         let jnull = c.pc()
         c.emit(IA(OP_JIF_NULLISH, 0u32))
-        c.emit(I0(OP_POP))
         let nm = c.src_text(e.b, e.c)
         let idx = c.intern(nm)
         c.emit(IA(OP_CONST_STR, idx))

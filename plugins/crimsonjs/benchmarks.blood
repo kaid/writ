@@ -1,11 +1,18 @@
 namespace crimsonjs
 
-fn run_src(src: str) -> str fails { Fault, JsThrow, ParseErr, LexErr } {
+struct BenchRun {
+    value: str,
+    used: u64,
+    peak: u64,
+}
+
+fn run_src(src: str) -> BenchRun fails { Fault, JsThrow, ParseErr, LexErr } {
     let pr = parse(src)?
     let c = compile(pr)
     let e = Engine.new(c, 64u64 * 1024u64 * 1024u64, 0u64)?
     let v = Engine.run(mut e)?
-    e.eval_value(v)?
+    let value: str = e.eval_value(v)?
+    BenchRun { value: value, used: e.heap.used, peak: e.heap.peak_used }
 }
 
 struct Case { name: str, src: str }
@@ -18,33 +25,50 @@ test "crimsonjs benchmarks" {
             Case { name: "array_builtins_20k", src: "(()=>{let a=[]; for(let i=0;i<20000;i++) a.push(i); return a.filter(x=>x%2===0).map(x=>x*2).reduce((x,y)=>x+y,0);})()" },
             Case { name: "json_roundtrip", src: "(()=>{let a=[]; for(let i=0;i<1000;i++) a.push({i:i,s:'x'+i}); let out=0; for(let k=0;k<20;k++){let t=JSON.stringify(a);let b=JSON.parse(t);out+=b.length;} return out;})()" },
             Case { name: "property_1m", src: "(()=>{let o={x:0}; for(let i=0;i<1000000;i++){o.x=(o.x+i)|0;} return o.x;})()" },
+            Case { name: "closure_calls_200k", src: "(()=>{let mk=()=>{let n=0; return ()=>++n}; let f=mk(); let s=0; for(let i=0;i<200000;i++) s=(s+f())|0; return s;})()" },
+            Case { name: "method_calls_100k", src: "(()=>{function P(x){this.x=x} P.prototype.add=function(k){return this.x+k}; let o=new P(7); let s=0; for(let i=0;i<100000;i++) s=(s+o.add(i))|0; return s;})()" },
+            Case { name: "nested_props_200k", src: "(()=>{let o={a:{b:{c:0}}}; for(let i=0;i<200000;i++){o.a.b.c=(o.a.b.c+i)|0;} return o.a.b.c;})()" },
+            Case { name: "array_push_read_200k", src: "(()=>{let a=[]; for(let i=0;i<200000;i++) a.push(i); let s=0; for(let i=0;i<200000;i++) s=(s+a[i])|0; return s;})()" },
+            Case { name: "array_callbacks_50k", src: "(()=>{let a=[]; for(let i=0;i<50000;i++) a.push(i); return a.filter(x=>x%3===0).map(x=>x*2).reduce((x,y)=>x+y,0);})()" },
+            Case { name: "string_ops_10k", src: "(()=>{let out=''; for(let i=0;i<10000;i++){let s='a,b,c,d'.split(',').map(x=>x.toUpperCase()).join('-'); out=s.slice(0,3);} return out;})()" },
+            Case { name: "json_nested_1k_x3", src: "(()=>{let a=[]; for(let i=0;i<1000;i++) a.push({id:i,name:'x'+i,tags:['a','b'],meta:{v:i*2}}); let n=0; for(let k=0;k<3;k++){let t=JSON.stringify(a); let b=JSON.parse(t); n+=b.length;} return n;})()" },
+            Case { name: "try_catch_20k", src: "(()=>{function f(x){try{if(x%2===0)throw new Error('e'); return x;}catch(e){return e.message.length;}} let s=0; for(let i=0;i<20000;i++) s+=f(i); return s;})()" },
+            Case { name: "async_await_2k", src: "(async()=>{let s=0; for(let i=0;i<2000;i++) s+=await Promise.resolve(i); return s;})()" },
+            Case { name: "destructure_100k", src: "(()=>{let o={a:1,b:2}; let s=0; for(let i=0;i<100000;i++){let {a,b}=o; s=(s+a+b+i)|0;} return s;})()" },
+            Case { name: "sort_20k", src: "(()=>{let a=[]; for(let i=0;i<20000;i++) a.push((i*7919)%20000); a.sort((x,y)=>x-y); return a[0]+a[19999];})()" },
         ]
         for c in cases {
-            let ok = false
+            let valid = false
             let last: str = ""
+            let last_used: u64 = 0u64
+            let max_peak: u64 = 0u64
             let k = 0u64
-            while k < 2u64 {
-                let r = run_src(c.src) ?? "ERR"
-                last = r.clone()
-                ok = last != "ERR"
+            while k < 1u64 {
+                let r: BenchRun = run_src(c.src) ?? BenchRun { value: "ERR", used: 0u64, peak: 0u64 }
+                last = r.value.clone()
+                last_used = r.used
+                if r.peak > max_peak { max_peak = r.peak }
+                valid = last != "ERR"
                 k += 1u64
             }
-            if !ok {
-                let _ = std.sys.Stdio.write_out("crimsonjs\t${c.name}\tERROR\t${last}\n")?
+            if !valid {
+                let _ = std.sys.Stdio.write_out("crimsonjs\t${c.name}\tERROR\t${last}\t${last_used}\t${max_peak}\n")?
                 continue
             }
             let iters = 0u64
             let elapsed_ns = 0u64
-            while elapsed_ns < 500_000_000u64 {
+            while elapsed_ns < 400_000_000u64 {
                 let t0 = std.sys.Clock.now()
-                let r = run_src(c.src) ?? "ERR"
+                let r: BenchRun = run_src(c.src) ?? BenchRun { value: "ERR", used: 0u64, peak: 0u64 }
                 let t1 = std.sys.Clock.now()
-                last = r.clone()
+                last = r.value.clone()
+                last_used = r.used
+                if r.peak > max_peak { max_peak = r.peak }
                 elapsed_ns += t1 - t0
                 iters += 1u64
             }
             let ms = (elapsed_ns.to_f64() / 1000000.0) / iters.to_f64()
-            let _ = std.sys.Stdio.write_out("crimsonjs\t${c.name}\t${ms}\t${iters}\t${last}\n")?
+            let _ = std.sys.Stdio.write_out("crimsonjs\t${c.name}\t${ms}\t${iters}\t${last}\t${last_used}\t${max_peak}\n")?
         }
     }
 }

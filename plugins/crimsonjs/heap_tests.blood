@@ -61,6 +61,9 @@ test "heap respects mem_limit" {
         i += 1u64
     }
     assert failed
+    assert h.peak_used > 0u64
+    assert h.peak_used <= h.limit
+    assert h.used == h.peak_used
     assert h.verify()
 }
 
@@ -72,9 +75,12 @@ test "heap envs and reset" {
     assert h.env_parent(child) == parent
     assert h.env_get(child, 1u32) == Value.Cell(parent)
     assert h.verify()
+    assert h.peak_used == h.used
     h.reset()
     assert h.used == 0u64
+    assert h.peak_used == 0u64
     assert h.verify()
     let s = h.str_cell("again")?
     assert h.str_of(s) == "again"
+    assert h.peak_used == h.used
 }

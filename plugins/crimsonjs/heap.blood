@@ -90,6 +90,8 @@ pub struct Heap {
     pub bytes: Vec<u8>,
     pub limit: u64 = 0u64,
     pub used: u64 = 0u64,
+    /// High-water mark of `used` since creation or the last reset.
+    pub peak_used: u64 = 0u64,
 }
 
 pub fn Heap.new(limit: u64) -> Heap {
@@ -101,6 +103,7 @@ pub fn Heap.new(limit: u64) -> Heap {
         bytes: Vec.with_capacity<u8>(1024u64),
         limit: limit,
         used: 0u64,
+        peak_used: 0u64,
     }
 }
 
@@ -111,6 +114,7 @@ pub fn Heap.reset(mut h: Heap) {
     h.slots.clear()
     h.bytes.clear()
     h.used = 0u64
+    h.peak_used = 0u64
 }
 
 fn Heap.charge(mut h: Heap, n: u64) -> () fails { Fault } {
@@ -124,6 +128,9 @@ fn Heap.charge(mut h: Heap, n: u64) -> () fails { Fault } {
         }
     }
     h.used += n
+    if h.used > h.peak_used {
+        h.peak_used = h.used
+    }
 }
 
 pub fn Heap.cell(h: Heap, id: u32) -> Cell {
