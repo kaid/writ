@@ -95,7 +95,6 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "jump.latest" { return pick(zh, "↓ Jump to latest message · Ctrl+End", "↓ 跳到最新消息 · Ctrl+End") }
     if key == "hint.send" { return pick(zh, "send", "发送") }
     if key == "hint.complete" { return pick(zh, "complete", "补全") }
-    if key == "hint.newline" { return pick(zh, "newline", "换行") }
     if key == "hint.effort" { return pick(zh, "effort", "effort") }
     if key == "hint.stop" { return pick(zh, "stop", "停止") }
     if key == "hint.clear" { return pick(zh, "clear", "清空") }
