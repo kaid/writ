@@ -574,12 +574,12 @@ test "model and jobs panels populate, select and send their actions" {
     assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
     assert state.panel is .Models
     assert on_ui(mut state, UiMsg.ModelsLoaded { choices: [
-        writ.core.ModelChoice { model: "iceman-contributor-free", label: "free" },
-        writ.core.ModelChoice { model: "deepseek-v4.1-flash", label: "deepseek" },
+        writ.core.ModelChoice { provider: "opencode", model: "iceman-contributor-free", label: "free" },
+        writ.core.ModelChoice { provider: "opencode", model: "deepseek-v4.1-flash", label: "deepseek" },
     ] }) is .Redraw
     assert state.panel_items.len() == 2u64
-    assert state.panel_items[0].value == "iceman-contributor-free"
-    assert state.panel_items[0].label == "free"
+    assert state.panel_items[0].value == "opencode/iceman-contributor-free"
+    assert state.panel_items[0].label == "opencode · free"
     assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
     assert state.panel_cursor == 1u64
     let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
@@ -605,7 +605,7 @@ test "model and jobs panels populate, select and send their actions" {
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     assert queued.len() == 4u64
     let m0 = match queued[0] { .ListModels => true, _ => false }
-    let m1 = match queued[1] { .SetModel { spec } => spec == "deepseek-v4.1-flash", _ => false }
+    let m1 = match queued[1] { .SetModel { spec } => spec == "opencode/deepseek-v4.1-flash", _ => false }
     let m2 = match queued[2] { .ListJobs => true, _ => false }
     let m3 = match queued[3] { .KillJob { id } => id == "job-1", _ => false }
     assert m0 && m1 && m2 && m3
@@ -1624,7 +1624,7 @@ test "long input wraps visually and tall input scrolls vertically to the caret" 
 
 test "empty-effort entries fall back to current effort and Tick redraws only while busy" {
     let state = State { cwd: "/work", input: tui.TextInputState.multiline(), current_effort: "medium" }
-    state.entries = [Entry { who: "writ", text: "legacy", reasoning: "why" }]
+    state.entries = [Entry { who: "writ", text: "older", reasoning: "why" }]
     let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
     app.draw { mut v => draw(mut state, mut v) }
     assert app.ansi_str().contains("147;186;237")

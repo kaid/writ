@@ -398,10 +398,14 @@ pub fn Heap.obj_set_id(mut h: Heap, obj_id: u32, key_id: u32, val: Value) -> () 
     h.cells[obj_id.to_u64()] = Cell.Obj(ObjCell { proto: o.proto, props: ns })
 }
 
-/// Removes an own property by rebuilding the property blob without it.
+/// Removes an own property by rebuilding the property blob without it. Looks the key up in the
+/// intern table first: deleting a key that was never interned cannot remove anything, so it must
+/// not allocate a canonical key cell.
 pub fn Heap.obj_delete(mut h: Heap, obj_id: u32, key: str) -> () fails { Fault } {
-    let key_id = h.key_cell(key)?
-    h.obj_delete_id(obj_id, key_id)?
+    match h.key_intern.lookup(key) {
+        .Some(key_id) => h.obj_delete_id(obj_id, key_id)?,
+        .None => (),
+    }
 }
 
 pub fn Heap.obj_delete_id(mut h: Heap, obj_id: u32, key_id: u32) -> () fails { Fault } {

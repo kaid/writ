@@ -397,10 +397,20 @@ pub fn mcp_specs(config: McpConfig) -> Vec<writ.core.ToolSpec> needs { std.sys.F
     out
 }
 
+priv fn release_mcp_u64(move s: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn release_mcp_specs(move s: std.sync.Shared<std.sync.Mutex<Vec<writ.core.ToolSpec>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
 pub layer McpTools(move config: McpConfig): writ.core.Tools needs { writ.core.Tools, std.sys.Fs, std.sys.Process } {
     let cache_ready: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     let cache_specs: std.sync.Shared<std.sync.Mutex<Vec<writ.core.ToolSpec>>> = std.sync.Shared.new_mutex<Vec<writ.core.ToolSpec>>([])
     let conns: std.sync.Shared<std.sync.Mutex<Vec<McpConn>>> = std.sync.Shared.new_mutex<Vec<McpConn>>([])
+    defer release_mcp_u64(move cache_ready);
+    defer release_mcp_specs(move cache_specs);
     defer shutdown_conns(move conns);
 
     fn specs() -> Vec<writ.core.ToolSpec> {

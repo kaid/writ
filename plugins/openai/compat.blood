@@ -411,7 +411,7 @@ pub struct OpenAiConfig {
     /// Optional per-model effort capability rules (exact id or glob, first exact / most specific glob).
     pub effort_rules: Vec<EffortRule> = [],
     /// Provider route id (`opencode`, `vercel`, ...). Assistant reasoning is replayed only from
-    /// messages stamped with this same route; empty preserves legacy unscoped replay.
+    /// messages stamped with this same route.
     pub provider_id: str = "",
 }
 
@@ -451,8 +451,7 @@ priv fn to_api_message(m: writ.core.Message, provider_id: str) -> ApiMessage {
             }
             let content: Option<str> = if m.content.len() > 0 { .Some(m.content.clone()) } else { .None }
             // Provider-private replay state (reasoning) only travels within the same route.
-            let replay_reasoning: bool = m.reasoning.len() > 0 &&
-                (provider_id.len() == 0u64 || m.provider == provider_id)
+            let replay_reasoning: bool = m.reasoning.len() > 0 && m.provider == provider_id
             let reasoning: Option<str> = if replay_reasoning { .Some(m.reasoning.clone()) } else { .None }
             ApiMessage { role: "assistant", content, reasoning, tool_calls: calls }
         },
@@ -735,7 +734,7 @@ priv fn fetch_remote_models(cfg: OpenAiConfig) -> Vec<writ.core.ModelChoice> nee
         if seen { continue }
         let name: str = match m.name { .Some(v) => v.trim().clone(), .None => "" }
         let label: str = if name.len() > 0u64 && name != id { "${name}  (${id})" } else { id.clone() }
-        out.push(writ.core.ModelChoice { model: id, label })
+        out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: id, label })
     }
     out
 }
@@ -757,7 +756,7 @@ priv fn read_disk_models(cfg: OpenAiConfig) -> (Vec<writ.core.ModelChoice>, u64)
     for m in file.models {
         if m.model.len() > 0u64 {
             let label: str = if m.label.len() > 0u64 { m.label.clone() } else { m.model.clone() }
-            out.push(writ.core.ModelChoice { model: m.model.clone(), label })
+            out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: m.model.clone(), label })
         }
     }
     (out, file.fetched_at_ns)
@@ -794,17 +793,28 @@ priv fn merge_model_choices(cfg: OpenAiConfig, base: Vec<writ.core.ModelChoice>)
     if base.len() > 0u64 {
         for c in base { out.push(c.clone()) }
     } else {
-        for c in cfg.fallback_models { out.push(c.clone()) }
+        for c in cfg.fallback_models {
+            out.push(writ.core.ModelChoice {
+                provider: cfg.provider_id.clone(),
+                model: c.model.clone(),
+                effort: c.effort.clone(),
+                label: c.label.clone(),
+            })
+        }
     }
     for m in cfg.models {
         let seen = false
         for c in out { if c.model == m { seen = true } }
-        if !seen { out.push(writ.core.ModelChoice { model: m.clone(), label: m.clone() }) }
+        if !seen {
+            out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: m.clone(), label: m.clone() })
+        }
     }
     if cfg.model.len() > 0u64 {
         let seen = false
         for c in out { if c.model == cfg.model { seen = true } }
-        if !seen { out.push(writ.core.ModelChoice { model: cfg.model.clone(), label: cfg.model.clone() }) }
+        if !seen {
+            out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: cfg.model.clone(), label: cfg.model.clone() })
+        }
     }
     out
 }

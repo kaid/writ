@@ -290,3 +290,14 @@ test "engine expression stack discipline" {
     assert runjs("let i = 0; let s = ''; for (let j = 0; j < 3; j++) s += j; s")? == "012"
     assert runjs("let i = 0; let a = { x: i++ }; let b = { y: a.x++, z: ++a.x }; b.y + ',' + b.z + ',' + a.x")? == "0,2,2"
 }
+
+test "cyclic prototype chain lookup terminates" {
+    assert runjs("let a = {}; let b = {}; Object.setPrototypeOf(a, b); Object.setPrototypeOf(b, a); String(a.missing)")? == "undefined"
+    assert runjs("let a = {}; let b = {}; Object.setPrototypeOf(a, b); Object.setPrototypeOf(b, a); Object.keys(a).length")? == "0"
+}
+
+test "delete on missing properties and object keys" {
+    assert runjs("let o = {a:1}; delete o.a; Object.keys(o).length")? == "0"
+    assert runjs("let o = {}; delete o.nope")? == "true"
+    assert runjs("let o = {}; o.x = 1; delete o['x']; 'x' in o")? == "false"
+}

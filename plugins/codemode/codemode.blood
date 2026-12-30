@@ -666,8 +666,13 @@ priv fn tool_allowed(allowlist: str, name: str) -> bool {
     false
 }
 
+priv fn release_codemode_store(move s: std.sync.Shared<std.sync.Mutex<Vec<StoreKv>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
 pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, std.sys.Clock } {
     let store_state: std.sync.Shared<std.sync.Mutex<Vec<StoreKv>>> = std.sync.Shared.new_mutex<Vec<StoreKv>>([])
+    defer release_codemode_store(move store_state);
 
     fn specs() -> Vec<writ.core.ToolSpec> {
         let base: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()

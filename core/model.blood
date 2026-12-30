@@ -75,7 +75,7 @@ pub struct ModelReply {
 
 @derive(std.Show, std.Eq)
 pub struct ModelChoice {
-    /// Provider route id (`opencode`, `vercel`, ...); empty for legacy single-provider choices.
+    /// Provider route id (`opencode`, `vercel`, ...).
     pub provider: str = "",
     pub model: str,
     pub effort: str = "",

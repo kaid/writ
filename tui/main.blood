@@ -3204,12 +3204,8 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             if s.panel is .Models {
                 let items: Vec<PanelItem> = []
                 for c in choices {
-                    let qualified: str = if c.provider.len() > 0u64 { "${c.provider}/${c.model}" } else { c.model.clone() }
-                    let base_label: str = if c.label.len() > 0u64 {
-                        if c.provider.len() > 0u64 { "${c.provider} · ${c.label}" } else { c.label.clone() }
-                    } else {
-                        qualified.clone()
-                    }
+                    let qualified: str = "${c.provider}/${c.model}"
+                    let base_label: str = if c.label.len() > 0u64 { "${c.provider} · ${c.label}" } else { qualified.clone() }
                     let is_current: bool = label_matches_model(s.model, qualified)
                     let cur_mark: str = tr(s.lang, "panel.current")
                     let label: str = if is_current { "${base_label}${cur_mark}" } else { base_label }
@@ -3459,14 +3455,19 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let rt = tui.Runtime.new<UiMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     let inbox = std.sync.Channel<UiMsg>.new(64u64)
-    let jobs = std.sync.Channel<Job>.new(8u64)
+    // The UI event loop produces both the job commands and the approval decisions, so neither
+    // queue may ever block it: an unbounded jobs queue keeps typing/slash commands flowing while
+    // the worker is stuck in a long turn or tool call, and unbounded approval decisions let a
+    // y/n keypress be delivered without waiting for the worker.
+    let jobs = std.sync.Channel.unbounded<Job>()
     let job_sink = jobs.sink()
     let ui_sink = inbox.sink()
     let poll_sink = inbox.sink()
+    let approval_ch = std.sync.Channel.unbounded<bool>()
+    let approval_sink = approval_ch.sink()
     let waker = wake.waker()
-    let cancel_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
-    let approval_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
-    let stop_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    // Cooperative per-turn cancel request shared with the UI thread as a lock-free atomic.
+    let cancel_flag: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     let activity_enabled: bool = (std.sys.Env.var("WRIT_PROGRAM_STATUS") ?? "1") != "0"
     // UI language: WRIT_LANG overrides the profile's `lang` field; English is the default.
     let env_lang: Option<str> = std.sys.Env.var("WRIT_LANG")
@@ -3475,9 +3476,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     // Restore this session's last selected model/effort (per-session prefs sidecar), then the
     // visible transcript and rough context usage.
     let prefs: writ.core.ModelPrefs = writ.core.SessionPrefs.load()
-    if prefs.provider.len() > 0u64 { let _ = writ.core.ModelSwitch.select_provider(prefs.provider) }
-    if prefs.model.len() > 0u64 { let _ = writ.core.ModelSwitch.select_model(prefs.model) }
-    if prefs.effort.len() > 0u64 { let _ = writ.core.ModelSwitch.select_effort(prefs.effort) }
+    restore_model_prefs(prefs)
     writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
     writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
     let current_label: str = writ.core.ModelSwitch.current()
@@ -3504,13 +3503,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         let worker = fork {
             let lang: str = worker_lang.clone()
             let worker_flag = cancel_flag.share()
-            let worker_approval = approval_flag.share()
             let approval_mode: u64 = initial_approval
-            defer std.sync.Shared.release_mutex(move worker_flag)
-            defer std.sync.Shared.release_mutex(move worker_approval)
+            defer std.sync.Shared.release_atomic(move worker_flag)
             loop {
                 let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-                let _ = std.sync.Shared.with_mutex(worker_flag, { mut v => v = 0u64 })
                 match job {
                     .SetApprovalMode { mode } => {
                         approval_mode = approval_mode_to_num(mode)
@@ -3631,9 +3627,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         if writ.core.SessionControl.resume(id) {
                             let current: str = writ.core.SessionControl.current_id()
                             let prefs = writ.core.SessionPrefs.load()
-                            if prefs.provider.len() > 0u64 { let _ = writ.core.ModelSwitch.select_provider(prefs.provider) }
-                            if prefs.model.len() > 0u64 { let _ = writ.core.ModelSwitch.select_model(prefs.model) }
-                            if prefs.effort.len() > 0u64 { let _ = writ.core.ModelSwitch.select_effort(prefs.effort) }
+                            restore_model_prefs(prefs)
                             writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
                             writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
                             let msgs = writ.core.SessionStore.messages()
@@ -3724,7 +3718,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                     let _ = ui_sink.send(msg)
                                     let _ = waker.wake()
                                 } },
-                                { => std.sync.Shared.with_mutex(worker_flag, { v => v != 0u64 }) },
+                                { => cancel_requested(worker_flag) },
                                 { req => {
                                     let ask: bool = if approval_mode == 2u64 {
                                         false
@@ -3734,29 +3728,35 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                         req.name == "bash" && is_dangerous_command(req.arguments)
                                     }
                                     if !ask { return true }
-                                    let _ = std.sync.Shared.with_mutex(worker_approval, { mut v => v = 0u64 })
+                                    // Drop a stale decision from a superseded prompt before asking.
+                                    let draining = true
+                                    while draining {
+                                        match approval_ch.try_recv() {
+                                            .Ok(_) => (),
+                                            .Err(_) => draining = false,
+                                        }
+                                    }
                                     let _ = ui_sink.send(UiMsg.ApprovalRequest { id: req.id.clone(), name: req.name.clone(), arguments: req.arguments.clone() })
                                     let _ = waker.wake()
                                     let allowed = false
                                     let waiting = true
                                     while waiting {
-                                        if std.sync.Shared.with_mutex(worker_flag, { v => v != 0u64 }) {
+                                        if cancel_requested(worker_flag) {
                                             waiting = false
                                         } else {
-                                            let decision: u64 = std.sync.Shared.with_mutex(worker_approval, { v => v })
-                                            if decision == 1u64 {
-                                                allowed = true
-                                                waiting = false
-                                            } else if decision == 2u64 {
-                                                waiting = false
-                                            } else {
-                                                let slept: bool = try {
-                                                    std.tasks.sleep(std.time.Duration { ns: 30_000_000i64 })?
-                                                    true
-                                                } catch {
-                                                    std.tasks.Cancelled { .. } => false,
-                                                }
-                                                if !slept { waiting = false }
+                                            let decision: Option<bool> = try {
+                                                Option.Some(approval_ch.recv()?)
+                                            } catch {
+                                                std.sync.ChannelClosed { .. } => Option.None,
+                                            }
+                                            match decision {
+                                                .Some(allow) => {
+                                                    allowed = allow
+                                                    waiting = false
+                                                },
+                                                .None => {
+                                                    waiting = false
+                                                },
                                             }
                                         }
                                     }
@@ -3766,6 +3766,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         } catch {
                             writ.core.LoopError { message, cancelled, kind, retryable } => Result.Err(writ.core.LoopError { message, cancelled, kind, retryable }),
                         }
+                        // Clear the per-turn cancel request before announcing completion, so the
+                        // UI observes busy=false only after the cancellation state is clean.
+                        clear_cancel(worker_flag)
                         let was_ok = outcome is .Ok(_)
                         match outcome {
                             .Ok(report) => {
@@ -3784,14 +3787,15 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     },
                 }
+                // The job's busy-clearing reply has been sent: clear any cancel request raised
+                // while the UI was busy for it so it cannot leak into the next job.
+                clear_cancel(worker_flag)
             }
         }
         let poller = fork {
-            let stop = stop_flag.share()
-            defer std.sync.Shared.release_mutex(move stop)
+            // The poller stops when its task scope is cancelled (`sleep` fails with Cancelled).
             let tick = 0u64
             loop {
-                if std.sync.Shared.with_mutex(stop, { v => v != 0u64 }) { break }
                 if tick % 8u64 == 0u64 {
                     let finished = writ.core.JobBoard.poll()
                     if finished.len() > 0u64 {
@@ -3830,7 +3834,14 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 draw(mut s, mut v)
                 publish_activity(mut s)
             },
-            on_ui,
+            { mut s, move msg =>
+                // A new turn can only start after the UI processed this terminal reply; clear
+                // any cancel request issued while it was still busy so it cannot leak forward.
+                let ends_turn: bool = msg is .Done { .. } || msg is .Failed { .. } || msg is .Cancelled { .. }
+                let act = on_ui(mut s, move msg)
+                if ends_turn { clear_cancel(cancel_flag) }
+                act
+            },
             { mut s, ev, rx => {
                 if s.approval_id.len() > 0u64 {
                     match ev {
@@ -3838,26 +3849,26 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             if kind == terminal.KEY_RELEASE { return .None }
                             let ctrl_c = (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3)
                             if ctrl_c {
-                                let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 2u64 })
-                                let _ = std.sync.Shared.with_mutex(cancel_flag, { mut v => v = 1u64 })
+                                let _ = approval_sink.send(false)
+                                request_cancel(cancel_flag)
                                 s.approval_id = ""
                                 s.status = tr(s.lang, "status.cancelling")
                                 return .Redraw
                             }
                             if code == 'y' || code == 'Y' {
-                                let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 1u64 })
+                                let _ = approval_sink.send(true)
                                 s.approval_id = ""
                                 s.status = tr(s.lang, "status.thinking")
                                 return .Redraw
                             }
                             if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
-                                let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 2u64 })
+                                let _ = approval_sink.send(false)
                                 s.approval_id = ""
                                 s.status = tr(s.lang, "status.denied_thinking")
                                 return .Redraw
                             }
                             if code == terminal.KEY_ENTER && s.input.text().trim().len() == 0u64 {
-                                let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 1u64 })
+                                let _ = approval_sink.send(true)
                                 s.approval_id = ""
                                 s.status = tr(s.lang, "status.thinking")
                                 return .Redraw
@@ -3870,36 +3881,56 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     }
                 }
                 if s.busy && is_interrupt_key(ev) {
-                    let _ = std.sync.Shared.with_mutex(cancel_flag, { mut v => v = 1u64 })
+                    request_cancel(cancel_flag)
                     s.status = tr(s.lang, "status.cancelling")
                     return .Redraw
                 }
                 on_event(mut s, ev, rx, job_sink)
             } },
         )
-        // Exiting (including /quit while a turn is streaming) must not wait for the in-flight
-        // model request: cancel both tasks first so Channel.recv/sleep and HTTP reads abort.
-        let _ = std.sync.Shared.with_mutex(stop_flag, { mut v => v = 1u64 })
-        let _ = std.sync.Shared.with_mutex(cancel_flag, { mut v => v = 1u64 })
+        // Leave the scope normally so it joins both tasks before cleanup. Request cooperative
+        // cancellation for the running turn, close the queues (waking any blocked recv/send) and
+        // cancel the two tasks so sleep and in-flight HTTP/pipe waits abort. Exiting never waits
+        // for the model to finish its answer.
+        request_cancel(cancel_flag)
         std.sync.Channel.close(jobs)
+        std.sync.Channel.close(approval_ch)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move poller)
         // tui.run has already closed the terminal host (restoring screen/cursor). Clear the Rex
-        // Program Activity / OSC 9;4 state, then exit without waiting for an in-flight request.
+        // Program Activity / OSC 9;4 state before the scope join completes and we exit.
         clear_activity(activity_enabled)
-        let exit_code: u8 = if status == 0i32 { 0u8 } else { 1u8 }
-        std.sys.Process.exit(exit_code)
     }
     std.sync.Sink.release(job_sink)
     std.sync.Sink.release(ui_sink)
     std.sync.Sink.release(poll_sink)
-    std.sync.Shared.release_mutex(move stop_flag)
-    std.sync.Shared.release_mutex(move cancel_flag)
-    std.sync.Shared.release_mutex(move approval_flag)
+    std.sync.Sink.release(approval_sink)
+    std.sync.Shared.release_atomic(move cancel_flag)
     terminal.WakeChannel.close(move wake)
     std.sync.Channel.release(inbox)
     std.sync.Channel.release(jobs)
+    std.sync.Channel.release(approval_ch)
     if status == 0 { 0 } else { 1 }
+}
+
+/// Lock-free cooperative cancel flag helpers (shared between the UI thread and the worker task).
+priv fn cancel_requested(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) != 0u64 })
+}
+
+priv fn request_cancel(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+}
+
+priv fn clear_cancel(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, 0u64, std.sync.Ordering.Release) })
+}
+
+/// Restores per-session provider/model/effort preferences.
+priv fn restore_model_prefs(prefs: writ.core.ModelPrefs) needs { writ.core.ModelSwitch } {
+    let _ = writ.core.ModelSwitch.select_provider(prefs.provider)
+    let _ = writ.core.ModelSwitch.select_model(prefs.model)
+    let _ = writ.core.ModelSwitch.select_effort(prefs.effort)
 }
 
 /// Builds the active provider routes for the startup profile. `auto` activates every provider

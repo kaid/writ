@@ -4,7 +4,6 @@
 namespace writ.core
 
 pub const SESSION_LOG_VERSION: u64 = 2u64;
-pub const SESSION_LEGACY_VERSION: u64 = 1u64;
 pub const EVENT_META: str = "meta";
 pub const EVENT_MESSAGE: str = "message";
 pub const EVENT_COMPACTION: str = "compaction";
@@ -39,12 +38,11 @@ pub struct CompactionCheckpoint {
 pub struct ShadowMark {
     @std.Json(rename: "fromSeq") pub from_seq: u64 = 0u64,
     @std.Json(rename: "throughSeq") pub through_seq: u64 = 0u64,
-    /// Audit label: `rewind`, `rollback`, `clear`, `replace`.
+    /// Audit label: `rewind`, `rollback`, `clear`.
     pub reason: str = "",
 }
 
-/// One append-only JSONL log record. Legacy files contain bare Message JSON lines (v=1, no
-/// `kind`); new logs tag every event with `v=2` and `kind`.
+/// One append-only JSONL log record: every event is tagged with `v=2` and `kind`.
 @derive(std.Json)
 pub struct SessionEvent {
     pub v: u64 = SESSION_LOG_VERSION,
@@ -66,8 +64,8 @@ pub fn meta_event(seq: u64) -> SessionEvent {
     SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_META }
 }
 
-pub fn message_event(seq: u64, msg: Message, version: u64) -> SessionEvent {
-    SessionEvent { v: version, seq, kind: EVENT_MESSAGE, message: Option.Some(msg.clone()) }
+pub fn message_event(seq: u64, msg: Message) -> SessionEvent {
+    SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_MESSAGE, message: Option.Some(msg.clone()) }
 }
 
 pub fn compaction_event(seq: u64, checkpoint: CompactionCheckpoint) -> SessionEvent {
@@ -95,16 +93,6 @@ pub fn next_event_seq(events: Vec<SessionEvent>) -> u64 {
         .Some(m) => m + 1u64,
         .None => 0u64,
     }
-}
-
-/// Effective log format version: 2 when the log contains v2 events/meta, 1 for pure legacy
-/// JSONL message logs. Empty logs report the current version.
-pub fn log_version(events: Vec<SessionEvent>) -> u64 {
-    let v = 0u64
-    for ev in events {
-        if ev.v > v { v = ev.v }
-    }
-    if v == 0u64 { SESSION_LOG_VERSION } else { v }
 }
 
 pub fn event_with_seq(ev: SessionEvent, seq: u64) -> SessionEvent {
@@ -306,19 +294,14 @@ pub fn raw_messages(events: Vec<SessionEvent>) -> Vec<Message> {
 pub service SessionStore {
     /// Projected model-facing messages derived from the append-only log.
     fn messages() -> Vec<Message>
-    /// Raw append-only log truth (legacy JSONL is loaded as v1 message events).
+    /// Raw append-only log truth.
     fn events() -> Vec<SessionEvent>
     fn append(msg: Message)
     /// Appends one event, assigning the next monotonic seq and current log version.
     fn append_event(event: SessionEvent)
     fn clear()
-    /// Legacy compatibility: appends a shadow marker hiding the current view, then appends the
-    /// replacement messages. Original log events are preserved.
-    fn replace(msgs: Vec<Message>)
     /// Projected message count.
     fn len() -> u64
-    /// Effective log format version (1 = legacy bare-message JSONL, 2 = event log).
-    fn version() -> u64
 }
 
 @derive(Copy, std.Show, std.Eq)
@@ -388,8 +371,7 @@ pub service SessionControl {
 /// Per-session last selected provider/model/effort, so resuming a session restores the selection.
 @derive(std.Json, std.Show, std.Eq)
 pub struct ModelPrefs {
-    /// Provider route id (`opencode`, `vercel`, ...); empty for prefs written before
-    /// multi-provider selection (resolved against the active provider).
+    /// Provider route id (`opencode`, `vercel`, ...).
     pub provider: str = "",
     pub model: str = "",
     pub effort: str = "",
@@ -410,9 +392,14 @@ pub layer NoSessionPrefs: SessionPrefs {
     }
 }
 
+priv fn release_memory_events(move s: std.sync.Shared<std.sync.Mutex<Vec<SessionEvent>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
 /// Minimal default: an in-memory append-only event log shared safely inside the process.
 pub layer MemorySession: SessionStore {
     let state: std.sync.Shared<std.sync.Mutex<Vec<SessionEvent>>> = std.sync.Shared.new_mutex<Vec<SessionEvent>>([meta_event(0u64)])
+    defer release_memory_events(move state);
 
     fn messages() -> Vec<Message> {
         let events: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
@@ -426,7 +413,7 @@ pub layer MemorySession: SessionStore {
     fn append(msg: Message) {
         let current: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
         let seq: u64 = next_event_seq(current)
-        let stored: SessionEvent = event_with_seq(message_event(seq, msg, SESSION_LOG_VERSION), seq)
+        let stored: SessionEvent = event_with_seq(message_event(seq, msg), seq)
         std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
     }
 
@@ -450,32 +437,9 @@ pub layer MemorySession: SessionStore {
         }
     }
 
-    fn replace(msgs: Vec<Message>) {
-        let current: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        let seq0: u64 = next_event_seq(current.clone())
-        if max_event_seq(current) is .Some(last_seq) {
-            let mark: SessionEvent = event_with_seq(shadow_event(seq0, ShadowMark {
-                from_seq: 0u64,
-                through_seq: last_seq,
-                reason: "replace",
-            }), seq0)
-            std.sync.Shared.with_mutex(state, { mut log => log.push(mark.clone()) })
-        }
-        let seq = next_event_seq(std.sync.Shared.with_mutex(state, { log => log.clone() }))
-        for m in msgs {
-            let stored: SessionEvent = event_with_seq(message_event(seq, m, SESSION_LOG_VERSION), seq)
-            std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
-            seq += 1u64
-        }
-    }
-
     fn len() -> u64 {
         let events: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
         project_messages(events).len()
     }
 
-    fn version() -> u64 {
-        let events: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        log_version(events)
-    }
 }

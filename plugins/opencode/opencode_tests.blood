@@ -132,7 +132,7 @@ test "opencode replays assistant reasoning_content without adding it elsewhere" 
     }
 }
 
-test "opencode drops reasoning from another provider route or legacy unattributed messages" {
+test "opencode drops reasoning from another provider route or unattributed messages" {
     let cfg = OpenCodeConfig {
         api_key: "test-key",
         base_url: "https://opencode.test/inference/go/openai/v1",
@@ -154,7 +154,7 @@ test "opencode drops reasoning from another provider route or legacy unattribute
                 writ.core.Message {
                     role: .Assistant,
                     content: "a2",
-                    reasoning: "legacy-unknown-provider",
+                    reasoning: "unattributed-reasoning",
                 },
                 writ.core.Message { role: .User, content: "q2" },
             ],
@@ -164,7 +164,7 @@ test "opencode drops reasoning from another provider route or legacy unattribute
         let seen = http.ClientStubCtrl.requests()
         let body = request_body_text(seen[seen.len() - 1u64])
         assert !body.contains("from-vercel")
-        assert !body.contains("legacy-unknown-provider")
+        assert !body.contains("unattributed-reasoning")
         assert !body.contains("\"reasoning_content\"")
     }
 }

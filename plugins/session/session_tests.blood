@@ -31,7 +31,6 @@ test "file session persists JSONL messages and reloads them" {
             assert ms[1].tool_calls[0].name == "read"
             assert ms[2].role is .Tool
             assert ms[2].tool_call_id == "c1"
-            assert writ.core.SessionStore.version() == 2u64
             writ.core.SessionStore.clear()
             assert writ.core.SessionStore.len() == 0u64
             // Clear is an appended shadow marker; the original messages remain in the log.
@@ -116,34 +115,6 @@ test "session control lists, resumes and creates sessions" {
     }
 }
 
-test "file session replace appends a shadow marker and keeps original log events" {
-    provide { std.sys.MemFs } {
-        let cfg = SessionConfig { path: "/data/replace.jsonl", id: "replace" }
-        provide { FileSession(cfg) } {
-            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "old one" })
-            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "old two" })
-            let before_events = writ.core.SessionStore.events().len()
-            writ.core.SessionStore.replace([
-                writ.core.Message { role: .System, content: "summary" },
-                writ.core.Message { role: .User, content: "recent" },
-            ])
-            assert writ.core.SessionStore.len() == 2u64
-            assert writ.core.SessionStore.events().len() == before_events + 3u64
-            let msgs = writ.core.SessionStore.messages()
-            assert msgs[0].role is .System
-            assert msgs[0].content == "summary"
-            assert msgs[1].content == "recent"
-        }
-        let file_text: str = std.sys.Fs.read_text("/data/replace.jsonl")?
-        assert file_text.lines().len() == 6u64
-        assert file_text.contains("summary")
-        assert file_text.contains("recent")
-        // Append-only: the replaced originals and shadow marker are still in the file.
-        assert file_text.contains("old one")
-        assert file_text.contains("\"kind\":\"shadow\"")
-    }
-}
-
 test "branch_to copies a prefix into a new session and keeps the old session file" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
         std.sys.Env.Test.set("HOME", "/home/t")
@@ -207,30 +178,26 @@ test "file session persists per-session model and effort prefs" {
 }
 
 
-test "legacy JSONL loads as v1 and future appends preserve original lines" {
+test "malformed log lines are skipped while valid events load" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/data")?
-        let legacy = "{\"role\":\"User\",\"content\":\"old question\"}\n{\"role\":\"Assistant\",\"content\":\"old answer\"}\n"
-        std.sys.Fs.write("/data/legacy.jsonl", std.bytes.of_str(legacy))?
-        let cfg = SessionConfig { path: "/data/legacy.jsonl", id: "legacy" }
+        let bad = "not json\n{\"v\":2,\"seq\":1,\"kind\":\"message\",\"message\":{\"role\":\"User\",\"content\":\"old question\"}}\n{\"v\":2,\"seq\":2,\"kind\":\"message\",\"message\":{\"role\":\"Assistant\",\"content\":\"old answer\"}}\n"
+        std.sys.Fs.write("/data/mixed.jsonl", std.bytes.of_str(bad))?
+        let cfg = SessionConfig { path: "/data/mixed.jsonl", id: "mixed" }
         provide { FileSession(cfg) } {
-            assert writ.core.SessionStore.version() == 1u64
             assert writ.core.SessionStore.len() == 2u64
             let events = writ.core.SessionStore.events()
             assert events.len() == 2u64
-            assert events[0].v == 1u64
+            assert events[0].v == 2u64
             assert events[0].kind == "message"
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "new question" })
-            assert writ.core.SessionStore.version() == 2u64
             assert writ.core.SessionStore.len() == 3u64
         }
-        let text: str = std.sys.Fs.read_text("/data/legacy.jsonl")?
-        assert text.starts_with(legacy)
+        let text: str = std.sys.Fs.read_text("/data/mixed.jsonl")?
+        assert text.starts_with(bad)
         assert text.contains("new question")
-        assert text.lines().len() == 3u64
-        let cfg2 = SessionConfig { path: "/data/legacy.jsonl", id: "legacy" }
+        let cfg2 = SessionConfig { path: "/data/mixed.jsonl", id: "mixed" }
         provide { FileSession(cfg2) } {
-            assert writ.core.SessionStore.version() == 2u64
             assert writ.core.SessionStore.len() == 3u64
             let ms = writ.core.SessionStore.messages()
             assert ms[0].content == "old question"
@@ -238,7 +205,6 @@ test "legacy JSONL loads as v1 and future appends preserve original lines" {
         }
     }
 }
-
 test "file session compaction appends a checkpoint without rewriting raw messages" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "/data/compact.jsonl", id: "compact" }
@@ -273,7 +239,6 @@ test "file session compaction appends a checkpoint without rewriting raw message
         }
         let reload_cfg = SessionConfig { path: "/data/compact.jsonl", id: "compact" }
         provide { FileSession(reload_cfg) } {
-            assert writ.core.SessionStore.version() == 2u64
             assert writ.core.SessionStore.len() == 3u64
             let ms = writ.core.SessionStore.messages()
             assert ms[0].role is .System

@@ -892,10 +892,10 @@ test "loop emits provider token usage and computes cache hit rate" {
 test "pure projection applies shadow ranges, compaction checkpoints and goal anchors" {
     let events: Vec<SessionEvent> = [
         meta_event(0u64),
-        message_event(1u64, Message { role: .User, content: "u1" }, SESSION_LOG_VERSION),
-        message_event(2u64, Message { role: .Assistant, content: "a1" }, SESSION_LOG_VERSION),
-        message_event(3u64, Message { role: .User, content: "u2" }, SESSION_LOG_VERSION),
-        message_event(4u64, Message { role: .Assistant, content: "a2" }, SESSION_LOG_VERSION),
+        message_event(1u64, Message { role: .User, content: "u1" }),
+        message_event(2u64, Message { role: .Assistant, content: "a1" }),
+        message_event(3u64, Message { role: .User, content: "u2" }),
+        message_event(4u64, Message { role: .Assistant, content: "a2" }),
     ]
     let raw = project_messages(events)
     assert raw.len() == 4u64
@@ -928,7 +928,7 @@ test "pure projection applies shadow ranges, compaction checkpoints and goal anc
     assert fallback[1].content == "a1"
 
     // Events appended after the shadow marker are visible again.
-    events.push(message_event(7u64, Message { role: .User, content: "u3" }, SESSION_LOG_VERSION))
+    events.push(message_event(7u64, Message { role: .User, content: "u3" }))
     let future = project_messages(events)
     assert future.len() == 3u64
     assert future[2].content == "u3"
@@ -936,16 +936,16 @@ test "pure projection applies shadow ranges, compaction checkpoints and goal anc
     // Anchor goal injection and dangling tool-pair repair.
     let anchored: Vec<SessionEvent> = [
         meta_event(0u64),
-        message_event(1u64, Message { role: .User, content: "goal" }, SESSION_LOG_VERSION),
+        message_event(1u64, Message { role: .User, content: "goal" }),
         message_event(2u64, Message {
             role: .Assistant,
             tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }],
-        }, SESSION_LOG_VERSION),
-        message_event(3u64, Message { role: .Tool, content: "file", tool_call_id: "c1", name: "read" }, SESSION_LOG_VERSION),
+        }),
+        message_event(3u64, Message { role: .Tool, content: "file", tool_call_id: "c1", name: "read" }),
         message_event(4u64, Message {
             role: .Assistant,
             tool_calls: [ToolCall { id: "c2", name: "read", arguments: "{}" }],
-        }, SESSION_LOG_VERSION),
+        }),
     ]
     let anchor_cp = CompactionCheckpoint {
         shadow_from_seq: 1u64,

@@ -5396,6 +5396,7 @@ fn Engine.obj_lookup(mut e: Engine, id: u32, key: str) -> Value fails { Fault, J
                 mut_cur = 0u32
             }
         }
+        depth += 1u32
     }
     Value.Undefined
 }

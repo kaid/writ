@@ -533,12 +533,7 @@ priv fn replay_prefix_summary_request(req: SummaryRequest) -> ModelRequest {
     }
 }
 
-priv fn complete_summary(req: SummaryRequest, replay_prefix: bool) -> SummaryResult needs { Model } fails { CompactionError } {
-    let request: ModelRequest = if replay_prefix {
-        replay_prefix_summary_request(req)
-    } else {
-        independent_summary_request(req)
-    }
+priv fn complete_request(request: ModelRequest) -> SummaryResult needs { Model } fails { CompactionError } {
     let reply: ModelReply = try {
         Model.complete(request)?
     } catch {
@@ -549,6 +544,20 @@ priv fn complete_summary(req: SummaryRequest, replay_prefix: bool) -> SummaryRes
         },
     }
     SummaryResult { text: reply.text }
+}
+
+priv fn complete_summary(req: SummaryRequest, replay_prefix: bool) -> SummaryResult needs { Model } fails { CompactionError } {
+    if replay_prefix {
+        let first: SummaryResult = complete_request(replay_prefix_summary_request(req))?
+        if first.text.trim().len() > 0u64 {
+            return first
+        }
+        // The replay request carries the main request's tool schemas so the provider can reuse
+        // its KV-cache prefix, but a model may answer with a tool call instead of text. Retry
+        // once with an independent, tool-free request so compaction still makes progress.
+        return complete_request(independent_summary_request(req))?
+    }
+    complete_request(independent_summary_request(req))?
 }
 
 /// Default summarizer: an independent summary request (Pi-style) over the shadowed messages,

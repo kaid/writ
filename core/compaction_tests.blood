@@ -35,7 +35,7 @@ test "pi strategy threshold counts system prompt, tool schemas and provider usag
     let events: Vec<SessionEvent> = [meta_event(0u64)]
     for i in 0..9u64 {
         let role: Role = if i % 2u64 == 0u64 { .User } else { .Assistant }
-        events.push(message_event(i + 1u64, Message { role, content: "msg ${i}" }, SESSION_LOG_VERSION))
+        events.push(message_event(i + 1u64, Message { role, content: "msg ${i}" }))
     }
     let view = CompactionView {
         entries: project_log(events),
@@ -78,7 +78,7 @@ test "pi plan uses token budget while protecting the four-message floor" {
     let filler: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     for i in 0..10u64 {
         let role: Role = if i % 2u64 == 0u64 { .User } else { .Assistant }
-        events.push(message_event(i + 1u64, Message { role, content: filler.clone() }, SESSION_LOG_VERSION))
+        events.push(message_event(i + 1u64, Message { role, content: filler.clone() }))
     }
     let entries = project_log(events)
     let view = CompactionView { entries, system: "s", tools: [], previous_summary: "" }
@@ -478,5 +478,77 @@ test "executor forwards the configured summarizer mode to the summarizer" {
         assert report.compacted
         let msgs = SessionStore.messages()
         assert msgs[0].content.contains("FLAG")
+    }
+}
+
+/// Emulates a model that answers the replay summary request (which carries tool schemas) with a
+/// tool call and no text, but summarizes an independent, tool-free request.
+layer ReplayToolCallModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        if req.tools.len() > 0u64 {
+            return ModelReply { tool_calls: [ToolCall { id: "t1", name: "bash", arguments: "{}" }] }
+        }
+        ModelReply { text: "FALLBACK SUMMARY" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "FALLBACK SUMMARY" })
+        ModelReply { text: "FALLBACK SUMMARY" }
+    }
+}
+
+test "replay summarizer falls back to a tool-free request when the model only calls tools" {
+    provide { ReplayToolCallModel, ReplayPrefixSummarizer } {
+        let res = Summarizer.summarize(SummaryRequest {
+            older_messages: [
+                Message { role: .User, content: "u1" },
+                Message { role: .Assistant, content: "a1" },
+            ],
+            prefix_messages: [
+                Message { role: .User, content: "u1" },
+                Message { role: .Assistant, content: "a1" },
+            ],
+            system: "MAIN SYSTEM",
+            tools: [ToolSpec { name: "bash", description: "Run a command." }],
+            read_files: ["/a.txt"],
+            modified_files: [],
+            strategy: "pi-default",
+        })?
+        assert res.text == "FALLBACK SUMMARY"
+    }
+}
+
+/// Model whose summary completion returns nothing usable while normal turn replies still work.
+layer EmptySummaryModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply {}
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "answer" })
+        ModelReply { text: "answer" }
+    }
+}
+
+test "empty summary is reported as a compaction error, not silently retried" {
+    provide { MemorySession, NoTools, MinimalPrompt, EmptySummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "turn 1" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 1" })
+        SessionStore.append(Message { role: Role.User, content: "turn 2" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 2" })
+        SessionStore.append(Message { role: Role.User, content: "turn 3" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 3" })
+        let failed: bool = try {
+            let _ = AgentLoop.compact()?
+            false
+        } catch {
+            LoopError { message, .. } => message.contains("empty summary"),
+        }
+        assert failed
+        // Nothing was committed.
+        assert SessionStore.len() == 6u64
     }
 }

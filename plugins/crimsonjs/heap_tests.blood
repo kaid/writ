@@ -84,3 +84,24 @@ test "heap envs and reset" {
     assert h.str_of(s) == "again"
     assert h.peak_used == h.used
 }
+
+test "deleting unknown keys does not intern keys or allocate" {
+    let h = Heap.new(0u64)
+    let o = h.alloc_obj(0u32)?
+    h.obj_set(o, "a", Value.Num(1.0))?
+    let used_before = h.used
+    let keys_before = h.key_intern.len()
+    let i = 0u64
+    while i < 100u64 {
+        let key: str = "missing-key-${i}"
+        h.obj_delete(o, key)?
+        i += 1u64
+    }
+    assert h.key_intern.len() == keys_before
+    assert h.used == used_before
+    // Deleting an existing key still works and keeps the intern table unchanged.
+    h.obj_delete(o, "a")?
+    assert h.obj_get(o, "a") == Option.None
+    assert h.key_intern.len() == keys_before
+    assert h.verify()
+}

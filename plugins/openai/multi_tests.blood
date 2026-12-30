@@ -157,8 +157,8 @@ test "multi provider scopes reasoning replay to the same provider route" {
                 },
                 writ.core.Message {
                     role: .Assistant,
-                    content: "legacy",
-                    reasoning: "legacy-thought",
+                    content: "unattributed",
+                    reasoning: "unattributed-thought",
                 },
                 writ.core.Message { role: .User, content: "q2" },
             ],
@@ -171,7 +171,7 @@ test "multi provider scopes reasoning replay to the same provider route" {
         let body1 = route_body(seen1[seen1.len() - 1u64])
         assert body1.contains("\"reasoning_content\":\"oc-thought\"")
         assert !body1.contains("vx-thought")
-        assert !body1.contains("legacy-thought")
+        assert !body1.contains("unattributed-thought")
 
         assert writ.core.ModelSwitch.select("vercel/vx-group/vx-model")
         let r2 = writ.core.Model.complete(req)?
@@ -181,6 +181,25 @@ test "multi provider scopes reasoning replay to the same provider route" {
         let body2 = route_body(seen2[seen2.len() - 1u64])
         assert body2.contains("\"reasoning_content\":\"vx-thought\"")
         assert !body2.contains("oc-thought")
-        assert !body2.contains("legacy-thought")
+        assert !body2.contains("unattributed-thought")
+    }
+}
+
+test "multi provider accepts the vercel-ai-gateway alias" {
+    let routes = multi_routes()
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+        // Provider-qualified selection accepts the documented `vercel-ai-gateway` alias.
+        assert writ.core.ModelSwitch.select("vercel-ai-gateway/vx-group/vx-model low")
+        assert writ.core.ModelSwitch.current_provider() == "vercel"
+        assert writ.core.ModelSwitch.current_model() == "vx-group/vx-model"
+        assert writ.core.ModelSwitch.current_effort() == "low"
+        assert writ.core.ModelSwitch.select_model("vercel-ai-gateway/vx-group/vx-2")
+        assert writ.core.ModelSwitch.current_provider() == "vercel"
+        assert writ.core.ModelSwitch.current_model() == "vx-group/vx-2"
+        // Alias-qualified selection also works from the other active route.
+        assert writ.core.ModelSwitch.select_provider("opencode")
+        assert writ.core.ModelSwitch.select("vercel-ai-gateway/vx-group/vx-model high")
+        assert writ.core.ModelSwitch.current_provider() == "vercel"
+        assert writ.core.ModelSwitch.current_model() == "vx-group/vx-model"
     }
 }

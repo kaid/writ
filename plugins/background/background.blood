@@ -95,9 +95,19 @@ priv fn kill_job(jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>, id: str) -> 
     false
 }
 
+priv fn release_bg_jobs(move s: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn release_bg_reported(move s: std.sync.Shared<std.sync.Mutex<Vec<str>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
 pub layer BackgroundTools(move config: JobsConfig): writ.core.Tools, writ.core.JobBoard needs { writ.core.Tools, std.sys.Fs, std.sys.Process } {
     let jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>> = initial_jobs()
     let reported: std.sync.Shared<std.sync.Mutex<Vec<str>>> = initial_reported()
+    defer release_bg_jobs(move jobs);
+    defer release_bg_reported(move reported);
 
     fn specs() -> Vec<writ.core.ToolSpec> {
         let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()

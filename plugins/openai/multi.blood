@@ -44,18 +44,24 @@ priv fn multi_current(entries: Vec<ProviderEntry>, active: std.sync.Shared<std.s
 
 /// Splits a leading `provider/` prefix using known provider ids (longest match first), because
 /// model ids themselves may contain `/` (for example `deepseek/deepseek-v4.1-flash`).
+/// Accepted leading provider prefixes for a route id (longest match wins in [[multi_split]]).
+priv fn provider_prefixes(id: str) -> Vec<str> {
+    if id == "vercel" { ["vercel", "vercel-ai-gateway"] } else { [id.clone()] }
+}
+
 priv fn multi_split(entries: Vec<ProviderEntry>, text: str) -> Option<(u64, str)> {
     let best_idx: u64 = 0u64
     let best_len: u64 = 0u64
     let found = false
     let i = 0u64
     while i < entries.len() {
-        let id = entries[i].id.clone()
-        let plen: u64 = id.len()
-        if plen > best_len && text.len() > plen + 1u64 && text.starts_with("${id}/") {
-            best_len = plen
-            best_idx = i
-            found = true
+        for prefix in provider_prefixes(entries[i].id.clone()) {
+            let plen: u64 = prefix.len()
+            if plen > best_len && text.len() > plen + 1u64 && text.starts_with("${prefix}/") {
+                best_len = plen
+                best_idx = i
+                found = true
+            }
         }
         i += 1u64
     }
