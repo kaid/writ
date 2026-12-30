@@ -1,0 +1,156 @@
+# writ.core
+
+Seams + minimal defaults + manifest host + profile contract. Part of [writ](../README.md).
+
+## Architecture
+
+Everything that can vary is a Blood **service**; a replaceable **layer** implements it. The TUI
+composition picks the layers with `provide { ... }` and the loop only asks for the seams.
+
+| Seam | Default / current layer | Purpose |
+|---|---|---|
+| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel`, `writ.openai.MultiOpenAiModel` (composite over provider routes) | complete/stream and switch provider/model at runtime |
+| `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls |
+| `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
+| `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
+| `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
+| `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
+
+TUI startup activates **every** provider whose credential is reachable: OpenCode when its
+credential is available and Vercel AI Gateway when `AI_GATEWAY_API_KEY` / `WRIT_VERCEL_*` / pi
+auth is available. Both are composed into one `writ.openai.MultiOpenAiModel` layer (one engine per
+provider route) so `/model` can switch between them at runtime; when neither credential exists it
+falls back to `EchoModel` so the TUI still runs offline. `profile.model` can force a single route
+with `opencode`, `vercel` (alias `vercel-ai-gateway`) or `echo`; the default `auto` activates all
+credential-backed routes. Tools are always the built-in layer in the current composition.
+
+Today's wiring is static (Blood compiles trusted plugins into the binary). The manifest host is
+the contract for composition and validation; a future CLI/profile loader can use it to select
+and check plugins before `provide` runs.
+
+## Plugins and manifests (trusted)
+
+Every plugin is a trusted Blood source project with a `writ.plugin.json` manifest at its root:
+
+```json
+{
+  "id": "writ.tools",
+  "name": "Built-in coding tools",
+  "version": "0.1.0",
+  "kind": "tools",
+  "entry": "",
+  "description": "...",
+  "provides": ["tools.builtin"],
+  "requires": ["writ.core"],
+  "capabilities": ["fs", "process"],
+  "trusted": true
+}
+```
+
+- `id`, `name`, `version` are required and non-empty.
+- `kind` is free-form (`core`, `frontend`, `model`, `tools`, ...).
+- `provides` / `requires` name plugin ids; the host refuses missing requirements and duplicate ids.
+- `trusted` must be `true` for now: writ only loads trusted plugins.
+- `capabilities` is descriptive metadata.
+- Unknown JSON keys are ignored, so manifests can grow compatibly.
+
+Shipped manifests:
+
+| Project | id | kind | provides | requires |
+|---|---|---|---|---|
+| `core/` | `writ.core` | `core` | core defaults | — |
+| `plugins/opencode/` | `writ.opencode` | `model` | `model.opencode` | `writ.core` |
+| `plugins/vercel/` | `writ.vercel` | `model` | `model.vercel` | `writ.core` |
+| `plugins/tools/` | `writ.tools` | `tools` | `tools.builtin` | `writ.core` |
+| `plugins/mcp/` | `writ.mcp` | `tools` | `tools.mcp` | `writ.core` |
+| `plugins/codemode/` | `writ.codemode` | `tools` | `tools.codemode` | `writ.core` |
+| `tui/` | `writ.tui` | `frontend` | `frontend.tui` | `writ.core`, `writ.opencode`, `writ.vercel`, `writ.tools`, `writ.codemode` |
+
+`writ.core.Manifest.parse`, `Manifest.validate` and `writ.core.PluginHost` implement the format in
+`core/manifest.blood`. The compiled TUI registers `writ.core`, `writ.opencode`, `writ.vercel`,
+`writ.tools` and `writ.tui` at startup and shows their ids in the title bar. `plugins/openai/` is a
+shared library package (`writ.openai`), not a separate plugin manifest: both provider plugins wrap
+it with their own credentials, headers and model filters.
+
+## Composition profile
+
+`writ.profile.json` (lookup: `WRIT_PROFILE`, `./writ.profile.json`, then
+`~/.writ/profile.json`) selects the linked layers and is validated against the manifest host:
+
+```json
+{
+  "plugins": ["writ.core", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.codemode", "writ.tui"],
+  "model": "auto",
+  "tools": "builtin",
+  "prompt": "minimal",
+  "session": "file",
+  "approval": "off",
+  "lang": "en"
+}
+```
+
+- `plugins` must name plugins compiled into the binary (unknown ids fail startup). The default
+  profile enables core, session, opencode, vercel, tools, Code Mode and TUI. Optional tool plugins
+  (`writ.background`, `writ.subagent`, `writ.mcp`) are **opt-in**: add their id to `plugins` to
+  make their tools callable. When `writ.codemode` is enabled, MCP tools are hidden from the
+  provider-facing tool list (no 133-schema dump) and become discoverable/callable inside a
+  `codemode` script; direct tools are `bash`, `read`, `edit`, `write`, `codemode`.
+- `model`: `auto` (OpenCode when a credential exists, then Vercel AI Gateway, else echo),
+  `opencode`, `vercel` (alias `vercel-ai-gateway`), or `echo`.
+- `tools`: `builtin` (the four OPPI-style tools: bash/read/edit/write, plus `codemode` when the
+  plugin is enabled) or `none`.
+- `prompt`: `minimal` (compact OPPI-style prompt).
+- `session`: `file` (append-only JSONL event log + projection) or `memory`.
+- `approval`: `off` (default, pi-like: no approval prompts), `dangerous` (only risky bash
+  commands need y/n), or `all` (every bash/edit/write needs y/n). `/approve` cycles the policy.
+- `lang`: `en` (default) or `zh` (Simplified Chinese) for TUI UI strings; `WRIT_LANG` overrides
+  the profile at runtime. English is the source/default language; translations live in
+  `tui/i18n.blood`.
+
+Invalid profiles print `writ: ...` and exit 2; `Profile` lives in `core/profile.blood`.
+
+## Compact context
+
+The session architecture is intentionally split into three layers:
+
+1. **Immutable session log** (`SessionStore.events()`): append-only truth. Compaction never
+   deletes or rewrites original messages; it appends a `CompactionCheckpoint`.
+2. **Context projection** (`project_log` / `project_messages`): a pure function from the log (and
+   current shadow/checkpoint markers) to the messages sent to the model, including tool-pair
+   repair.
+3. **Compaction strategy/executor** (`core/compaction.blood` + `core/agent.blood`): pluggable
+   `CompactionStrategy` (`should_compact(view, budget, trigger)` + `plan(view, budget)`;
+   selection-only) and `Summarizer` (`summarize(SummaryRequest)`) seams. The executor validates
+   that the candidate projection is strictly smaller and only then appends the checkpoint;
+   failure or a non-shrinking result leaves the log/projection untouched.
+   - Default `PiCompactionStrategy` (`pi-default`): safe user/assistant cuts (tool groups intact),
+     token-budget recent tail with a 4-message protection floor, verbatim goal anchor for
+     single-turn splits, and previous-summary chaining on repeated compactions.
+   - Default `PiSummarizer`: independent summary request (Pi-style), carrying the previous
+     summary and cumulative file operation list forward when recompacting; the executor also
+     appends deterministic `<read-files>` / `<modified-files>` path lists to the checkpoint
+     summary and stores them on the checkpoint.
+   - Optional prefix replay mode (`WRIT_COMPACT_SUMMARIZER=replay` or the drop-in
+     `ReplayPrefixSummarizer` layer): replays the exact main request prefix (same system prompt,
+     tool schemas and projected messages up to the cut) and appends only a short summary
+     instruction, so providers with prefix KV caching can reuse the main conversation prefix;
+     `PiSummarizer` honors the executor's `prefer_prefix_replay` mode request, and custom
+     summarizer layers can replace either behavior while keeping the immutable log and executor
+     invariants.
+   - Budgets are model-window aware: providers expose `ModelSwitch.context_window()` /
+     `output_reserve()` (config/env, default 128000/16384). `reserve = max(output reserve,
+     min(16384, window/4))`, `keepRecent = min(20000, floor(window * 16%))`, and auto threshold =
+     `window - reserve` unless `WRIT_COMPACT_TOKENS` is set (0 disables). Usage counts the system
+     prompt, tool schemas and messages; when the provider reports real `usage.prompt_tokens`,
+     that is preferred and only messages appended after the request are estimated as tail.
+     Auto/manual/overflow triggers are explicit.
+
+`writ.core.MinimalPrompt` follows OPPI's classic, minimal prompt almost verbatim: one identity
+line ("no one will answer questions: work until the task is fully done, verify, then summarize"),
+`Tools: bash, read, edit, write, codemode.` with short OPPI-style lines for the built-ins and
+Code Mode (including the `nohup CMD > /tmp/NAME.log 2>&1 &` background note), the facts line,
+optional context files, and `Working directory: cwd`. It adds no filler instructions and no
+extra tool lines: optional plugins (background/subagent/MCP) are only listed when enabled, and
+MCP schemas are never dumped into the provider tools list while Code Mode is active. Built-in
+tool descriptions/schemas are tightened to the same concise style to keep tool-definition
+context small.

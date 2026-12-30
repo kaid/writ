@@ -1,0 +1,193 @@
+# writ.tui
+
+Terminal frontend plugin (entry: `writ.tui.main`). Part of [writ](../README.md).
+
+## Runtime
+
+The TUI runs the agent loop on a forked worker task inside one `scope` and receives updates over
+channels, so model and tool calls never block rendering; exiting cancels and joins both tasks
+before releasing channels and shared flags.
+
+## Interaction
+
+- **Input**: multiline prompt visible with the terminal cursor (IME-friendly). `Enter` sends;
+  `Shift+Enter` or `Ctrl+J` inserts a newline; a trailing `\` + `Enter` also inserts a newline for
+  terminals that do not report Shift+Enter. The input grows up to 5 lines.
+- **Readline/editline prompt editing**: Blood's `tui.TextInputState` provides the base document
+  editing/undo primitives; writ layers a readline-style keymap on top. Motions:
+  `Ctrl+A`/`Ctrl+E` line start/end, `Ctrl+B`/`Ctrl+F` char, `Alt+B`/`Alt+F` and
+  `Ctrl+Left`/`Ctrl+Right` word, `Ctrl+P`/`Ctrl+N` line/history, `Home`/`End`, `Up`/`Down`.
+  Editing: `Ctrl+H`/`Backspace`, `Ctrl+D` delete forward (quits only when the input is empty),
+  `Ctrl+K`/`Ctrl+U`/`Ctrl+W` and `Alt+D`/`Alt+Backspace`/`Ctrl+Backspace` kill with a kill
+  ring (`Ctrl+Y` yank, `Alt+Y` yank-pop), `Ctrl+T` transpose chars, `Ctrl+Z` undo,
+  `Ctrl+Shift+Z`/`Alt+Z`/`Ctrl+_` undo/redo, `Ctrl+L` redraw. Context-aware defaults:
+  `Ctrl+E` moves to line end when the draft is non-empty, otherwise toggles tool expansion;
+  `Ctrl+T` transposes when non-empty, otherwise cycles effort.
+- **History**: `Up` / `Down` browse previous prompts from the first/last input line; the draft is
+  restored when returning to the bottom. `Ctrl+P`/`Ctrl+N` do the same at the multiline edges.
+  `Ctrl+R` / `Ctrl+S` open incremental reverse/forward history search (`bck-i-search: ...` in the
+  status row); type to filter, `Ctrl+R`/`Ctrl+S` step matches, `Enter` accepts the match into the
+  editor, and `Esc`/`Ctrl+G` cancels back to the original draft.
+- **Voice/IME input**: an Enter queued for submit is canceled if text arrives immediately after
+  it in the same input burst, and on Kitty-capable terminals an Enter/newline event without a
+  physical `us_key` identity is treated as a line break rather than submit, so voice input
+  methods that emit a newline/Enter between phrases no longer submit the previous phrase.
+- **Multi-provider selection**: the header shows `provider/model · effort`; `/provider` opens the
+  active-route picker (current route marked), while `/model` lists provider-qualified choices and
+  `/model <provider>/<id> [effort]` switches directly. Session state records provider + model +
+  effort and restores it on resume/restart.
+- **Scrolling**: the transcript follows the newest entry; `PgUp` / `PgDn` scroll manually.
+- **Streaming**: assistant text appears as `● writ (writing)` while deltas arrive; each model
+  step emits `AssistantEnd` so a streamed block closes before its tool cards appear, and the
+  final `Done` reuses that block instead of duplicating it. Streaming `Delta`/`Reasoning` messages
+  only update state; an 80 ms busy pulse (the poller `Tick`) coalesces and redraws at most ~12 fps
+  while a turn is running, and idle ticks are no-ops, keeping high-frequency output cheap. The
+  spinner in the status row shows `thinking...`, `responding...`, `running <tool>...`, or
+  `cancelling...`.
+- **Thinking / reasoning**: provider `reasoning_content` deltas accumulate into a
+  `▸ thinking (N chars) — click to show` block above the assistant text; clicking it toggles
+  `▾ thinking ... click to hide` and shows the full reasoning in faint text. Reasoning is
+  persisted on assistant `Message.reasoning` together with the producing provider route
+  (`Message.provider`), and replayed as `reasoning_content` **only to the same provider route**
+  (Pi/OPPI-style within a route; switching providers or legacy unattributed messages drops the
+  replay state before dispatch), so long tool loops keep their plan across steps and resumes
+  without leaking one provider's private replay text to another. Resumed sessions restore the
+  collapsed thinking block from history; compaction transcripts include reasoning (clipped per
+  message) so summaries do not lose the rationale behind earlier steps.
+- **Tool cards**: every tool call is a raised card with a running/done/failed marker and its
+  output (display-capped at 3000 chars); `ToolEnd` updates the same card in place. The card
+  header shows the actual call: `bash` displays its full command (wrapped if long/multiline),
+  `read`/`edit`/`write` display name + path, and resumed sessions recover these titles from the
+  preceding assistant `tool_calls`.
+- **Cancellation**: while a turn is running, `Esc` or `Ctrl-C` cancels it (the model stream polls
+  the cancel flag per chunk, the approval wait polls it too, and the loop stops before the next
+  step or tool); a cancelled turn shows `turn cancelled` and the worker is ready for the next
+  prompt. When idle, `Esc` clears the input and `Ctrl-C` / `Ctrl-D` quit. `/quit` (and any quit
+  key) restores the terminal and exits the process immediately even if a model request is still
+  streaming — in-flight work is cancelled, not awaited. A failed or cancelled turn restores the
+  session snapshot, so no dangling user prompt or unpaired `assistant(tool_calls)`/`tool`
+  messages remain for the next turn.
+- **Failed requests (429/403/quota/network)**: provider HTTP failures never enter the model
+  conversation history or session file, and the token/message counters stay unchanged (the turn
+  is rolled back atomically). `ModelError` carries structured `kind`/`retryable`/`retry_after_ms`
+  metadata mapped by the provider from HTTP status/body (stream errors now include the provider's
+  HTTP body). Core auto-retries retryable `rate_limit`/`server`/`network` failures up to 3 times
+  with exponential backoff (2s base, 30s cap), emitting `Retrying` so the TUI shows
+  `retry N/3 in Ns` and clears partial streamed text; auth (401/403), quota/balance, and billing
+  errors are not auto-retried. After the retry budget/final failure, the error row classifies the
+  failure (`rate limited`, `quota/balance exhausted`, `authentication/forbidden`,
+  `network/service unreachable`, `provider server error`), restores the failed prompt into an
+  empty input, and shows **Retry / Cancel** controls beside the input row (Chinese: `重试` /
+  `取消`). Retry resends the failed prompt (or the current draft), Cancel clears the restored
+  prompt and dismisses the failure, and
+  submitting any new message clears the controls. Prompt history still keeps the failed prompt
+  for `Up` / `Ctrl+R` recall (local only, never replayed to the model unless resubmitted);
+  auto-compaction is skipped on failed turns.
+- **Token usage & cache hit rate**: provider-reported `usage` from chat-completion responses
+  and the final SSE chunk (requested with `stream_options.include_usage`) is normalized by the
+  shared `writ.openai` engine into `writ.core.TokenUsage` (`prompt_tokens`, `completion_tokens`,
+  `cached_tokens: Option<u64>`, `reasoning_tokens`), returned on `ModelReply.usage`, and emitted
+  per model step as `LoopEvent.ModelUsage` -> `UiMsg.ModelUsage`. The status row shows the latest
+  model call's cache hit rate (`cache 75%`, Chinese `缓存 75%`) computed as
+  `cached / prompt` and rounded to a percent. OpenAI `prompt_tokens_details.cached_tokens`,
+  DeepSeek `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`, and Anthropic-style
+  `cache_read_input_tokens` are recognized; when a provider reports no cache accounting (or
+  before the first reply of a new turn) the indicator is hidden rather than shown as 0%.
+- **Jump to latest**: scrolling up shows a clickable pill over the bottom row of the transcript
+  (`↓ Jump to latest message · Ctrl+End`, tinted with the active effort accent). Click it or press
+  `Ctrl+End` to jump back to the newest message and resume tail-follow; `Ctrl+Home` jumps to the
+  top and disables tail-follow.
+- **Effort-themed UI**: the active effort selects a whole-UI accent palette rather than only a
+  text suffix — `minimal`/`low` mint, `medium` blue, `high` violet, `xhigh`/`max` coral, `off`
+  default — applied to accent inks
+  (header brand, status spinner, input prompt, assistant labels, running tool markers, selection
+  highlight, jump pill) and subtle tints of raised/selected surfaces, while `/effort`, `Ctrl-T`,
+  and the effort panel keep the text label in sync. Effort is stored per assistant/tool session
+  message (and inferred for the preceding user bubble), so historical messages keep the colors of
+  the effort they were produced with; switching effort only restyles the chrome/non-message UI and
+  new messages.
+- **Undo history (rewind)**: each persisted user message shows a small `↶` control at the right
+  edge of its block. Clicking it opens a centered yes/no confirmation (`Yes` / `No`, also `y`/`n`,
+  `Enter`/`Esc`; Chinese: `是` / `否`) with the message preview; confirming branches at that user message into a new
+  session file (`SessionControl.branch_to`) and switches to it, leaving the original session
+  intact and resumable via `/sessions`. Tool-call pairing is preserved, and the prompt-prefix
+  cache stays reusable up to the cut point. The core `SessionHistory` seam still exposes
+  in-place truncation (`DefaultSessionHistory` layer, boundary validation), while the TUI only
+  renders the button/modal and queues `Job.Rewind`.
+- **Slash commands** (whitelist only; any other `/...` text, such as an absolute path, is sent
+  as a normal prompt): `/help`, `/model`, `/model <id> [effort]`, `/effort`, `/approve`,
+  `/sessions`, `/jobs`, `/resume <id>`, `/new`, `/compact`, `/clear`, `/quit`.
+- **Slash completion**: typing `/...` (a command name without arguments) shows a suggestion
+  list below the prompt; `↑↓` moves the selection, `Tab` completes it, and `Enter` applies and
+  runs the highlighted match (the first match by default) when the command name is unfinished.
+  Only whitelisted commands are dispatched (other `/...` input, such as an absolute path, is a
+  normal prompt).
+- **Panels below the prompt**: `/model`, `/effort`, `/sessions` and `/jobs` open a panel directly
+  under the input row (pi-style, not a floating overlay) with `↑↓`/`jk` selection (also
+  `PgUp`/`PgDn` and mouse wheel), `Enter` to act, `n` for a new session in the sessions panel,
+  `Esc`/`q` to close. The transcript viewport shrinks accordingly while a panel or suggestion
+  list is visible.
+- **Terminal activity / Rex Program Activity**: `writ.tui` (`tui/activity.blood`) is the terminal
+  integration layer. It sets the tab title to `writ - <cwd basename>`, reports OSC 7501 program
+  status (`working` while a turn/compaction runs, `blocked` while an approval or undo dialog
+  waits, `done` on a finished turn, `error` on failure, `idle` otherwise) and emits OSC 9;4
+  indeterminate progress with a 1 s keepalive while working. The records clear on exit. In Rex,
+  enabling Program Activity → Play sounds / Show notifications gives working dots in the tab and
+  a completion/error sound automatically; `WRIT_PROGRAM_STATUS=0` disables all of it. Keeping this
+  in the TUI frontend keeps core free of terminal escape sequences and lets a different frontend
+  replace the behavior.
+- **Model vs effort**: `/model` selects only the model (unique list, current marked);
+  effort/thinking level is separate: `/effort` opens the effort panel listing the current model's
+  supported canonical levels (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` as supported),
+  and `Ctrl-T` cycles through them. Switching models preserves the other dimension by clamping
+  effort to the nearest supported level, and selecting an unsupported effort is rejected atomically.
+- **Mouse wheel & overlay scrollbar**: scrolling up/down over the transcript scrolls it by 3
+  lines and disables tail follow, exactly like PgUp/PgDn. The scrollbar is hidden while idle,
+  appears as a thin thumb while mouse-scrolling (fading out after ~1.2s), and widens into a
+  thick draggable thumb only when the pointer is in the right-edge gutter (hover or drag).
+- **Text selection & copy**: drag over transcript text to select it (highlighted); releasing
+  copies the selected text automatically (pi-style), with `copied N chars` in the status row.
+  Double-click selects a word, triple-click selects a line, dragging beyond the transcript edge
+  scrolls while extending the selection, and selections are anchored to content across scrolls.
+  Copy uses `pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux, `clip` on Windows, with an
+  OSC 52 fallback for terminals that support it.
+- **Context usage & compaction**: the status row shows `~N tok · M msg`. `/compact` summarizes
+  older turns into one structured system summary (Goal/Decisions/Files/Errors/Open tasks) and
+  keeps a token-budgeted recent tail (at least the last 4 projected messages, safe user/assistant
+  boundaries, complete `assistant(tool_calls) -> tool` groups, and the original user goal
+  anchored verbatim for long single-turn splits). The pluggable `CompactionStrategy` /
+  `Summarizer` seams (defaults: `pi-default` + independent summary request with previous-summary
+  chaining) select and summarize; the executor validates that the projected view is strictly
+  smaller before appending a `CompactionCheckpoint` (raw events stay in the log, projection
+  hides the shadowed range). The default auto threshold is model-window aware
+  (`window - reserve`, with `reserve`/`keepRecent` computed from the window; system prompt,
+  tool schemas and output reserve all count, and provider-reported prompt usage is preferred
+  with only the appended tail estimated), or an explicit `WRIT_COMPACT_TOKENS` override
+  (`0` disables). Auto-compaction runs **between model steps inside the current turn** and after
+  a turn; the TUI shows an `auto-compacted context: ~before -> ~after tok` notice. Failure or a
+  non-shrinking result leaves the projection unchanged.
+- **Collapsible tool output**: cards longer than 8 lines show the first 8 plus a
+  `[... N more lines — Ctrl+E or click to expand]` hint. Clicking that hint toggles that card
+  individually (and shows `[click or Ctrl+E to collapse]` when open); `Ctrl+E` remains the
+  expand/collapse-all shortcut and resets per-card overrides.
+- **Markdown rendering**: assistant text strips inline `**`/`__`/backtick markers, renders
+  headings without `#`, code fences as indented quiet lines with comment/keyword tinting, and
+  markdown pipe tables (header + `---` separator + rows, including `:---` / `---:` alignment) as
+  box-drawn grids fitted to the transcript width.
+- **Diff cards**: `edit` results carry `- old` / `+ new` lines; tool cards color added lines green
+  and removed lines red, and `write`/`read`/`bash` cards show their output.
+- **Tool approval is opt-in**: the default policy is `off`, like pi — all tools run directly.
+  Set `approval: "dangerous"` (only risky bash commands such as `rm -rf`, `sudo`, `git push
+  --force`) or `"all"` (bash/edit/write) in the profile, or cycle with `/approve`
+  (`off → dangerous → all → off`). When a tool does ask, `bash` uses `run bash? y/n`; `edit`/
+  `write` also show their full arguments preview. `y`/`Enter` allows, `n`/`Esc` denies,
+  `Ctrl-C` cancels the turn. While approval is pending, scrolling/history/typing still work;
+  only y/n/Esc and empty-input Enter are reserved for the decision. A denied call returns
+  `tool call denied by user` to the model as an error result.
+
+Pi-style layout: raised header with brand/model/plugin ids, tinted user blocks (`› ...`),
+accent assistant markers (`● writ`), red error blocks, a status row with spinner + cwd, a visible
+prompt row, and a key-hint footer. UI text is localized (English default, Chinese via
+`WRIT_LANG=zh` or profile `"lang": "zh"`): placeholders, statuses, panels, slash-command labels
+and help, buttons, undo confirmation, failure notes, compact/reconnect notices, and tool/thinking
+hints all switch together; reasoning content and model/tool output stay verbatim.

@@ -1,0 +1,50 @@
+# writ.session
+
+Append-only JSONL session log, pure projection, resume and session control.
+Part of [writ](../../README.md).
+
+## Session persistence and resume
+
+`plugins/session` implements `writ.core.SessionStore` as an **append-only JSONL event log** (v2)
+plus a pure projection; original user/assistant/tool/reasoning messages are never edited or
+deleted. The session file lives under `~/.writ/sessions/<id>.jsonl` by default; `WRIT_SESSION_DIR`
+overrides the directory.
+
+- Every log record is a `SessionEvent` with monotonic `seq` and `kind`: `meta` (v2 header),
+  `message` (verbatim `Message`), `compaction` (`CompactionCheckpoint` with `shadowFromSeq`,
+  `shadowThroughSeq`, `summary`, cumulative `readFiles`/`modifiedFiles`, `keptFromSeq`, optional
+  `anchorSeq`, `strategy`, `tokensBefore`, `tokensAfter`, message counts), or `shadow`
+  (`fromSeq`/`throughSeq`/`reason`).
+- `SessionStore.messages()` is derived by the pure functions `writ.core.project_log` /
+  `project_messages`: apply shadow ranges, apply the latest active compaction checkpoint
+  (summary system message + optional verbatim goal anchor + message events from `keptFromSeq`
+  onward), and repair tool-call/result pairing. `SessionStore.len()` is the projected count;
+  `events()` exposes the raw log truth. `ProjectionOptions` / `project_messages_with` allow the
+  same log to produce raw/debug views (`raw_messages`), time-travel replay (`throughSeq`), or
+  future budget/retention views without touching the log.
+- `/compact` and auto-compaction append a checkpoint; the raw events stay recoverable for audit,
+  replay and strategy changes. A checkpoint is committed only if the projected view is strictly
+  smaller; summary failure or a non-shrinking projection leaves the log/projection untouched.
+- `/clear`, failed-turn rollback (`reason: "rollback"`), and `SessionHistory.rewind_to` append
+  shadow markers instead of rewriting the file; events after the marker remain visible.
+  `SessionControl.branch_to` copies the log events before the target user message into a fresh
+  branch session file, leaving the original file untouched.
+- Every log line is a v2 event (`v`, `seq`, `kind`, payload); unparseable lines are skipped by the
+  tolerant reader.
+
+```sh
+./writ                        # new session file sess-<timestamp>.jsonl
+./writ --resume               # resume the latest session file
+./writ --resume <id>          # resume a named session
+./writ --session <id>         # use a specific session id
+./writ sessions               # list saved sessions with message counts (CLI)
+```
+
+In the TUI: `/sessions` lists sessions (current marked), `/resume <id>` switches to a saved
+session and restores its transcript, `/new` creates a fresh session file, `/compact` summarizes
+the conversation, `/clear` empties the current session.
+
+A resumed session restores its projected messages into the transcript on startup. `/clear`
+clears the transcript view and appends a `clear` shadow marker to the session log (the original
+JSONL events remain). A profile with `"session": "memory"` passes an empty path and keeps the
+append-only log in memory only.
