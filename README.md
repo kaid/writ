@@ -19,7 +19,7 @@ plugins/openai/       writ.openai   shared OpenAI-compatible provider engine (re
 plugins/opencode/     writ.opencode OpenAI-compatible model provider (OpenCode Go/Zen)
 plugins/vercel/       writ.vercel   Vercel AI Gateway model provider (AI_GATEWAY_API_KEY)
 plugins/tools/        writ.tools    bash, read, edit, write tools
-plugins/session/      writ.session  JSONL session persistence + --resume resolution + session control
+plugins/session/      writ.session  append-only JSONL event log + pure projection + --resume + session control
 plugins/background/   writ.background detached background jobs (bg_start/bg_status/bg_kill) + JobBoard
 plugins/subagent/     writ.subagent one-shot focused subagent tool
 plugins/mcp/          writ.mcp      stdio MCP client tools (mcp__<server>__<tool>)
@@ -38,7 +38,7 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 | `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel` (both over `writ.openai`) | complete/stream and switch models at runtime |
 | `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls |
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
-| `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | keep/persist the conversation log |
+| `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
 | `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
 
@@ -254,9 +254,31 @@ composition.
 
 ## Session persistence and resume
 
-`plugins/session` implements `writ.core.SessionStore` as JSONL (one message per line, roles and
-tool calls preserved). The session file lives under `~/.writ/sessions/<id>.jsonl` by default;
-`WRIT_SESSION_DIR` overrides the directory.
+`plugins/session` implements `writ.core.SessionStore` as an **append-only JSONL event log** (v2)
+plus a pure projection; original user/assistant/tool/reasoning messages are never edited or
+deleted. The session file lives under `~/.writ/sessions/<id>.jsonl` by default; `WRIT_SESSION_DIR`
+overrides the directory.
+
+- Every log record is a `SessionEvent` with monotonic `seq` and `kind`: `meta` (v2 header),
+  `message` (verbatim `Message`), `compaction` (`CompactionCheckpoint` with `shadowFromSeq`,
+  `shadowThroughSeq`, `summary`, `keptFromSeq`, optional `anchorSeq`, `strategy`, `tokensBefore`,
+  `tokensAfter`, message counts), or `shadow` (`fromSeq`/`throughSeq`/`reason`).
+- `SessionStore.messages()` is derived by the pure functions `writ.core.project_log` /
+  `project_messages`: apply shadow ranges, apply the latest active compaction checkpoint
+  (summary system message + optional verbatim goal anchor + message events from `keptFromSeq`
+  onward), and repair tool-call/result pairing. `SessionStore.len()` is the projected count;
+  `events()` exposes the raw log truth.
+- `/compact` and auto-compaction append a checkpoint; the raw events stay recoverable for audit,
+  replay and strategy changes. A checkpoint is committed only if the projected view is strictly
+  smaller; summary failure or a non-shrinking projection leaves the log/projection untouched.
+- `/clear`, failed-turn rollback (`reason: "rollback"`), and `SessionHistory.rewind_to` append
+  shadow markers instead of rewriting the file; events after the marker remain visible.
+  `SessionControl.branch_to` copies the log events before the target user message into a fresh
+  branch session file, leaving the original file untouched.
+- Legacy JSONL files (bare `Message` lines, no `v`/`kind`) load as version 1 events without being
+  rewritten; new events append as v2, and `SessionStore.version()` reports the effective version
+  (1 legacy, 2 event log). Old already-compacted legacy files can only recover what they still
+  contain; new compactions start preserving full history.
 
 ```sh
 ./writ                        # new session file sess-<timestamp>.jsonl
@@ -270,9 +292,10 @@ In the TUI: `/sessions` lists sessions (current marked), `/resume <id>` switches
 session and restores its transcript, `/new` creates a fresh session file, `/compact` summarizes
 the conversation, `/clear` empties the current session.
 
-A resumed session restores its messages into the transcript on startup. `/clear` clears both the
-transcript and the core session store (the JSONL file is rewritten empty). A profile with
-`"session": "memory"` passes an empty path and keeps the session in memory only.
+A resumed session restores its projected messages into the transcript on startup. `/clear`
+clears the transcript view and appends a `clear` shadow marker to the session log (the original
+JSONL events remain). A profile with `"session": "memory"` passes an empty path and keeps the
+append-only log in memory only.
 
 ## Composition profile
 
@@ -302,7 +325,7 @@ transcript and the core session store (the JSONL file is rewritten empty). A pro
 - `tools`: `builtin` (the four OPPI-style tools: bash/read/edit/write, plus `codemode` when the
   plugin is enabled) or `none`.
 - `prompt`: `minimal` (compact OPPI-style prompt).
-- `session`: `file` (JSONL persistence) or `memory`.
+- `session`: `file` (append-only JSONL event log + projection) or `memory`.
 - `approval`: `off` (default, pi-like: no approval prompts), `dangerous` (only risky bash
   commands need y/n), or `all` (every bash/edit/write needs y/n). `/approve` cycles the policy.
 - `lang`: `en` (default) or `zh` (Simplified Chinese) for TUI UI strings; `WRIT_LANG` overrides
@@ -312,6 +335,20 @@ transcript and the core session store (the JSONL file is rewritten empty). A pro
 Invalid profiles print `writ: ...` and exit 2; `Profile` lives in `core/profile.blood`.
 
 ## Compact context
+
+The session architecture is intentionally split into three layers:
+
+1. **Immutable session log** (`SessionStore.events()`): append-only truth. Compaction never
+   deletes or rewrites original messages; it appends a `CompactionCheckpoint`.
+2. **Context projection** (`project_log` / `project_messages`): a pure function from the log (and
+   current shadow/checkpoint markers) to the messages sent to the model, including tool-pair
+   repair.
+3. **Compaction strategy/executor** (`core/agent.blood`): selects the safe split, builds the
+   summary request, validates that the candidate projection is strictly smaller, and only then
+   appends the checkpoint. The current default strategy is `pi-default` (safe user/assistant
+   splits, token-independent 4-message keep floor, goal anchor for single-turn splits, structured
+   summary prompt); pluggable strategies/summarizers and model-window-aware budgets are the next
+   step, layered on top of the immutable log + projection.
 
 `writ.core.MinimalPrompt` follows OPPI's classic, minimal prompt almost verbatim: one identity
 line ("no one will answer questions: work until the task is fully done, verify, then summarize"),
@@ -475,12 +512,15 @@ channel, so model and tool calls do not block rendering.
   OSC 52 fallback for terminals that support it.
 - **Context usage & compaction**: the status row shows `~N tok · M msg`. `/compact` summarizes
   older turns into one structured system summary (Goal/Decisions/Files/Errors/Open tasks) and
-  keeps at least the last 4 messages verbatim. The split uses the newest safe boundary (user
-  turn, or an assistant step for a long single turn, preserving complete
-  `assistant(tool_calls) -> tool` groups and re-anchoring the original user goal) and replaces
-  the session atomically. When tokens reach `WRIT_COMPACT_TOKENS` (default 60000), the loop
-  auto-compacts **between model steps inside the current turn** as well as after a turn, and the
-  TUI shows an `auto-compacted context: ~before -> ~after tok` notice.
+  keeps at least the last 4 projected messages verbatim. The split uses the newest safe boundary
+  (user turn, or an assistant step for a long single turn, preserving complete
+  `assistant(tool_calls) -> tool` groups and re-anchoring the original user goal). The executor
+  appends a `CompactionCheckpoint` instead of replacing messages; the projection then hides the
+  shadowed range and shows the summary + kept tail, while all raw events stay in the log. A
+  checkpoint is committed only when the projected view is strictly smaller; failure or a
+  non-shrinking result leaves the projection unchanged. When tokens reach `WRIT_COMPACT_TOKENS`
+  (default 60000), the loop auto-compacts **between model steps inside the current turn** as well
+  as after a turn, and the TUI shows an `auto-compacted context: ~before -> ~after tok` notice.
 - **Collapsible tool output**: cards longer than 8 lines show the first 8 plus a
   `[... N more lines — Ctrl+E or click to expand]` hint. Clicking that hint toggles that card
   individually (and shows `[click or Ctrl+E to collapse]` when open); `Ctrl+E` remains the

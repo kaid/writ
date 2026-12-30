@@ -354,6 +354,27 @@ layer SummaryModel: Model {
     }
 }
 
+/// Model returning an oversized summary so projection validation rejects the checkpoint.
+layer HugeSummaryModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        let text: str = "verbose "
+        let i = 0u64
+        while i < 600u64 {
+            text.push("verbose summary filler text ")
+            i += 1u64
+        }
+        ModelReply { text }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled" } }
+        let text: str = "verbose summary filler text "
+        on_event(ModelStreamEvent.Text { delta: text.clone() })
+        ModelReply { text }
+    }
+}
+
 /// Model that fails immediately, as on HTTP 403/429/quota/connection errors.
 layer FailingModel: Model {
     fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
@@ -618,6 +639,20 @@ test "first-call provider failure rolls back user message and keeps prior contex
         assert msgs.len() == 2u64
         assert msgs[0].content == "earlier"
         assert msgs[1].content == "answer"
+        // Append-only rollback: failed prompt and markers stay in the log, hidden only in view.
+        let events = SessionStore.events()
+        let saw_prompt = false
+        let saw_rollback = false
+        for ev in events {
+            if ev.kind == "message" && ev.message is .Some(m) {
+                if m.content == "429 request" { saw_prompt = true }
+            }
+            if ev.kind == "shadow" && ev.shadow is .Some(sm) {
+                if sm.reason == "rollback" { saw_rollback = true }
+            }
+        }
+        assert saw_prompt
+        assert saw_rollback
     }
 }
 
@@ -731,6 +766,25 @@ test "session history rewinds only at user boundaries" {
         assert msgs.len() == 2u64
         assert msgs[0].content == "u1"
         assert msgs[1].content == "a1"
+        // Rewind appends a shadow marker; original tail remains in the log and future appends
+        // after the marker are visible again.
+        let events = SessionStore.events()
+        let saw_old_tail = false
+        let saw_rewind = false
+        for ev in events {
+            if ev.kind == "message" && ev.message is .Some(m) {
+                if m.content == "u2" || m.content == "a2" { saw_old_tail = true }
+            }
+            if ev.kind == "shadow" && ev.shadow is .Some(sm) {
+                if sm.reason == "rewind" { saw_rewind = true }
+            }
+        }
+        assert saw_old_tail
+        assert saw_rewind
+        SessionStore.append(Message { role: Role.User, content: "u3" })
+        let after = SessionStore.messages()
+        assert after.len() == 3u64
+        assert after[2].content == "u3"
         let slashed: bool = try {
             let _ = SessionHistory.rewind_to(1u64)?
             false
@@ -792,7 +846,8 @@ test "loop emits progress after user, assistant and tool session appends" {
         assert report.tool_calls == 1u64
         assert counts.len() == 4u64
         assert counts[0] == 1u64
-        assert counts[1] == 2u64
+        // The assistant tool call is withheld from the projection until its tool result exists.
+        assert counts[1] == 1u64
         assert counts[2] == 3u64
         assert counts[3] == 4u64
         assert last_tokens > 0u64
@@ -830,5 +885,171 @@ test "loop emits provider token usage and computes cache hit rate" {
         assert TokenUsage.cache_hit_percent(unknown) is .None
         let empty_prompt = TokenUsage { prompt_tokens: 0u64, cached_tokens: .Some(5u64) }
         assert TokenUsage.cache_hit_percent(empty_prompt) is .None
+    }
+}
+
+
+test "pure projection applies shadow ranges, compaction checkpoints and goal anchors" {
+    let events: Vec<SessionEvent> = [
+        meta_event(0u64),
+        message_event(1u64, Message { role: .User, content: "u1" }, SESSION_LOG_VERSION),
+        message_event(2u64, Message { role: .Assistant, content: "a1" }, SESSION_LOG_VERSION),
+        message_event(3u64, Message { role: .User, content: "u2" }, SESSION_LOG_VERSION),
+        message_event(4u64, Message { role: .Assistant, content: "a2" }, SESSION_LOG_VERSION),
+    ]
+    let raw = project_messages(events)
+    assert raw.len() == 4u64
+    assert raw[0].content == "u1"
+
+    let cp = CompactionCheckpoint {
+        shadow_from_seq: 1u64,
+        shadow_through_seq: 2u64,
+        summary: "S1",
+        kept_from_seq: 3u64,
+        strategy: "pi-default",
+        tokens_before: 100u64,
+        tokens_after: 20u64,
+        before_messages: 4u64,
+        after_messages: 3u64,
+    }
+    events.push(compaction_event(5u64, cp))
+    let compacted = project_messages(events)
+    assert compacted.len() == 3u64
+    assert compacted[0].role is .System
+    assert compacted[0].content.contains("S1")
+    assert compacted[1].content == "u2"
+    assert compacted[2].content == "a2"
+
+    // A shadow range that covers the checkpoint seq falls back to earlier raw events.
+    events.push(shadow_event(6u64, ShadowMark { from_seq: 3u64, through_seq: 5u64, reason: "rewind" }))
+    let fallback = project_messages(events)
+    assert fallback.len() == 2u64
+    assert fallback[0].content == "u1"
+    assert fallback[1].content == "a1"
+
+    // Events appended after the shadow marker are visible again.
+    events.push(message_event(7u64, Message { role: .User, content: "u3" }, SESSION_LOG_VERSION))
+    let future = project_messages(events)
+    assert future.len() == 3u64
+    assert future[2].content == "u3"
+
+    // Anchor goal injection and dangling tool-pair repair.
+    let anchored: Vec<SessionEvent> = [
+        meta_event(0u64),
+        message_event(1u64, Message { role: .User, content: "goal" }, SESSION_LOG_VERSION),
+        message_event(2u64, Message {
+            role: .Assistant,
+            tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }],
+        }, SESSION_LOG_VERSION),
+        message_event(3u64, Message { role: .Tool, content: "file", tool_call_id: "c1", name: "read" }, SESSION_LOG_VERSION),
+        message_event(4u64, Message {
+            role: .Assistant,
+            tool_calls: [ToolCall { id: "c2", name: "read", arguments: "{}" }],
+        }, SESSION_LOG_VERSION),
+    ]
+    let anchor_cp = CompactionCheckpoint {
+        shadow_from_seq: 1u64,
+        shadow_through_seq: 2u64,
+        summary: "S2",
+        kept_from_seq: 3u64,
+        anchor_seq: .Some(1u64),
+        strategy: "pi-default",
+        tokens_before: 100u64,
+        tokens_after: 10u64,
+        before_messages: 4u64,
+        after_messages: 2u64,
+    }
+    anchored.push(compaction_event(5u64, anchor_cp))
+    let fixed = project_messages(anchored)
+    assert fixed.len() == 2u64
+    assert fixed[0].content.contains("S2")
+    assert fixed[1].content == "goal"
+}
+
+test "compaction appends checkpoints and keeps raw history recoverable across recompaction" {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "turn 1" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 1" })
+        SessionStore.append(Message { role: Role.User, content: "turn 2" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 2" })
+        SessionStore.append(Message { role: Role.User, content: "turn 3" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 3" })
+        let raw_before = SessionStore.events().len()
+        let report = AgentLoop.compact()?
+        assert report.compacted
+        assert report.after_messages == 5u64
+        let events = SessionStore.events()
+        assert events.len() == raw_before + 1u64
+        let saw_turn1 = false
+        let saw_cp = false
+        for ev in events {
+            if ev.kind == "message" && ev.message is .Some(m) {
+                if m.content == "turn 1" { saw_turn1 = true }
+            }
+            if ev.kind == "compaction" && ev.compaction is .Some(cp) {
+                saw_cp = true
+                assert cp.strategy == "pi-default"
+                assert cp.shadow_from_seq == 1u64
+                assert cp.shadow_through_seq == 2u64
+                assert cp.kept_from_seq == 3u64
+                assert cp.tokens_after < cp.tokens_before
+            }
+        }
+        assert saw_turn1
+        assert saw_cp
+
+        // Raw view is recoverable purely by filtering out markers/checkpoints.
+        let only_messages: Vec<SessionEvent> = []
+        for ev in events {
+            if ev.kind == "message" { only_messages.push(ev.clone()) }
+        }
+        let raw = project_messages(only_messages)
+        assert raw.len() == 6u64
+        assert raw[0].content == "turn 1"
+
+        // More turns, then compact again: only a second checkpoint is appended; prior raw
+        // messages remain and the projection shows exactly one latest summary.
+        SessionStore.append(Message { role: Role.User, content: "turn 4" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 4" })
+        SessionStore.append(Message { role: Role.User, content: "turn 5" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 5" })
+        let report2 = AgentLoop.compact()?
+        assert report2.compacted
+        let events2 = SessionStore.events()
+        assert events2.len() == raw_before + 6u64
+        let projected2 = SessionStore.messages()
+        let systems = 0u64
+        for m in projected2 {
+            if m.role is Role.System { systems += 1u64 }
+        }
+        assert systems == 1u64
+        assert projected2[0].content.contains("SUMMARY OK")
+        let all_messages: Vec<SessionEvent> = []
+        for ev in events2 {
+            if ev.kind == "message" { all_messages.push(ev.clone()) }
+        }
+        let raw2 = project_messages(all_messages)
+        assert raw2.len() == 10u64
+        assert raw2[0].content == "turn 1"
+        assert raw2[9].content == "answer 5"
+    }
+}
+
+test "compaction refuses to commit a checkpoint whose projection is not smaller" {
+    provide { MemorySession, NoTools, MinimalPrompt, HugeSummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "turn 1" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 1" })
+        SessionStore.append(Message { role: Role.User, content: "turn 2" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 2" })
+        SessionStore.append(Message { role: Role.User, content: "turn 3" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 3" })
+        let before_events = SessionStore.events().len()
+        let before_msgs = SessionStore.messages()
+        let report = AgentLoop.compact()?
+        assert !report.compacted
+        assert SessionStore.events().len() == before_events
+        let after_msgs = SessionStore.messages()
+        assert after_msgs.len() == before_msgs.len()
+        assert after_msgs[0].content == "turn 1"
     }
 }

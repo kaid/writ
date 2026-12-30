@@ -15,7 +15,9 @@ test "file session persists JSONL messages and reloads them" {
             writ.core.SessionStore.append(writ.core.Message { role: .Tool, content: "secret", tool_call_id: "c1", name: "read" })
         }
         let file_text: str = std.sys.Fs.read_text("/data/sess-1.jsonl")?
-        assert file_text.lines().len() == 3u64
+        assert file_text.lines().len() == 4u64
+        assert file_text.lines()[0].contains("\"kind\":\"meta\"")
+        assert file_text.contains("\"kind\":\"message\"")
         assert file_text.contains("\"role\":\"User\"")
         assert file_text.contains("\"reasoning\":\"thought\"")
         let cfg2 = SessionConfig { path: "/data/sess-1.jsonl", id: "sess-1" }
@@ -29,10 +31,17 @@ test "file session persists JSONL messages and reloads them" {
             assert ms[1].tool_calls[0].name == "read"
             assert ms[2].role is .Tool
             assert ms[2].tool_call_id == "c1"
+            assert writ.core.SessionStore.version() == 2u64
             writ.core.SessionStore.clear()
             assert writ.core.SessionStore.len() == 0u64
+            // Clear is an appended shadow marker; the original messages remain in the log.
+            assert writ.core.SessionStore.events().len() == 5u64
         }
-        assert std.sys.Fs.read_text("/data/sess-1.jsonl")? == ""
+        let after_clear: str = std.sys.Fs.read_text("/data/sess-1.jsonl")?
+        assert after_clear.contains("hi")
+        assert after_clear.contains("secret")
+        assert after_clear.contains("\"kind\":\"shadow\"")
+        assert after_clear.contains("\"reason\":\"clear\"")
     }
 }
 
@@ -107,27 +116,31 @@ test "session control lists, resumes and creates sessions" {
     }
 }
 
-test "file session replace swaps the log and persists it in one write" {
+test "file session replace appends a shadow marker and keeps original log events" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "/data/replace.jsonl", id: "replace" }
         provide { FileSession(cfg) } {
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "old one" })
             writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "old two" })
+            let before_events = writ.core.SessionStore.events().len()
             writ.core.SessionStore.replace([
                 writ.core.Message { role: .System, content: "summary" },
                 writ.core.Message { role: .User, content: "recent" },
             ])
             assert writ.core.SessionStore.len() == 2u64
+            assert writ.core.SessionStore.events().len() == before_events + 3u64
             let msgs = writ.core.SessionStore.messages()
             assert msgs[0].role is .System
             assert msgs[0].content == "summary"
             assert msgs[1].content == "recent"
         }
         let file_text: str = std.sys.Fs.read_text("/data/replace.jsonl")?
-        assert file_text.lines().len() == 2u64
+        assert file_text.lines().len() == 6u64
         assert file_text.contains("summary")
         assert file_text.contains("recent")
-        assert !file_text.contains("old one")
+        // Append-only: the replaced originals and shadow marker are still in the file.
+        assert file_text.contains("old one")
+        assert file_text.contains("\"kind\":\"shadow\"")
     }
 }
 
@@ -156,15 +169,16 @@ test "branch_to copies a prefix into a new session and keeps the old session fil
             assert jsonl == 2u64
         }
         let old: str = std.sys.Fs.read_text("/data/main.jsonl")?
-        assert old.lines().len() == 4u64
+        assert old.lines().len() == 5u64
         let new_id = "main-b-"
         let files = std.sys.Fs.list("/data")?
         let branch = ""
         for f in files { if f.name.starts_with(new_id) && f.name.ends_with(".jsonl") { branch = f.name.clone() } }
         assert branch.len() > 0u64
         let branch_text = std.sys.Fs.read_text(std.path.join("/data", branch))?
-        assert branch_text.lines().len() == 2u64
+        assert branch_text.lines().len() == 3u64
         assert branch_text.contains("u1")
+        assert branch_text.contains("a1")
         assert !branch_text.contains("u2")
     }
 }
@@ -186,6 +200,95 @@ test "file session persists per-session model and effort prefs" {
         provide { FileSession(cfg2) } {
             writ.core.SessionPrefs.save("ignored", "low")
             assert writ.core.SessionPrefs.load().model == ""
+        }
+    }
+}
+
+
+test "legacy JSONL loads as v1 and future appends preserve original lines" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let legacy = "{\"role\":\"User\",\"content\":\"old question\"}\n{\"role\":\"Assistant\",\"content\":\"old answer\"}\n"
+        std.sys.Fs.write("/data/legacy.jsonl", std.bytes.of_str(legacy))?
+        let cfg = SessionConfig { path: "/data/legacy.jsonl", id: "legacy" }
+        provide { FileSession(cfg) } {
+            assert writ.core.SessionStore.version() == 1u64
+            assert writ.core.SessionStore.len() == 2u64
+            let events = writ.core.SessionStore.events()
+            assert events.len() == 2u64
+            assert events[0].v == 1u64
+            assert events[0].kind == "message"
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "new question" })
+            assert writ.core.SessionStore.version() == 2u64
+            assert writ.core.SessionStore.len() == 3u64
+        }
+        let text: str = std.sys.Fs.read_text("/data/legacy.jsonl")?
+        assert text.starts_with(legacy)
+        assert text.contains("new question")
+        assert text.lines().len() == 3u64
+        let cfg2 = SessionConfig { path: "/data/legacy.jsonl", id: "legacy" }
+        provide { FileSession(cfg2) } {
+            assert writ.core.SessionStore.version() == 2u64
+            assert writ.core.SessionStore.len() == 3u64
+            let ms = writ.core.SessionStore.messages()
+            assert ms[0].content == "old question"
+            assert ms[2].content == "new question"
+        }
+    }
+}
+
+test "file session compaction appends a checkpoint without rewriting raw messages" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/compact.jsonl", id: "compact" }
+        provide { FileSession(cfg) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "u1" })
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "a1" })
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "u2" })
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "a2" })
+            let before_text: str = std.sys.Fs.read_text("/data/compact.jsonl")?
+            let cp = writ.core.CompactionCheckpoint {
+                shadow_from_seq: 1u64,
+                shadow_through_seq: 2u64,
+                summary: "FILE SUMMARY",
+                kept_from_seq: 3u64,
+                strategy: "test",
+                tokens_before: 80u64,
+                tokens_after: 20u64,
+                before_messages: 4u64,
+                after_messages: 3u64,
+            }
+            writ.core.SessionStore.append_event(writ.core.compaction_event(0u64, cp))
+            assert writ.core.SessionStore.len() == 3u64
+            let ms = writ.core.SessionStore.messages()
+            assert ms[0].role is .System
+            assert ms[0].content.contains("FILE SUMMARY")
+            assert ms[1].content == "u2"
+            assert ms[2].content == "a2"
+            assert writ.core.SessionStore.events().len() == 6u64
+            let after_text: str = std.sys.Fs.read_text("/data/compact.jsonl")?
+            assert after_text.starts_with(before_text)
+            assert after_text.contains("\"kind\":\"compaction\"")
+        }
+        let reload_cfg = SessionConfig { path: "/data/compact.jsonl", id: "compact" }
+        provide { FileSession(reload_cfg) } {
+            assert writ.core.SessionStore.version() == 2u64
+            assert writ.core.SessionStore.len() == 3u64
+            let ms = writ.core.SessionStore.messages()
+            assert ms[0].role is .System
+            assert ms[0].content.contains("FILE SUMMARY")
+            assert ms[1].content == "u2"
+            let events = writ.core.SessionStore.events()
+            let saw_u1 = false
+            for ev in events {
+                if ev.kind == "message" && ev.message is .Some(m) {
+                    if m.content == "u1" { saw_u1 = true }
+                }
+            }
+            assert saw_u1
+            // Session listing counts the projected view, not raw event count.
+            let infos = writ.core.SessionControl.list()
+            assert infos.len() == 1u64
+            assert infos[0].messages == 3u64
         }
     }
 }

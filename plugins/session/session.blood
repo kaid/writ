@@ -97,26 +97,52 @@ priv fn latest_session_file(dir: str) -> Option<str> needs { std.sys.Fs } {
     if best.len() == 0u64 { Option.None } else { Option.Some(std.path.join(dir, best)) }
 }
 
-priv fn encode_line(msg: writ.core.Message) -> str {
-    "${std.json.encode<writ.core.Message>(msg)}\n"
+@derive(std.Json)
+struct LogProbe {
+    pub v: Option<u64> = .None,
+    pub kind: Option<str> = .None,
 }
 
-priv fn decode_messages(text: str) -> Vec<writ.core.Message> {
-    let out: Vec<writ.core.Message> = []
+priv fn encode_event(ev: writ.core.SessionEvent) -> str {
+    "${std.json.encode<writ.core.SessionEvent>(ev)}\n"
+}
+
+/// Decodes an append-only log. Legacy JSONL bare Message lines (no `v`/`kind`) are loaded as
+/// v1 message events; new event lines keep their explicit version/seq. Unparseable lines are
+/// skipped (tolerant append-only reader).
+priv fn decode_log(text: str) -> Vec<writ.core.SessionEvent> {
+    let out: Vec<writ.core.SessionEvent> = []
+    let next_seq = 0u64
     for line in text.lines() {
         let trimmed: str = line.trim()
         if trimmed.len() == 0u64 { continue }
-        let msg: writ.core.Message = try {
-            std.json.decode<writ.core.Message>(trimmed)?
+        let probe: LogProbe = try {
+            std.json.decode<LogProbe>(trimmed)?
         } catch {
             std.json.Bad { .. } => continue,
         }
-        out.push(msg)
+        if probe.kind is .Some(_) || probe.v is .Some(_) {
+            let ev: writ.core.SessionEvent = try {
+                std.json.decode<writ.core.SessionEvent>(trimmed)?
+            } catch {
+                std.json.Bad { .. } => continue,
+            }
+            if ev.seq >= next_seq { next_seq = ev.seq + 1u64 }
+            out.push(ev)
+        } else {
+            let msg: writ.core.Message = try {
+                std.json.decode<writ.core.Message>(trimmed)?
+            } catch {
+                std.json.Bad { .. } => continue,
+            }
+            out.push(writ.core.message_event(next_seq, msg, writ.core.SESSION_LEGACY_VERSION))
+            next_seq += 1u64
+        }
     }
     out
 }
 
-priv fn load_messages(path: str) -> Vec<writ.core.Message> needs { std.sys.Fs } {
+priv fn load_events(path: str) -> Vec<writ.core.SessionEvent> needs { std.sys.Fs } {
     if path.len() == 0u64 { return [] }
     let text: str = try {
         std.sys.Fs.read_text(path)?
@@ -124,7 +150,63 @@ priv fn load_messages(path: str) -> Vec<writ.core.Message> needs { std.sys.Fs } 
         std.sys.IoError { .. } => return [],
         std.Malformed { .. } => return [],
     }
-    decode_messages(text)
+    decode_log(text)
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } {
+    let parent: str = parent_dir(path)
+    if parent.len() > 0u64 {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = made
+    }
+}
+
+/// Appends one JSONL line using O_APPEND (never truncates/rewrites an existing log).
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } {
+    if path.len() == 0u64 { return }
+    ensure_parent(path)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let written: bool = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let closed: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+    let _ = closed
+}
+
+/// Writes a complete event log file. Used only for brand-new sessions and branch copies; the
+/// source session log is never rewritten.
+priv fn write_log(path: str, events: Vec<writ.core.SessionEvent>) needs { std.sys.Fs } {
+    if path.len() == 0u64 { return }
+    ensure_parent(path)
+    let out: str = ""
+    for ev in events {
+        out.push(encode_event(ev))
+    }
+    let written: bool = try {
+        std.sys.Fs.write(path, std.bytes.of_str(out))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
 }
 
 priv fn scan_sessions(dir: str, current_id: str) -> Vec<writ.core.SessionInfo> needs { std.sys.Fs } {
@@ -139,7 +221,8 @@ priv fn scan_sessions(dir: str, current_id: str) -> Vec<writ.core.SessionInfo> n
         if !e.name.ends_with(".jsonl") { continue }
         let path: str = std.path.join(dir, e.name)
         let id: str = file_id(path)
-        let msgs: Vec<writ.core.Message> = load_messages(path)
+        let events: Vec<writ.core.SessionEvent> = load_events(path)
+        let msgs = writ.core.project_messages(events)
         out.push(writ.core.SessionInfo {
             id: id.clone(),
             path,
@@ -165,31 +248,6 @@ pub fn cli_list_sessions() -> str needs { std.sys.Env, std.sys.Fs } {
     out
 }
 
-priv fn persist_messages(path: str, msgs: Vec<writ.core.Message>) needs { std.sys.Fs } {
-    if path.len() == 0u64 { return }
-    let parent: str = parent_dir(path)
-    if parent.len() > 0u64 {
-        let made: bool = try {
-            std.sys.Fs.make_dir_all(parent)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        let _ = made
-    }
-    let out: str = ""
-    for m in msgs {
-        out.push(encode_line(m))
-    }
-    let written: bool = try {
-        std.sys.Fs.write(path, std.bytes.of_str(out))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let _ = written
-}
-
 priv fn prefs_path(session_path: str) -> str {
     if session_path.len() == 0u64 { "" } else { "${session_path}.state.json" }
 }
@@ -213,16 +271,7 @@ priv fn read_prefs(session_path: str) -> writ.core.ModelPrefs needs { std.sys.Fs
 priv fn persist_prefs(session_path: str, prefs: writ.core.ModelPrefs) needs { std.sys.Fs } {
     let path: str = prefs_path(session_path)
     if path.len() == 0u64 { return }
-    let parent: str = parent_dir(path)
-    if parent.len() > 0u64 {
-        let made: bool = try {
-            std.sys.Fs.make_dir_all(parent)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        let _ = made
-    }
+    ensure_parent(path)
     let body: str = "${std.json.encode<writ.core.ModelPrefs>(prefs)}\n"
     let written: bool = try {
         std.sys.Fs.write(path, std.bytes.of_str(body))?
@@ -233,8 +282,17 @@ priv fn persist_prefs(session_path: str, prefs: writ.core.ModelPrefs) needs { st
     let _ = written
 }
 
-priv fn initial_state(config: SessionConfig) -> std.sync.Shared<std.sync.Mutex<Vec<writ.core.Message>>> needs { std.sys.Fs } {
-    std.sync.Shared.new_mutex<Vec<writ.core.Message>>(load_messages(config.path))
+priv fn initial_state(config: SessionConfig) -> std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>> needs { std.sys.Fs } {
+    if config.path.len() == 0u64 {
+        return std.sync.Shared.new_mutex<Vec<writ.core.SessionEvent>>([writ.core.meta_event(0u64)])
+    }
+    let loaded: Vec<writ.core.SessionEvent> = load_events(config.path)
+    if loaded.len() > 0u64 {
+        return std.sync.Shared.new_mutex<Vec<writ.core.SessionEvent>>(loaded)
+    }
+    let fresh: Vec<writ.core.SessionEvent> = [writ.core.meta_event(0u64)]
+    write_log(config.path, fresh)
+    std.sync.Shared.new_mutex<Vec<writ.core.SessionEvent>>(fresh)
 }
 
 priv fn config_state(config: SessionConfig) -> std.sync.Shared<std.sync.Mutex<SessionConfig>> {
@@ -246,39 +304,86 @@ priv fn dir_of(config: SessionConfig) -> str {
 }
 
 pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStore, writ.core.SessionControl, writ.core.SessionPrefs needs { std.sys.Fs } {
-    let state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.Message>>> = initial_state(initial_config)
+    let state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>> = initial_state(initial_config)
     let cfg_state: std.sync.Shared<std.sync.Mutex<SessionConfig>> = config_state(initial_config)
 
     fn messages() -> Vec<writ.core.Message> {
-        std.sync.Shared.with_mutex(state, { ms => ms.clone() })
+        let events: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        writ.core.project_messages(events)
+    }
+
+    fn events() -> Vec<writ.core.SessionEvent> {
+        std.sync.Shared.with_mutex(state, { log => log.clone() })
     }
 
     fn append(msg: writ.core.Message) {
-        std.sync.Shared.with_mutex(state, { mut ms => ms.push(msg.clone()) })
+        let current: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let seq: u64 = writ.core.next_event_seq(current)
+        let stored: writ.core.SessionEvent = writ.core.event_with_seq(
+            writ.core.message_event(seq, msg, writ.core.SESSION_LOG_VERSION), seq)
+        std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        let msgs: Vec<writ.core.Message> = std.sync.Shared.with_mutex(state, { ms => ms.clone() })
-        persist_messages(cfg.path, msgs)
+        append_line(cfg.path, encode_event(stored))
+    }
+
+    fn append_event(event: writ.core.SessionEvent) {
+        let current: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let seq: u64 = writ.core.next_event_seq(current)
+        let stored: writ.core.SessionEvent = writ.core.event_with_seq(event, seq)
+        std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        append_line(cfg.path, encode_event(stored))
     }
 
     fn clear() {
-        std.sync.Shared.with_mutex(state, { mut ms => ms.clear() })
-        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        let msgs: Vec<writ.core.Message> = []
-        persist_messages(cfg.path, msgs)
+        let current: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let seq: u64 = writ.core.next_event_seq(current.clone())
+        if writ.core.max_event_seq(current) is .Some(last_seq) {
+            let stored: writ.core.SessionEvent = writ.core.event_with_seq(
+                writ.core.shadow_event(seq, writ.core.ShadowMark {
+                    from_seq: 0u64,
+                    through_seq: last_seq,
+                    reason: "clear",
+                }), seq)
+            std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+            let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+            append_line(cfg.path, encode_event(stored))
+        }
     }
 
     fn replace(msgs: Vec<writ.core.Message>) {
-        std.sync.Shared.with_mutex(state, { mut ms =>
-            ms.clear()
-            for m in msgs { ms.push(m.clone()) }
-        })
-        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        let saved: Vec<writ.core.Message> = std.sync.Shared.with_mutex(state, { ms => ms.clone() })
-        persist_messages(cfg.path, saved)
+        let current: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let seq0: u64 = writ.core.next_event_seq(current.clone())
+        if writ.core.max_event_seq(current) is .Some(last_seq) {
+            let mark: writ.core.SessionEvent = writ.core.event_with_seq(
+                writ.core.shadow_event(seq0, writ.core.ShadowMark {
+                    from_seq: 0u64,
+                    through_seq: last_seq,
+                    reason: "replace",
+                }), seq0)
+            std.sync.Shared.with_mutex(state, { mut log => log.push(mark.clone()) })
+            let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+            append_line(cfg.path, encode_event(mark))
+        }
+        let seq = writ.core.next_event_seq(std.sync.Shared.with_mutex(state, { log => log.clone() }))
+        for m in msgs {
+            let stored: writ.core.SessionEvent = writ.core.event_with_seq(
+                writ.core.message_event(seq, m, writ.core.SESSION_LOG_VERSION), seq)
+            std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+            let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+            append_line(cfg.path, encode_event(stored))
+            seq += 1u64
+        }
     }
 
     fn len() -> u64 {
-        std.sync.Shared.with_mutex(state, { ms => ms.len() })
+        let events: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        writ.core.project_messages(events).len()
+    }
+
+    fn version() -> u64 {
+        let events: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        writ.core.log_version(events)
     }
 
     fn current_id() -> str {
@@ -304,8 +409,13 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
             std.sys.IoError { .. } => false,
         }
         if !exists { return false }
-        let msgs: Vec<writ.core.Message> = load_messages(path)
-        std.sync.Shared.with_mutex(state, { mut ms => { ms.clear(); for m in move msgs { ms.push(m) } } })
+        let loaded: Vec<writ.core.SessionEvent> = load_events(path)
+        let events: Vec<writ.core.SessionEvent> = if loaded.len() == 0u64 {
+            [writ.core.meta_event(0u64)]
+        } else {
+            loaded
+        }
+        std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in move events { log.push(ev.clone()) } } })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()
             c.id = id.clone()
@@ -318,39 +428,45 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         let dir: str = dir_of(cfg)
         let id: str = "sess-${std.perf.now_ns()}"
         let path: str = std.path.join(dir, "${id}.jsonl")
-        std.sync.Shared.with_mutex(state, { mut ms => ms.clear() })
+        let fresh: Vec<writ.core.SessionEvent> = [writ.core.meta_event(0u64)]
+        std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in fresh.clone() { log.push(ev.clone()) } } })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()
             c.id = id.clone()
         })
-        persist_messages(path, [])
+        write_log(path, fresh)
         id
     }
 
     fn branch_to(index: u64) -> writ.core.RewindReport fails { writ.core.SessionRewindError } {
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        let msgs: Vec<writ.core.Message> = std.sync.Shared.with_mutex(state, { ms => ms.clone() })
-        if index >= msgs.len() {
+        let events: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let entries = writ.core.project_log(events.clone())
+        if index >= entries.len() {
             fail writ.core.SessionRewindError { message: "message index out of range" }
         }
-        if !(msgs[index].role is .User) {
+        if !(entries[index].message.role is .User) {
             fail writ.core.SessionRewindError { message: "undo must start at a user message" }
         }
-        let kept: Vec<writ.core.Message> = msgs.slice(0u64, index)
+        let target_seq: u64 = entries[index].seq
+        let prefix: Vec<writ.core.SessionEvent> = []
+        for ev in events {
+            if ev.seq < target_seq {
+                prefix.push(ev.clone())
+            }
+        }
         let dir: str = dir_of(cfg)
         let id: str = "${cfg.id}-b-${std.perf.now_ns()}"
         let path: str = std.path.join(dir, "${id}.jsonl")
-        persist_messages(path, kept)
+        write_log(path, prefix)
         persist_prefs(path, read_prefs(cfg.path))
-        std.sync.Shared.with_mutex(state, { mut ms =>
-            ms.clear()
-            for m in kept { ms.push(m.clone()) }
-        })
+        std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in prefix.clone() { log.push(ev.clone()) } } })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()
             c.id = id.clone()
         })
-        writ.core.RewindReport { removed: msgs.len() - index, remaining: index }
+        let remaining: u64 = writ.core.project_messages(prefix).len()
+        writ.core.RewindReport { removed: entries.len() - index, remaining }
     }
 
     fn load() -> writ.core.ModelPrefs {

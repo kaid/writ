@@ -190,7 +190,12 @@ priv fn compact_split(msgs: Vec<Message>) -> Option<u64> {
 }
 
 priv fn compact_loop() -> CompactionReport needs { Model, SessionStore } fails { LoopError } {
-    let msgs = SessionStore.messages()
+    let events: Vec<SessionEvent> = SessionStore.events()
+    let entries: Vec<ProjectedMessage> = project_log(events)
+    let msgs: Vec<Message> = []
+    for e in entries {
+        msgs.push(e.message.clone())
+    }
     let before: u64 = estimate_messages_tokens(msgs)
     let count_before: u64 = msgs.len()
     let split_opt: Option<u64> = compact_split(msgs)
@@ -208,7 +213,6 @@ priv fn compact_loop() -> CompactionReport needs { Model, SessionStore } fails {
         .None => 0u64,
     }
     let older: Vec<Message> = msgs.slice(0u64, split)
-    let recent: Vec<Message> = msgs.slice(split, count_before)
     let transcript: str = transcript_text(older)
     let reply: ModelReply = try {
         Model.complete(ModelRequest {
@@ -228,31 +232,71 @@ priv fn compact_loop() -> CompactionReport needs { Model, SessionStore } fails {
             after_messages: count_before,
         }
     }
-    let kept: Vec<Message> = [
-        Message { role: .System, content: "Conversation summary:\n${reply.text}" },
-    ]
-    // A single-turn split can start recent at an assistant step; keep the user's goal verbatim
-    // after the summary so the model still sees the exact request.
-    let recent_starts_assistant: bool = recent.len() > 0u64 && recent[0].role is .Assistant
+    let recent_starts_assistant: bool = split < entries.len() && entries[split].message.role is .Assistant
+    let kept_from_seq: u64 = if split < entries.len() { entries[split].seq } else { next_event_seq(events) }
+    let anchor_seq: Option<u64> = Option.None
     if recent_starts_assistant {
-        let last_user: Option<Message> = Option.None
-        for m in older {
-            if m.role is .User { last_user = Option.Some(m.clone()) }
+        // Single-turn split: keep the user's exact goal verbatim after the summary.
+        let last_user: Option<u64> = Option.None
+        for i in 0..split {
+            if entries[i].message.role is .User {
+                last_user = Option.Some(entries[i].seq)
+            }
         }
-        if last_user is .Some(u) {
-            kept.push(u)
+        if last_user is .Some(a) {
+            if a < kept_from_seq {
+                anchor_seq = Option.Some(a)
+            }
         }
     }
-    for m in move recent {
-        kept.push(m)
+    let shadow_from: u64 = if entries.len() > 0u64 { entries[0].seq } else { 0u64 }
+    let shadow_through: u64 = if split > 0u64 { entries[split - 1u64].seq } else { shadow_from }
+    let candidate_cp: CompactionCheckpoint = CompactionCheckpoint {
+        shadow_from_seq: shadow_from,
+        shadow_through_seq: shadow_through,
+        summary: reply.text.clone(),
+        kept_from_seq,
+        anchor_seq,
+        strategy: "pi-default",
+        tokens_before: before,
+        tokens_after: before,
+        before_messages: count_before,
+        after_messages: count_before,
     }
-    SessionStore.replace(kept)
-    let after_msgs = SessionStore.messages()
-    let after: u64 = estimate_messages_tokens(after_msgs)
+    // Validate that the projected checkpoint view is strictly smaller before committing.
+    let candidate_seq: u64 = next_event_seq(events)
+    let candidate_events: Vec<SessionEvent> = events.clone()
+    candidate_events.push(compaction_event(candidate_seq, candidate_cp))
+    let projected_after: Vec<Message> = project_messages(candidate_events)
+    let after: u64 = estimate_messages_tokens(projected_after)
+    if after >= before {
+        return CompactionReport {
+            compacted: false,
+            before_tokens: before,
+            after_tokens: before,
+            before_messages: count_before,
+            after_messages: count_before,
+        }
+    }
+    let committed: CompactionCheckpoint = CompactionCheckpoint {
+        shadow_from_seq: shadow_from,
+        shadow_through_seq: shadow_through,
+        summary: reply.text.clone(),
+        kept_from_seq,
+        anchor_seq,
+        strategy: "pi-default",
+        tokens_before: before,
+        tokens_after: after,
+        before_messages: count_before,
+        after_messages: projected_after.len(),
+    }
+    SessionStore.append_event(compaction_event(0u64, committed))
+    let after_msgs: Vec<Message> = SessionStore.messages()
+    let after_actual: u64 = estimate_messages_tokens(after_msgs)
     CompactionReport {
         compacted: true,
         before_tokens: before,
-        after_tokens: after,
+        after_tokens: after_actual,
         before_messages: count_before,
         after_messages: after_msgs.len(),
     }
@@ -481,7 +525,7 @@ priv fn run_loop(
     max_steps: u64,
     compact_limit: u64,
 ) -> TurnReport needs { Model, Tools, Prompt, SessionStore, std.sys.Clock } fails { LoopError } {
-    let snapshot: Vec<Message> = SessionStore.messages()
+    let baseline_seq: u64 = next_event_seq(SessionStore.events())
     let outcome: Result<TurnReport, LoopError> = try {
         Result.Ok(run_loop_inner(user, cwd, on_event, cancelled, approve, policy, max_steps, compact_limit)?)
     } catch {
@@ -495,7 +539,19 @@ priv fn run_loop(
     match outcome {
         .Ok(report) => report,
         .Err(err) => {
-            SessionStore.replace(snapshot)
+            // Append-only rollback: hide every event appended during the failed turn (including
+            // any compaction checkpoint) without deleting original log events.
+            let current: Vec<SessionEvent> = SessionStore.events()
+            if max_event_seq(current) is .Some(last_seq) {
+                if last_seq >= baseline_seq {
+                    let mark: ShadowMark = ShadowMark {
+                        from_seq: baseline_seq,
+                        through_seq: last_seq,
+                        reason: "rollback",
+                    }
+                    SessionStore.append_event(shadow_event(last_seq + 1u64, mark))
+                }
+            }
             fail LoopError {
                 message: err.message,
                 cancelled: err.cancelled,

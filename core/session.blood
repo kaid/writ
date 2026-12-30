@@ -1,13 +1,262 @@
-/// Session seam: the conversation log the loop appends to and the model request reads from.
+/// Session seam: an append-only event log (truth) plus a pure projection that derives the
+/// model-facing message list. Compaction, rewind, branch and failed-turn rollback never rewrite
+/// or delete original events; they append checkpoint/shadow markers that the projection applies.
 namespace writ.core
 
+pub const SESSION_LOG_VERSION: u64 = 2u64;
+pub const SESSION_LEGACY_VERSION: u64 = 1u64;
+pub const EVENT_META: str = "meta";
+pub const EVENT_MESSAGE: str = "message";
+pub const EVENT_COMPACTION: str = "compaction";
+pub const EVENT_SHADOW: str = "shadow";
+
+/// A compaction checkpoint appended to the log. The projection replaces everything hidden by
+/// the range with `summary` (plus an optional verbatim goal anchor) and keeps events from
+/// `kept_from_seq` onward. The original events remain in the log for audit/replay/recovery.
+@derive(std.Json)
+pub struct CompactionCheckpoint {
+    @std.Json(rename: "shadowFromSeq") pub shadow_from_seq: u64 = 0u64,
+    @std.Json(rename: "shadowThroughSeq") pub shadow_through_seq: u64 = 0u64,
+    pub summary: str = "",
+    @std.Json(rename: "keptFromSeq") pub kept_from_seq: u64 = 0u64,
+    /// Optional user-message event seq injected verbatim after the summary (single-turn split
+    /// keeps the exact original goal alongside the recent assistant/tool steps).
+    @std.Json(omit_empty: true, rename: "anchorSeq") pub anchor_seq: Option<u64> = .None,
+    pub strategy: str = "",
+    @std.Json(rename: "tokensBefore") pub tokens_before: u64 = 0u64,
+    @std.Json(rename: "tokensAfter") pub tokens_after: u64 = 0u64,
+    @std.Json(rename: "beforeMessages") pub before_messages: u64 = 0u64,
+    @std.Json(rename: "afterMessages") pub after_messages: u64 = 0u64,
+}
+
+/// A non-compaction projection marker (rewind, branch/rollback, clear): hides events in the
+/// inclusive seq range without deleting them from the log. Future events after `through_seq`
+/// remain visible.
+@derive(std.Json)
+pub struct ShadowMark {
+    @std.Json(rename: "fromSeq") pub from_seq: u64 = 0u64,
+    @std.Json(rename: "throughSeq") pub through_seq: u64 = 0u64,
+    /// Audit label: `rewind`, `rollback`, `clear`, `replace`.
+    pub reason: str = "",
+}
+
+/// One append-only JSONL log record. Legacy files contain bare Message JSON lines (v=1, no
+/// `kind`); new logs tag every event with `v=2` and `kind`.
+@derive(std.Json)
+pub struct SessionEvent {
+    pub v: u64 = SESSION_LOG_VERSION,
+    pub seq: u64 = 0u64,
+    pub kind: str = EVENT_MESSAGE,
+    @std.Json(omit_empty: true) pub message: Option<Message> = .None,
+    @std.Json(omit_empty: true) pub compaction: Option<CompactionCheckpoint> = .None,
+    @std.Json(omit_empty: true) pub shadow: Option<ShadowMark> = .None,
+}
+
+/// Projected message with its source event seq and whether it is a synthetic checkpoint summary.
+pub struct ProjectedMessage {
+    pub seq: u64 = 0u64,
+    pub message: Message,
+    pub synthetic: bool = false,
+}
+
+pub fn meta_event(seq: u64) -> SessionEvent {
+    SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_META }
+}
+
+pub fn message_event(seq: u64, msg: Message, version: u64) -> SessionEvent {
+    SessionEvent { v: version, seq, kind: EVENT_MESSAGE, message: Option.Some(msg.clone()) }
+}
+
+pub fn compaction_event(seq: u64, checkpoint: CompactionCheckpoint) -> SessionEvent {
+    SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_COMPACTION, compaction: Option.Some(checkpoint.clone()) }
+}
+
+pub fn shadow_event(seq: u64, mark: ShadowMark) -> SessionEvent {
+    SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_SHADOW, shadow: Option.Some(mark.clone()) }
+}
+
+pub fn max_event_seq(events: Vec<SessionEvent>) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    for ev in events {
+        if found is .Some(m) {
+            if ev.seq > m { found = Option.Some(ev.seq) }
+        } else {
+            found = Option.Some(ev.seq)
+        }
+    }
+    found
+}
+
+pub fn next_event_seq(events: Vec<SessionEvent>) -> u64 {
+    match max_event_seq(events) {
+        .Some(m) => m + 1u64,
+        .None => 0u64,
+    }
+}
+
+/// Effective log format version: 2 when the log contains v2 events/meta, 1 for pure legacy
+/// JSONL message logs. Empty logs report the current version.
+pub fn log_version(events: Vec<SessionEvent>) -> u64 {
+    let v = 0u64
+    for ev in events {
+        if ev.v > v { v = ev.v }
+    }
+    if v == 0u64 { SESSION_LOG_VERSION } else { v }
+}
+
+pub fn event_with_seq(ev: SessionEvent, seq: u64) -> SessionEvent {
+    SessionEvent {
+        v: SESSION_LOG_VERSION,
+        seq,
+        kind: ev.kind.clone(),
+        message: ev.message.clone(),
+        compaction: ev.compaction.clone(),
+        shadow: ev.shadow.clone(),
+    }
+}
+
+priv fn seq_hidden(seq: u64, ranges: Vec<ShadowMark>) -> bool {
+    for r in ranges {
+        if seq >= r.from_seq && seq <= r.through_seq { return true }
+    }
+    false
+}
+
+/// Drops tool results whose assistant tool call is hidden/orphaned, and removes tool calls whose
+/// result is missing so the projected message list always remains provider-valid.
+priv fn repair_tool_pairs(entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessage> {
+    let call_ids: Vec<str> = []
+    for e in entries {
+        if e.message.role is .Assistant {
+            for tc in e.message.tool_calls {
+                if tc.id.len() > 0u64 && !call_ids.contains(tc.id) {
+                    call_ids.push(tc.id.clone())
+                }
+            }
+        }
+    }
+    let result_ids: Vec<str> = []
+    for e in entries {
+        if e.message.role is .Tool {
+            let id: str = e.message.tool_call_id.clone()
+            if id.len() > 0u64 && call_ids.contains(id) && !result_ids.contains(id) {
+                result_ids.push(id)
+            }
+        }
+    }
+    let out: Vec<ProjectedMessage> = []
+    for e in entries {
+        if e.message.role is .Tool {
+            let id: str = e.message.tool_call_id.clone()
+            if id.len() == 0u64 || result_ids.contains(id) {
+                out.push(e.clone())
+            }
+        } else if e.message.role is .Assistant && e.message.tool_calls.len() > 0u64 {
+            let filtered: Vec<ToolCall> = []
+            for tc in e.message.tool_calls {
+                if result_ids.contains(tc.id) {
+                    filtered.push(tc.clone())
+                }
+            }
+            if filtered.len() == e.message.tool_calls.len() {
+                out.push(e.clone())
+            } else if filtered.len() > 0u64 || e.message.content.len() > 0u64 {
+                let m: Message = Message {
+                    role: e.message.role,
+                    content: e.message.content.clone(),
+                    tool_calls: filtered,
+                    tool_call_id: e.message.tool_call_id.clone(),
+                    name: e.message.name.clone(),
+                    effort: e.message.effort.clone(),
+                    reasoning: e.message.reasoning.clone(),
+                }
+                out.push(ProjectedMessage { seq: e.seq, message: m, synthetic: e.synthetic })
+            }
+        } else {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Pure projection: apply shadow markers and the latest active compaction checkpoint, then
+/// repair tool-call/result pairing. Does not mutate or delete log events.
+pub fn project_log(events: Vec<SessionEvent>) -> Vec<ProjectedMessage> {
+    let ranges: Vec<ShadowMark> = []
+    for ev in events {
+        if ev.kind == EVENT_SHADOW && ev.shadow is .Some(m) {
+            ranges.push(m.clone())
+        }
+    }
+    let cp_opt: Option<CompactionCheckpoint> = Option.None
+    let cp_seq = 0u64
+    for ev in events {
+        if ev.kind == EVENT_COMPACTION && ev.compaction is .Some(cp) {
+            if !seq_hidden(ev.seq, ranges) {
+                cp_opt = Option.Some(cp.clone())
+                cp_seq = ev.seq
+            }
+        }
+    }
+    let has_cp: bool = cp_opt is .Some(_)
+    let kept_from: u64 = match cp_opt {
+        .Some(cp) => cp.kept_from_seq,
+        .None => 0u64,
+    }
+    let raw: Vec<ProjectedMessage> = []
+    if cp_opt is .Some(cp) {
+        raw.push(ProjectedMessage {
+            seq: cp_seq,
+            message: Message { role: .System, content: "Conversation summary:\n${cp.summary}" },
+            synthetic: true,
+        })
+        if cp.anchor_seq is .Some(a) {
+            if a < kept_from && !seq_hidden(a, ranges) {
+                for ev in events {
+                    if ev.seq == a && ev.kind == EVENT_MESSAGE && ev.message is .Some(m) {
+                        raw.push(ProjectedMessage { seq: a, message: m.clone() })
+                        break
+                    }
+                }
+            }
+        }
+    }
+    for ev in events {
+        if ev.kind != EVENT_MESSAGE { continue }
+        if seq_hidden(ev.seq, ranges) { continue }
+        if has_cp && ev.seq < kept_from { continue }
+        if ev.message is .Some(m) {
+            raw.push(ProjectedMessage { seq: ev.seq, message: m.clone() })
+        }
+    }
+    repair_tool_pairs(raw)
+}
+
+/// Pure projection to the model-facing message list.
+pub fn project_messages(events: Vec<SessionEvent>) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for entry in project_log(events) {
+        out.push(entry.message.clone())
+    }
+    out
+}
+
 pub service SessionStore {
+    /// Projected model-facing messages derived from the append-only log.
     fn messages() -> Vec<Message>
+    /// Raw append-only log truth (legacy JSONL is loaded as v1 message events).
+    fn events() -> Vec<SessionEvent>
     fn append(msg: Message)
+    /// Appends one event, assigning the next monotonic seq and current log version.
+    fn append_event(event: SessionEvent)
     fn clear()
-    /// Atomically replace the message log (used for compaction and failed-turn rollback).
+    /// Legacy compatibility: appends a shadow marker hiding the current view, then appends the
+    /// replacement messages. Original log events are preserved.
     fn replace(msgs: Vec<Message>)
+    /// Projected message count.
     fn len() -> u64
+    /// Effective log format version (1 = legacy bare-message JSONL, 2 = event log).
+    fn version() -> u64
 }
 
 @derive(Copy, std.Show, std.Eq)
@@ -21,7 +270,8 @@ pub struct SessionRewindError {
     pub message: str,
 }
 
-/// Conversation rewind seam: truncates the session at a user-turn boundary.
+/// Conversation rewind seam: hides the session tail at a user-turn boundary by appending a
+/// shadow marker; the original events remain in the log.
 pub service SessionHistory {
     fn rewind_to(index: u64) -> RewindReport fails { SessionRewindError }
 }
@@ -29,17 +279,28 @@ pub service SessionHistory {
 /// Default rewind layer over any SessionStore (memory or file).
 pub layer DefaultSessionHistory: SessionHistory needs { SessionStore } {
     fn rewind_to(index: u64) -> RewindReport fails { SessionRewindError } {
-        let msgs: Vec<Message> = SessionStore.messages()
-        if index >= msgs.len() {
+        let events: Vec<SessionEvent> = SessionStore.events()
+        let entries: Vec<ProjectedMessage> = project_log(events)
+        if index >= entries.len() {
             fail SessionRewindError { message: "message index out of range" }
         }
-        if !(msgs[index].role is .User) {
+        if !(entries[index].message.role is .User) {
             fail SessionRewindError { message: "undo must start at a user message" }
         }
-        let removed: u64 = msgs.len() - index
-        let kept: Vec<Message> = msgs.slice(0u64, index)
-        SessionStore.replace(kept)
-        RewindReport { removed, remaining: index }
+        let removed: u64 = entries.len() - index
+        let from_seq: u64 = entries[index].seq
+        let last_opt: Option<u64> = max_event_seq(events)
+        if last_opt is .Some(last_seq) {
+            if last_seq >= from_seq {
+                let next: u64 = last_seq + 1u64
+                SessionStore.append_event(shadow_event(next, ShadowMark {
+                    from_seq,
+                    through_seq: last_seq,
+                    reason: "rewind",
+                }))
+            }
+        }
+        RewindReport { removed, remaining: SessionStore.len() }
     }
 }
 
@@ -57,9 +318,8 @@ pub service SessionControl {
     fn list() -> Vec<SessionInfo>
     fn resume(id: str) -> bool
     fn new_session() -> str
-    /// Copy the prefix ending at user message `index` into a fresh branch session file and
-    /// switch to it, leaving the original session intact (cache-friendly undo; old branch stays
-    /// resumable via /sessions).
+    /// Copy the log events before the projected user message at `index` into a fresh branch
+    /// session file (append-only log prefix) and switch to it; the original session is untouched.
     fn branch_to(index: u64) -> RewindReport fails { SessionRewindError }
 }
 
@@ -84,30 +344,72 @@ pub layer NoSessionPrefs: SessionPrefs {
     }
 }
 
-/// Minimal default: an in-memory conversation shared safely inside the process.
+/// Minimal default: an in-memory append-only event log shared safely inside the process.
 pub layer MemorySession: SessionStore {
-    let state: std.sync.Shared<std.sync.Mutex<Vec<Message>>> = std.sync.Shared.new_mutex<Vec<Message>>([])
+    let state: std.sync.Shared<std.sync.Mutex<Vec<SessionEvent>>> = std.sync.Shared.new_mutex<Vec<SessionEvent>>([meta_event(0u64)])
 
     fn messages() -> Vec<Message> {
-        std.sync.Shared.with_mutex(state, { ms => ms.clone() })
+        let events: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        project_messages(events)
+    }
+
+    fn events() -> Vec<SessionEvent> {
+        std.sync.Shared.with_mutex(state, { log => log.clone() })
     }
 
     fn append(msg: Message) {
-        std.sync.Shared.with_mutex(state, { mut ms => ms.push(msg.clone()) })
+        let current: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let seq: u64 = next_event_seq(current)
+        let stored: SessionEvent = event_with_seq(message_event(seq, msg, SESSION_LOG_VERSION), seq)
+        std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+    }
+
+    fn append_event(event: SessionEvent) {
+        let current: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let seq: u64 = next_event_seq(current)
+        let stored: SessionEvent = event_with_seq(event, seq)
+        std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
     }
 
     fn clear() {
-        std.sync.Shared.with_mutex(state, { mut ms => ms.clear() })
+        let current: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let seq: u64 = next_event_seq(current.clone())
+        if max_event_seq(current) is .Some(last_seq) {
+            let stored: SessionEvent = event_with_seq(shadow_event(seq, ShadowMark {
+                from_seq: 0u64,
+                through_seq: last_seq,
+                reason: "clear",
+            }), seq)
+            std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        }
     }
 
     fn replace(msgs: Vec<Message>) {
-        std.sync.Shared.with_mutex(state, { mut ms =>
-            ms.clear()
-            for m in msgs { ms.push(m.clone()) }
-        })
+        let current: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        let seq0: u64 = next_event_seq(current.clone())
+        if max_event_seq(current) is .Some(last_seq) {
+            let mark: SessionEvent = event_with_seq(shadow_event(seq0, ShadowMark {
+                from_seq: 0u64,
+                through_seq: last_seq,
+                reason: "replace",
+            }), seq0)
+            std.sync.Shared.with_mutex(state, { mut log => log.push(mark.clone()) })
+        }
+        let seq = next_event_seq(std.sync.Shared.with_mutex(state, { log => log.clone() }))
+        for m in msgs {
+            let stored: SessionEvent = event_with_seq(message_event(seq, m, SESSION_LOG_VERSION), seq)
+            std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+            seq += 1u64
+        }
     }
 
     fn len() -> u64 {
-        std.sync.Shared.with_mutex(state, { ms => ms.len() })
+        let events: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        project_messages(events).len()
+    }
+
+    fn version() -> u64 {
+        let events: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+        log_version(events)
     }
 }
