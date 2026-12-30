@@ -57,8 +57,11 @@ pub struct ModelChoice {
 /// `false` from `select`.
 pub service ModelSwitch {
     fn current() -> str
+    fn current_model() -> str
     fn select(spec: str) -> bool
     fn choices() -> Vec<ModelChoice>
+    /// Forces a provider catalog refresh (when supported), returning the current choices.
+    fn refresh_choices() -> Vec<ModelChoice>
     fn current_effort() -> str
     fn select_model(model: str) -> bool
     fn select_effort(effort: str) -> bool
@@ -102,12 +105,20 @@ pub layer EchoModel: Model, ModelSwitch {
         "echo (offline)"
     }
 
+    fn current_model() -> str {
+        ""
+    }
+
     fn select(spec: str) -> bool {
         let _ = spec
         false
     }
 
     fn choices() -> Vec<ModelChoice> {
+        []
+    }
+
+    fn refresh_choices() -> Vec<ModelChoice> {
         []
     }
 

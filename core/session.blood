@@ -63,6 +63,27 @@ pub service SessionControl {
     fn branch_to(index: u64) -> RewindReport fails { SessionRewindError }
 }
 
+/// Per-session last selected model/effort, so resuming a session restores the selection.
+@derive(std.Json, std.Show, std.Eq)
+pub struct ModelPrefs {
+    pub model: str = "",
+    pub effort: str = "",
+}
+
+pub service SessionPrefs {
+    fn load() -> ModelPrefs
+    fn save(model: str, effort: str)
+}
+
+/// Memory-only/no-op preference layer for frontends without persistent sessions.
+pub layer NoSessionPrefs: SessionPrefs {
+    fn load() -> ModelPrefs { ModelPrefs {} }
+    fn save(model: str, effort: str) {
+        let _ = model
+        let _ = effort
+    }
+}
+
 /// Minimal default: an in-memory conversation shared safely inside the process.
 pub layer MemorySession: SessionStore {
     let state: std.sync.Shared<std.sync.Mutex<Vec<Message>>> = std.sync.Shared.new_mutex<Vec<Message>>([])

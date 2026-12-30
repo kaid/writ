@@ -255,6 +255,7 @@ test "worker task runs the core loop and reports through the ui channel" {
             .ToggleToolCard { .. } => false,
             .ToggleThinking { .. } => false,
             .Tick => false,
+            .ModelRestored { .. } => false,
         }
         assert ok
         let _ = std.sync.Channel.into_vec<Job>(move jobs)
@@ -359,8 +360,9 @@ test "slash commands handle help, model, unknown, clear and quit" {
 
 test "streaming deltas build one entry and tool cards update in place" {
     let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    assert on_ui(mut state, UiMsg.Delta { text: "hel" }) is .Redraw
-    assert on_ui(mut state, UiMsg.Delta { text: "lo" }) is .Redraw
+    assert on_ui(mut state, UiMsg.Delta { text: "hel" }) is .None
+    assert on_ui(mut state, UiMsg.Delta { text: "lo" }) is .None
+    assert on_ui(mut state, UiMsg.Tick) is .Redraw
     assert state.entries.len() == 1u64
     assert state.entries[0].who == "writ"
     assert state.entries[0].streaming
@@ -881,7 +883,7 @@ test "assistant steps close before tool calls and Done never duplicates final te
     assert pure.status == "thinking..."
 
     let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    assert on_ui(mut state, UiMsg.Delta { text: "Let me check" }) is .Redraw
+    assert on_ui(mut state, UiMsg.Delta { text: "Let me check" }) is .None
     assert state.entries.len() == 1u64 && state.entries[0].streaming
     assert on_ui(mut state, UiMsg.AssistantEnd { text: "Let me check" }) is .Redraw
     assert state.entries.len() == 1u64
@@ -891,7 +893,7 @@ test "assistant steps close before tool calls and Done never duplicates final te
     assert state.status == "thinking..."
     assert on_ui(mut state, UiMsg.ToolStart { id: "c1", name: "read", arguments: r#"{"path":"a.txt"}"# }) is .Redraw
     assert on_ui(mut state, UiMsg.ToolEnd { id: "c1", content: "contents", is_error: false }) is .Redraw
-    assert on_ui(mut state, UiMsg.Delta { text: "Found it" }) is .Redraw
+    assert on_ui(mut state, UiMsg.Delta { text: "Found it" }) is .None
     assert state.entries.len() == 3u64
     assert state.entries[2].who == "writ" && state.entries[2].streaming
     assert on_ui(mut state, UiMsg.AssistantEnd { text: "Found it" }) is .Redraw
@@ -1282,7 +1284,7 @@ test "retry and cancel controls appear on failure and disappear on action or new
     assert typed.entries[typed.entries.len() - 1u64].text == "new message"
     // Retrying status clears partial streamed content from the failed attempt.
     let streaming = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    assert on_ui(mut streaming, UiMsg.Delta { text: "partial" }) is .Redraw
+    assert on_ui(mut streaming, UiMsg.Delta { text: "partial" }) is .None
     assert streaming.entries.len() == 1u64
     assert on_ui(mut streaming, UiMsg.Retrying { attempt: 1u64, max_retries: 3u64, delay_ms: 500u64, message: "HTTP 429" }) is .Redraw
     assert streaming.entries.len() == 0u64
@@ -1632,4 +1634,48 @@ test "terminal activity maps turn state to OSC 7501 and progress" {
     let clear = activity_clear_seq()
     assert clear.contains("state=clear")
     assert clear.contains("]9;4;0")
+}
+
+test "markdown tables render as a box-drawn grid" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let md = "| Name | Value |\n| --- | ---: |\n| alpha | 1 |\n| beta | 22 |"
+    let _ = on_ui(mut state, UiMsg.Done { text: md })
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("┌")
+    assert app.contains("┬")
+    assert app.contains("│ Name")
+    assert app.contains("│ alpha")
+    assert app.contains("22")
+    assert !app.contains("| --- |")
+    let rows: Vec<str> = []
+    rows.push("| A | B |")
+    rows.push("| --- | ---: |")
+    rows.push("| 1 | 22 |")
+    let lines = render_markdown_table(rows, 40u64, ui.tokens.WidthMethod.Unicode)
+    assert lines.len() == 5u64
+    assert lines[0].starts_with("┌")
+    assert lines[4].starts_with("└")
+    let narrow = render_markdown_table(rows, 12u64, ui.tokens.WidthMethod.Unicode)
+    for l in narrow {
+        assert ui.tokens.str_width_with(l, ui.tokens.WidthMethod.Unicode) <= 12u64
+    }
+}
+
+test "streaming deltas coalesce until the busy tick" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut state, UiMsg.Delta { text: "a" }) is .None
+    assert on_ui(mut state, UiMsg.Delta { text: "b" }) is .None
+    assert state.entries[0].text == "ab"
+    assert on_ui(mut state, UiMsg.Tick) is .Redraw
+    assert on_ui(mut state, UiMsg.Done { text: "ab" }) is .Redraw
+    assert on_ui(mut state, UiMsg.Tick) is .None
+}
+
+test "ModelRestored updates header model and effort without adding an entry" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), model: "old · low", current_effort: "low" }
+    assert on_ui(mut state, UiMsg.ModelRestored { model: "deepseek-v4.1-flash · medium", effort: "medium" }) is .Redraw
+    assert state.model == "deepseek-v4.1-flash · medium"
+    assert state.current_effort == "medium"
+    assert state.entries.len() == 0u64
 }

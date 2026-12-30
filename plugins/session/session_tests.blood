@@ -151,18 +151,41 @@ test "branch_to copies a prefix into a new session and keeps the old session fil
             assert ms[0].content == "u1"
             assert ms[1].content == "a1"
             let files = std.sys.Fs.list("/data")?
-            assert files.len() == 2u64
+            let jsonl = 0u64
+            for f in files { if f.name.ends_with(".jsonl") { jsonl += 1u64 } }
+            assert jsonl == 2u64
         }
         let old: str = std.sys.Fs.read_text("/data/main.jsonl")?
         assert old.lines().len() == 4u64
         let new_id = "main-b-"
         let files = std.sys.Fs.list("/data")?
         let branch = ""
-        for f in files { if f.name.starts_with(new_id) { branch = f.name.clone() } }
+        for f in files { if f.name.starts_with(new_id) && f.name.ends_with(".jsonl") { branch = f.name.clone() } }
         assert branch.len() > 0u64
         let branch_text = std.sys.Fs.read_text(std.path.join("/data", branch))?
         assert branch_text.lines().len() == 2u64
         assert branch_text.contains("u1")
         assert !branch_text.contains("u2")
+    }
+}
+
+test "file session persists per-session model and effort prefs" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/pref.jsonl", id: "pref" }
+        provide { FileSession(cfg) } {
+            let empty = writ.core.SessionPrefs.load()
+            assert empty.model == "" && empty.effort == ""
+            writ.core.SessionPrefs.save("deepseek-v4.1-flash", "high")
+            let got = writ.core.SessionPrefs.load()
+            assert got.model == "deepseek-v4.1-flash"
+            assert got.effort == "high"
+        }
+        let raw = std.sys.Fs.read_text("/data/pref.jsonl.state.json")?
+        assert raw.contains("deepseek-v4.1-flash")
+        let cfg2 = SessionConfig { path: "", id: "memory" }
+        provide { FileSession(cfg2) } {
+            writ.core.SessionPrefs.save("ignored", "low")
+            assert writ.core.SessionPrefs.load().model == ""
+        }
     }
 }

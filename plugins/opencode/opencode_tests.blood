@@ -66,7 +66,7 @@ test "opencode model sends system, messages, tools and parses a text reply" {
         effort: "low",
         session_id: "sess-1",
     }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"hi there"},"finish_reason":"stop"}]}"#)
         let reply = writ.core.Model.complete(writ.core.ModelRequest {
             system: "You are writ.",
@@ -84,6 +84,9 @@ test "opencode model sends system, messages, tools and parses a text reply" {
         assert seen[0].headers.get("Authorization") == Option<str>.Some("Bearer test-key")
         assert seen[0].headers.get("x-opencode-org-id") == Option<str>.Some("test-org")
         assert seen[0].headers.get("x-opencode-session") == Option<str>.Some("sess-1")
+        assert seen[0].headers.get("x-opencode-client") == Option<str>.Some("writ")
+        assert seen[0].headers.get("User-Agent") == Option<str>.Some("writ/0.1.0")
+        assert seen[0].headers.get("Accept") == Option<str>.Some("application/json")
         let body = request_body_text(seen[0])
         assert body.contains("\"model\":\"iceman-contributor-free\"")
         assert body.contains("\"reasoning_effort\":\"low\"")
@@ -103,7 +106,7 @@ test "opencode replays assistant reasoning_content without adding it elsewhere" 
         model: "iceman-contributor-free",
         effort: "high",
     }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
         let reply = writ.core.Model.complete(writ.core.ModelRequest {
             system: "s",
@@ -135,7 +138,7 @@ test "opencode model maps tool calls from a null-content response" {
         effort: "low",
         session_id: "sess-1",
     }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"echo","arguments":"{\"text\":\"hi\"}"}}]},"finish_reason":"tool_calls"}]}"#)
         let reply = writ.core.Model.complete(writ.core.ModelRequest {
             system: "sys",
@@ -158,7 +161,7 @@ test "opencode model reports an HTTP error with status and body" {
         effort: "low",
         session_id: "sess-1",
     }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 401u16, r#"{"error":{"message":"bad credential"}}"#)
         let failed: bool = try {
             let _ = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
@@ -179,7 +182,7 @@ test "opencode stream reports the HTTP error body (403 insufficient balance)" {
         effort: "low",
         session_id: "sess-1",
     }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 403u16, r#"{"error":{"message":"forbidden: insufficient balance"}}"#)
         let failed: bool = try {
             let _ = writ.core.Model.stream(
@@ -204,7 +207,7 @@ test "opencode classifies HTTP 429 rate limits as retryable" {
         effort: "low",
         session_id: "sess-1",
     }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 429u16, r#"{"error":{"message":"too many requests"}}"#)
         let failed: bool = try {
             let _ = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
@@ -218,7 +221,7 @@ test "opencode classifies HTTP 429 rate limits as retryable" {
 
 test "opencode model reports an API error payload" {
     let cfg = OpenCodeConfig { api_key: "test-key", base_url: "https://opencode.test/inference/go/openai/v1" }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"error":{"message":"region blocked"}}"#)
         let failed: bool = try {
             let _ = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
@@ -247,7 +250,7 @@ test "opencode stream parses SSE text deltas and tool calls across chunks" {
         session_id: "sess-1",
     }
     let stub_cfg = http.ClientStubConfig.empty().with_chunk_size(7u64)
-    provide { http.Client.Stub(stub_cfg), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(stub_cfg), OpenCodeModel(move cfg) } {
         let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, sse)
         let deltas: Vec<str> = []
@@ -274,12 +277,13 @@ test "opencode stream parses SSE text deltas and tool calls across chunks" {
         let seen = http.ClientStubCtrl.requests()
         assert seen.len() == 1u64
         assert request_body_text(seen[0]).contains("\"stream\":true")
+        assert seen[0].headers.get("Accept") == Option<str>.Some("text/event-stream")
     }
 }
 
 test "opencode stream honours a pre-cancelled request without calling the network" {
     let cfg = OpenCodeConfig { api_key: "test-key", base_url: "https://opencode.test/inference/go/openai/v1" }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         let refused: bool = try {
             let _ = writ.core.Model.stream(
                 writ.core.ModelRequest { system: "s", messages: [], tools: [] },
@@ -322,9 +326,11 @@ test "model switch changes the active model and rejects invalid effort" {
         effort: "low",
         session_id: "sess-1",
     }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         assert writ.core.ModelSwitch.current() == "iceman-contributor-free · low"
+        assert writ.core.ModelSwitch.current_model() == "iceman-contributor-free"
         assert writ.core.ModelSwitch.select("deepseek-v4.1-flash high")
+        assert writ.core.ModelSwitch.current_model() == "deepseek-v4.1-flash"
         assert writ.core.ModelSwitch.current() == "deepseek-v4.1-flash · high"
         assert !writ.core.ModelSwitch.select("foo extreme")
         assert writ.core.ModelSwitch.current() == "deepseek-v4.1-flash · high"
@@ -341,7 +347,7 @@ test "opencode exposes reasoning content in complete and stream" {
         effort: "low",
         session_id: "sess-1",
     }
-    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"ok","reasoning_content":"because"}}]}"#)
         let reply = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [writ.core.Message { role: .User, content: "q" }], tools: [] })?
         assert reply.text == "ok"
@@ -355,7 +361,7 @@ test "opencode exposes reasoning content in complete and stream" {
         session_id: "sess-1",
     }
     let stub_cfg = http.ClientStubConfig.empty().with_chunk_size(5u64)
-    provide { http.Client.Stub(stub_cfg), OpenCodeModel(move cfg2) } {
+    provide { std.sys.MemFs, http.Client.Stub(stub_cfg), OpenCodeModel(move cfg2) } {
         let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hard\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
         http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, sse)
         let reasoning: Vec<str> = []
@@ -374,5 +380,239 @@ test "opencode exposes reasoning content in complete and stream" {
         assert reasoning[0] == "think "
         assert reasoning[1] == "hard"
         assert texts == ["ok"]
+    }
+}
+
+test "opencode reads alternate reasoning field names in complete and stream" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "high",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"ok","reasoning":"alt-think"},"finish_reason":"stop"}]}"#)
+        let reply = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
+        assert reply.text == "ok"
+        assert reply.reasoning == "alt-think"
+    }
+    let cfg2 = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "high",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg2) } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"r1 \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_text\":\"r2\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, sse)
+        let reply = writ.core.Model.stream(
+            writ.core.ModelRequest { system: "s", messages: [], tools: [] },
+            { _ev => () },
+            { => false },
+        )?
+        assert reply.text == "ok"
+        assert reply.reasoning == "r1 r2"
+    }
+}
+
+test "opencode parses Retry-After hints and classifies stream/API errors" {
+    let h = http.ClientHeaders.new()
+    h.set("Retry-After", "3")?
+    assert parse_retry_after_ms(h) == Option.Some(3000u64)
+    let h2 = http.ClientHeaders.new()
+    h2.set("retry-after-ms", "1500")?
+    assert parse_retry_after_ms(h2) == Option.Some(1500u64)
+    let h3 = http.ClientHeaders.new()
+    h3.set("Retry-After", "nonsense")?
+    assert parse_retry_after_ms(h3) is .None
+
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "high",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        let sse = "data: {\"error\":{\"message\":\"rate limit exceeded\"}}\n\n"
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, sse)
+        let failed: bool = try {
+            let _ = writ.core.Model.stream(
+                writ.core.ModelRequest { system: "s", messages: [], tools: [] },
+                { _ev => () },
+                { => false },
+            )?
+            false
+        } catch {
+            writ.core.ModelError { message, kind, retryable, .. } => message.contains("rate limit exceeded") && (kind is .RateLimit) && retryable,
+        }
+        assert failed
+    }
+    let cfg2 = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "high",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg2) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"error":{"message":"rate limit exceeded"}}"#)
+        let failed: bool = try {
+            let _ = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
+            false
+        } catch {
+            writ.core.ModelError { kind, retryable, .. } => (kind is .RateLimit) && retryable,
+        }
+        assert failed
+    }
+    let cfg3 = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "high",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg3) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 409u16, r#"{"error":{"message":"busy"}}"#)
+        let failed: bool = try {
+            let _ = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
+            false
+        } catch {
+            writ.core.ModelError { kind, retryable, .. } => (kind is .Server) && retryable,
+        }
+        assert failed
+    }
+}
+
+test "WRIT_MODELS adds configured model choices without duplicates" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "key")
+        std.sys.Env.Test.set("WRIT_MODELS", "kimi-k3.2-flash, deepseek-v4.1-flash, custom-model")
+        let cfg = load_config()
+        assert cfg.models == ["kimi-k3.2-flash", "deepseek-v4.1-flash", "custom-model"]
+        provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+            let choices = writ.core.ModelSwitch.choices()
+            let listed = 0u64
+            for c in choices {
+                if c.model == "kimi-k3.2-flash" || c.model == "custom-model" { listed += 1u64 }
+                if c.model == "deepseek-v4.1-flash" { listed += 10u64 }
+            }
+            assert listed == 12u64
+        }
+    }
+}
+
+test "opencode fetches and caches the provider model list" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "deepseek-v4.1-flash",
+        effort: "high",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        let payload = r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash 1214","type":"chat"},{"id":"kimi-k3","name":"Kimi K3","type":"chat"},{"id":"embed-1","name":"Embed","type":"embedding"}]}"#
+        http.ClientStubCtrl.on_get("/inference/go/openai/v1/models", 200u16, payload)
+        let choices = writ.core.ModelSwitch.choices()
+        assert choices.len() == 2u64
+        let has_deepseek = false
+        let has_kimi = false
+        for c in choices {
+            if c.model == "deepseek-v4.1-flash" {
+                has_deepseek = true
+                assert c.label.contains("DeepSeek V4.1 Flash 1214")
+            }
+            if c.model == "kimi-k3" { has_kimi = true }
+            assert c.model != "embed-1"
+        }
+        assert has_deepseek && has_kimi
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].method is http.Method.Get
+        assert seen[0].headers.get("x-opencode-client") == Option<str>.Some("writ")
+        // A second open reuses the cached provider catalog.
+        let again = writ.core.ModelSwitch.choices()
+        assert again.len() == 2u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "opencode model list falls back to built-ins when discovery fails" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "deepseek-v4.1-flash",
+        effort: "high",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_get("/inference/go/openai/v1/models", 500u16, "down")
+        let choices = writ.core.ModelSwitch.choices()
+        let has_iceman = false
+        let has_current = false
+        for c in choices {
+            if c.model == "iceman-contributor-free" { has_iceman = true }
+            if c.model == "deepseek-v4.1-flash" { has_current = true }
+        }
+        assert has_iceman && has_current
+    }
+}
+
+test "opencode caches the model catalog on disk and refreshes stale cache" {
+    provide { std.sys.MemFs } {
+        let cfg = OpenCodeConfig {
+            api_key: "test-key",
+            base_url: "https://opencode.test/inference/go/openai/v1",
+            model: "deepseek-v4.1-flash",
+            effort: "high",
+            cache_path: "/cache/models.json",
+        }
+        provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+            let payload = r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash 1214","type":"chat"},{"id":"kimi-k3","name":"Kimi K3","type":"chat"}]}"#
+            http.ClientStubCtrl.on_get("/inference/go/openai/v1/models", 200u16, payload)
+            let first = writ.core.ModelSwitch.choices()
+            assert first.len() == 2u64
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+        let raw = std.sys.Fs.read_text("/cache/models.json")?
+        assert raw.contains("deepseek-v4.1-flash")
+        assert raw.contains("fetched_at_ns")
+
+        // A fresh process reads the disk cache without touching the network.
+        let cfg2 = OpenCodeConfig {
+            api_key: "test-key",
+            base_url: "https://opencode.test/inference/go/openai/v1",
+            model: "deepseek-v4.1-flash",
+            effort: "high",
+            cache_path: "/cache/models.json",
+        }
+        provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg2) } {
+            let cached = writ.core.ModelSwitch.choices()
+            assert cached.len() == 2u64
+            assert http.ClientStubCtrl.request_count() == 0u64
+            let refreshed = writ.core.ModelSwitch.refresh_choices()
+            assert refreshed.len() == 2u64
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+
+        // Force a stale cache: cached choices return immediately, refresh fetches the new list.
+        std.sys.Fs.write("/cache/models.json", std.bytes.of_str(r#"{"fetched_at_ns":1,"models":[{"model":"old-model","label":"Old"}]}"#))?
+        let cfg3 = OpenCodeConfig {
+            api_key: "test-key",
+            base_url: "https://opencode.test/inference/go/openai/v1",
+            model: "deepseek-v4.1-flash",
+            effort: "high",
+            cache_path: "/cache/models.json",
+        }
+        provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg3) } {
+            let payload = r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash 1214","type":"chat"},{"id":"kimi-k3","name":"Kimi K3","type":"chat"}]}"#
+            http.ClientStubCtrl.on_get("/inference/go/openai/v1/models", 200u16, payload)
+            let cached = writ.core.ModelSwitch.choices()
+            let old_seen = false
+            for c in cached { if c.model == "old-model" { old_seen = true } }
+            assert old_seen
+            assert http.ClientStubCtrl.request_count() == 0u64
+            let refreshed = writ.core.ModelSwitch.refresh_choices()
+            assert refreshed.len() == 2u64
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+        let updated = std.sys.Fs.read_text("/cache/models.json")?
+        assert updated.contains("kimi-k3")
+        assert !updated.contains("old-model")
     }
 }

@@ -190,6 +190,49 @@ priv fn persist_messages(path: str, msgs: Vec<writ.core.Message>) needs { std.sy
     let _ = written
 }
 
+priv fn prefs_path(session_path: str) -> str {
+    if session_path.len() == 0u64 { "" } else { "${session_path}.state.json" }
+}
+
+priv fn read_prefs(session_path: str) -> writ.core.ModelPrefs needs { std.sys.Fs } {
+    let path: str = prefs_path(session_path)
+    if path.len() == 0u64 { return writ.core.ModelPrefs {} }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return writ.core.ModelPrefs {},
+        std.Malformed { .. } => return writ.core.ModelPrefs {},
+    }
+    try {
+        std.json.decode<writ.core.ModelPrefs>(text)?
+    } catch {
+        std.json.Bad { .. } => writ.core.ModelPrefs {},
+    }
+}
+
+priv fn persist_prefs(session_path: str, prefs: writ.core.ModelPrefs) needs { std.sys.Fs } {
+    let path: str = prefs_path(session_path)
+    if path.len() == 0u64 { return }
+    let parent: str = parent_dir(path)
+    if parent.len() > 0u64 {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = made
+    }
+    let body: str = "${std.json.encode<writ.core.ModelPrefs>(prefs)}\n"
+    let written: bool = try {
+        std.sys.Fs.write(path, std.bytes.of_str(body))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+}
+
 priv fn initial_state(config: SessionConfig) -> std.sync.Shared<std.sync.Mutex<Vec<writ.core.Message>>> needs { std.sys.Fs } {
     std.sync.Shared.new_mutex<Vec<writ.core.Message>>(load_messages(config.path))
 }
@@ -202,7 +245,7 @@ priv fn dir_of(config: SessionConfig) -> str {
     if config.dir.len() > 0u64 { config.dir } else { parent_dir(config.path) }
 }
 
-pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStore, writ.core.SessionControl needs { std.sys.Fs } {
+pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStore, writ.core.SessionControl, writ.core.SessionPrefs needs { std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.Message>>> = initial_state(initial_config)
     let cfg_state: std.sync.Shared<std.sync.Mutex<SessionConfig>> = config_state(initial_config)
 
@@ -298,6 +341,7 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         let id: str = "${cfg.id}-b-${std.perf.now_ns()}"
         let path: str = std.path.join(dir, "${id}.jsonl")
         persist_messages(path, kept)
+        persist_prefs(path, read_prefs(cfg.path))
         std.sync.Shared.with_mutex(state, { mut ms =>
             ms.clear()
             for m in kept { ms.push(m.clone()) }
@@ -307,5 +351,15 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
             c.id = id.clone()
         })
         writ.core.RewindReport { removed: msgs.len() - index, remaining: index }
+    }
+
+    fn load() -> writ.core.ModelPrefs {
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        read_prefs(cfg.path)
+    }
+
+    fn save(model: str, effort: str) {
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        persist_prefs(cfg.path, writ.core.ModelPrefs { model: model.clone(), effort: effort.clone() })
     }
 }

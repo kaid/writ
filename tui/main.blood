@@ -39,6 +39,7 @@ pub enum UiMsg {
     UndoCancel,
     ToggleToolCard { index: u64 },
     ModelChanged { model: str, message: str },
+    ModelRestored { model: str, effort: str },
     ApprovalRequest { id: str, name: str, arguments: str },
     Notice { text: str },
     Compacted { before_tokens: u64, after_tokens: u64, before_messages: u64, after_messages: u64 },
@@ -274,12 +275,175 @@ fn clean_markdown_line(line: str) -> str {
     cleaned
 }
 
-fn draw_assistant_text(mut v: tui.View<UiMsg>, text: str, th: tui.Theme) {
+priv fn table_cells(line: str) -> Vec<str> {
+    let t: str = line.trim().clone()
+    let body: str = if t.starts_with("|") { t[1u64..t.len()].clone() } else { t.clone() }
+    let body: str = if body.ends_with("|") && body.len() > 0u64 { body[0u64..body.len() - 1u64].clone() } else { body }
+    let out: Vec<str> = []
+    for part in body.split("|") {
+        out.push(part.trim().clone())
+    }
+    out
+}
+
+priv fn table_separator_align(line: str) -> Option<Vec<i8>> {
+    let cells: Vec<str> = table_cells(line)
+    if cells.len() == 0u64 { return Option.None }
+    let aligns: Vec<i8> = []
+    for cell in cells {
+        let t: str = cell.trim().clone()
+        if t.len() == 0u64 { return Option.None }
+        let left: bool = t.starts_with(":")
+        let right: bool = t.ends_with(":")
+        let core: str = if left && right && t.len() >= 2u64 {
+            t[1u64..t.len() - 1u64].clone()
+        } else if left {
+            t[1u64..t.len()].clone()
+        } else if right {
+            t[0u64..t.len() - 1u64].clone()
+        } else {
+            t.clone()
+        }
+        if core.len() == 0u64 { return Option.None }
+        for i in 0..core.len() {
+            if core.byte(i) != '-' { return Option.None }
+        }
+        aligns.push(if left && right { 2i8 } else if right { 1i8 } else { 0i8 })
+    }
+    Option.Some(aligns)
+}
+
+priv fn table_is_row(line: str) -> bool {
+    let t: str = line.trim()
+    t.len() > 0u64 && t.contains("|")
+}
+
+priv fn table_starts_at(lines: Vec<str>, i: u64) -> bool {
+    if i + 1u64 >= lines.len() { return false }
+    if !table_is_row(lines[i]) { return false }
+    table_separator_align(lines[i + 1u64]) is .Some(_)
+}
+
+priv fn table_pad_cell(cell: str, width: u64, align: i8, method: ui.tokens.WidthMethod) -> str {
+    let fitted: str = ui.tokens.fit_with(cell, width, ui.tokens.Cut.Right, method)
+    let w: u64 = ui.tokens.str_width_with(fitted, method)
+    let gap: u64 = if width > w { width - w } else { 0u64 }
+    if align == 1i8 {
+        return "${" ".repeat(gap)}${fitted}"
+    }
+    if align == 2i8 {
+        let left: u64 = gap / 2u64
+        let right: u64 = gap - left
+        return "${" ".repeat(left)}${fitted}${" ".repeat(right)}"
+    }
+    "${fitted}${" ".repeat(gap)}"
+}
+
+priv fn table_border(left: str, mid: str, right: str, widths: Vec<u64>) -> str {
+    let out: str = left.clone()
+    for i in 0..widths.len() {
+        if i > 0u64 { out.push(mid) }
+        out.push("─".repeat(widths[i] + 2u64))
+    }
+    out.push(right)
+    out
+}
+
+priv fn table_row_line(cells: Vec<str>, widths: Vec<u64>, aligns: Vec<i8>, method: ui.tokens.WidthMethod) -> str {
+    let out: str = "│"
+    for c in 0..widths.len() {
+        let cell: str = if c < cells.len() { cells[c].clone() } else { "" }
+        let al: i8 = if c < aligns.len() { aligns[c] } else { 0i8 }
+        out.push(" ")
+        out.push(table_pad_cell(cell, widths[c], al, method))
+        out.push(" │")
+    }
+    out
+}
+
+/// Renders a markdown pipe table as a box-drawn grid fitted to `max_width`. Header row is
+/// `rows[0]`, separator `rows[1]`; body rows follow.
+priv fn render_markdown_table(rows: Vec<str>, max_width: u64, method: ui.tokens.WidthMethod) -> Vec<str> {
+    let out: Vec<str> = []
+    if rows.len() < 2u64 { return out }
+    let aligns_opt = table_separator_align(rows[1])
+    if aligns_opt is .None { return out }
+    let aligns: Vec<i8> = match aligns_opt { .Some(v) => v, .None => [] }
+    let col_count: u64 = aligns.len()
+    if col_count == 0u64 { return out }
+    let widths: Vec<u64> = Vec.filled<u64>(col_count, 1u64)
+    for ri in 0..rows.len() {
+        if ri == 1u64 { continue }
+        let cells = table_cells(rows[ri])
+        for c in 0..col_count {
+            if c < cells.len() {
+                let w: u64 = ui.tokens.str_width_with(cells[c], method)
+                if w > widths[c] { widths[c] = w }
+            }
+        }
+    }
+    let overhead: u64 = col_count * 3u64 + 1u64
+    let budget: u64 = if max_width > overhead { max_width - overhead } else { col_count }
+    let sum = 0u64
+    for w in widths { sum += w }
+    while sum > budget {
+        let best: i64 = -1i64
+        let max_w = 1u64
+        for c in 0..col_count {
+            if widths[c] > max_w {
+                max_w = widths[c]
+                best = c.to_i64()
+            }
+        }
+        if best < 0i64 { break }
+        let bi = best.to_u64()
+        widths[bi] -= 1u64
+        sum -= 1u64
+    }
+    out.push(table_border("┌", "┬", "┐", widths))
+    for ri in 0..rows.len() {
+        if ri == 1u64 { continue }
+        let cells = table_cells(rows[ri])
+        out.push(table_row_line(cells, widths, aligns, method))
+        if ri == 0u64 {
+            out.push(table_border("├", "┼", "┤", widths))
+        }
+    }
+    out.push(table_border("└", "┴", "┘", widths))
+    out
+}
+
+fn is_table_border_line(line: str) -> bool {
+    line.starts_with("┌") || line.starts_with("├") || line.starts_with("└")
+}
+
+fn draw_assistant_text(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, table_width: u64, method: ui.tokens.WidthMethod) {
     let in_code = false
-    for raw in text.lines() {
+    let lines: Vec<str> = text.lines()
+    let count: u64 = lines.len()
+    let i = 0u64
+    while i < count {
+        let raw: str = lines[i]
         let trimmed: str = raw.trim()
         if trimmed.starts_with("```") {
             in_code = !in_code
+            i += 1u64
+            continue
+        }
+        if !in_code && table_starts_at(lines, i) {
+            let rows: Vec<str> = []
+            while i < count && table_is_row(lines[i]) && !lines[i].trim().starts_with("```") {
+                rows.push(lines[i].clone())
+                i += 1u64
+            }
+            let rendered: Vec<str> = render_markdown_table(rows, table_width, method)
+            for tline in rendered {
+                if is_table_border_line(tline) {
+                    v.text_untrusted(tline, .{ width: .Fill, foreground: th.faint.foreground })
+                } else {
+                    v.text_untrusted(tline, .{ width: .Fill, foreground: th.text.foreground })
+                }
+            }
             continue
         }
         if in_code {
@@ -301,6 +465,7 @@ fn draw_assistant_text(mut v: tui.View<UiMsg>, text: str, th: tui.Theme) {
                 v.text_untrusted(cleaned, .{ wrap: true, width: .Fill, foreground: th.text.foreground })
             }
         }
+        i += 1u64
     }
 }
 
@@ -358,10 +523,28 @@ priv fn push_wrapped_prefixed(mut out: Vec<str>, text: str, width: u64, method: 
 
 priv fn push_assistant_lines(mut out: Vec<str>, text: str, width: u64, method: ui.tokens.WidthMethod) {
     let in_code = false
-    for raw in text.lines() {
+    let lines: Vec<str> = text.lines()
+    let count: u64 = lines.len()
+    let i = 0u64
+    while i < count {
+        let raw: str = lines[i]
         let trimmed: str = raw.trim()
         if trimmed.starts_with("```") {
             in_code = !in_code
+            i += 1u64
+            continue
+        }
+        if !in_code && table_starts_at(lines, i) {
+            let rows: Vec<str> = []
+            while i < count && table_is_row(lines[i]) && !lines[i].trim().starts_with("```") {
+                rows.push(lines[i].clone())
+                i += 1u64
+            }
+            let table_w: u64 = if width > 4u64 { width - 4u64 } else { 1u64 }
+            let rendered: Vec<str> = render_markdown_table(rows, table_w, method)
+            for tline in rendered {
+                out.push("  ${tline}")
+            }
             continue
         }
         if in_code {
@@ -377,6 +560,7 @@ priv fn push_assistant_lines(mut out: Vec<str>, text: str, width: u64, method: u
                 push_wrapped_prefixed(mut out, cleaned, width, method)
             }
         }
+        i += 1u64
     }
 }
 
@@ -966,7 +1150,8 @@ fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
                         }
                     }
                     if e.text.len() > 0u64 {
-                        draw_assistant_text(mut v, e.text, eth)
+                        let table_w: u64 = if s.transcript_content_w > 4u64 { s.transcript_content_w - 4u64 } else { 1u64 }
+                        draw_assistant_text(mut v, e.text, eth, table_w, s.transcript_wm)
                     }
                 }
             }
@@ -2712,7 +2897,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             }
             s.busy = true
             s.status = "responding..."
-            .Redraw
+            .None
         },
         .ToolStart { id, name, arguments } => {
             let title: str = tool_title(name, arguments)
@@ -2830,6 +3015,11 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.entries.push(Entry { who: "info", text: message })
             s.status = "ready"
             s.busy = false
+            .Redraw
+        },
+        .ModelRestored { model, effort } => {
+            s.model = model
+            s.current_effort = effort
             .Redraw
         },
         .ApprovalRequest { id, name, arguments } => {
@@ -2961,7 +3151,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             }
             s.busy = true
             s.status = "thinking..."
-            .Redraw
+            .None
         },
         .ToggleThinking { index } => {
             if index < s.entries.len() {
@@ -3077,6 +3267,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     writ.core.AgentLoop,
     writ.core.SessionStore,
     writ.core.SessionControl,
+    writ.core.SessionPrefs,
     writ.core.ModelSwitch,
     writ.core.JobBoard,
     std.tasks.Tasks,
@@ -3141,9 +3332,16 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let approval_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     let stop_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     let activity_enabled: bool = (std.sys.Env.var("WRIT_PROGRAM_STATUS") ?? "1") != "0"
+    // Restore this session's last selected model/effort (per-session prefs sidecar), then the
+    // visible transcript and rough context usage.
+    let prefs: writ.core.ModelPrefs = writ.core.SessionPrefs.load()
+    if prefs.model.len() > 0u64 { let _ = writ.core.ModelSwitch.select_model(prefs.model) }
+    if prefs.effort.len() > 0u64 { let _ = writ.core.ModelSwitch.select_effort(prefs.effort) }
+    let current_label: str = writ.core.ModelSwitch.current()
+    let active_model: str = if current_label.len() > 0u64 { current_label } else { model.clone() }
     let state = State {
         cwd: cwd.clone(),
-        model: model.clone(),
+        model: active_model,
         plugins: std.text.join(profile.plugins, ", "),
         session: session_id.clone(),
         approval_mode: profile.approval.clone(),
@@ -3151,7 +3349,6 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         defer_submit: true,
         activity_enabled,
     }
-    // Restore the visible transcript and rough context usage from a resumed session.
     state.entries = entries_from_messages(writ.core.SessionStore.messages())
     state.tokens = writ.core.AgentLoop.usage_tokens()
     state.messages = writ.core.SessionStore.len()
@@ -3181,6 +3378,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         match res {
                             .Ok(rep) => {
                                 let id: str = writ.core.SessionControl.current_id()
+                                writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                                 let msgs = writ.core.SessionStore.messages()
                                 let _ = ui_sink.send(UiMsg.SessionLoaded { id: id.clone(), messages: msgs })
                                 let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
@@ -3216,8 +3414,11 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     },
                     .ListModels => {
-                        let choices = writ.core.ModelSwitch.choices()
-                        let _ = ui_sink.send(UiMsg.ModelsLoaded { choices })
+                        let cached = writ.core.ModelSwitch.choices()
+                        let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: cached })
+                        let _ = waker.wake()
+                        let refreshed = writ.core.ModelSwitch.refresh_choices()
+                        let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: refreshed })
                         let _ = waker.wake()
                     },
                     .ListEfforts => {
@@ -3227,7 +3428,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     },
                     .SetEffort { effort } => {
-                        let _ = writ.core.ModelSwitch.select_effort(effort)
+                        let ok: bool = writ.core.ModelSwitch.select_effort(effort)
+                        if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
                         let label: str = writ.core.ModelSwitch.current()
                         let actual: str = writ.core.ModelSwitch.current_effort()
                         let message: str = if actual == effort {
@@ -3251,6 +3453,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             }
                             let next: str = efforts[(idx + 1u64) % efforts.len()].clone()
                             let _ = writ.core.ModelSwitch.select_effort(next)
+                            writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                             let label: str = writ.core.ModelSwitch.current()
                             let actual: str = writ.core.ModelSwitch.current_effort()
                             let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message: "effort set to ${actual}" })
@@ -3260,8 +3463,12 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     .Resume { id } => {
                         if writ.core.SessionControl.resume(id) {
                             let current: str = writ.core.SessionControl.current_id()
+                            let prefs = writ.core.SessionPrefs.load()
+                            if prefs.model.len() > 0u64 { let _ = writ.core.ModelSwitch.select_model(prefs.model) }
+                            if prefs.effort.len() > 0u64 { let _ = writ.core.ModelSwitch.select_effort(prefs.effort) }
                             let msgs = writ.core.SessionStore.messages()
                             let _ = ui_sink.send(UiMsg.SessionLoaded { id: current, messages: msgs })
+                            let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort() })
                             let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
                         } else {
                             let _ = ui_sink.send(UiMsg.Notice { text: "session not found: ${id}. Try /sessions." })
@@ -3270,8 +3477,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     },
                     .NewSession => {
                         let id: str = writ.core.SessionControl.new_session()
+                        writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                         let _ = ui_sink.send(UiMsg.SessionLoaded { id, messages: [] })
                         let _ = ui_sink.send(UiMsg.Usage { tokens: 0u64, messages: 0u64 })
+                        let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort() })
                         let _ = waker.wake()
                     },
                     .Compact => {
@@ -3298,6 +3507,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     },
                     .SetModel { spec } => {
                         let ok: bool = writ.core.ModelSwitch.select(spec)
+                        if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
                         let label: str = writ.core.ModelSwitch.current()
                         let msg: str = if ok {
                             "model set to ${label}"
@@ -3423,7 +3633,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
             let tick = 0u64
             loop {
                 if std.sync.Shared.with_mutex(stop, { v => v != 0u64 }) { break }
-                if tick % 4u64 == 0u64 {
+                if tick % 8u64 == 0u64 {
                     let finished = writ.core.JobBoard.poll()
                     if finished.len() > 0u64 {
                         for f in finished {
@@ -3432,18 +3642,19 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     }
                 }
-                // Drive the busy spinner at ~150 ms without making the TUI runtime redraw while idle.
+                // Coalesce streaming deltas: on_ui returns None for Delta/Reasoning and this 80 ms
+                // pulse redraws only while busy, capping high-frequency output at ~12 fps.
                 let _ = poll_sink.send(UiMsg.Tick)
                 let _ = waker.wake()
                 tick += 1u64
                 // Refresh an open /jobs panel periodically (the UI ignores JobsLoaded otherwise).
-                if tick % 8u64 == 0u64 {
+                if tick % 15u64 == 0u64 {
                     let jobs = writ.core.JobBoard.list()
                     let _ = poll_sink.send(UiMsg.JobsLoaded { jobs })
                     let _ = waker.wake()
                 }
                 let slept: bool = try {
-                    std.tasks.sleep(std.time.Duration { ns: 150_000_000i64 })?
+                    std.tasks.sleep(std.time.Duration { ns: 80_000_000i64 })?
                     true
                 } catch {
                     std.tasks.Cancelled { .. } => false,

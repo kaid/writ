@@ -92,9 +92,22 @@ Shipped manifests:
 ## OpenCode model provider
 
 `plugins/opencode` sends OpenAI-compatible chat-completions requests and maps the reply to
-`writ.core.ModelReply` (text + tool calls). `Model.stream` uses SSE (`http.SseParser` over
-`Client.open` + `read_body`) and forwards text deltas to the caller as they arrive; `complete`
-keeps the non-streaming buffered path for tests and simple callers.
+`writ.core.ModelReply` (text + tool calls + reasoning + finish reason). `Model.stream` uses SSE
+(`http.SseParser` over `Client.open` + `read_body`) and forwards text/reasoning deltas to the
+caller as they arrive; `complete` keeps the non-streaming buffered path for tests and simple
+callers. Both paths share one request builder: bearer/org/session headers plus
+`x-opencode-client: writ`, `User-Agent: writ/0.1.0`, and `Accept` (`application/json` or
+`text/event-stream`). Non-stream requests time out after 180s total; streams have no whole-response
+timeout (only connect/headers and a 120s idle timeout) so long reasoning turns aren't cut off.
+Reasoning is read from `reasoning_content`, `reasoning`, or `reasoning_text` and replayed as
+`reasoning_content`; HTTP errors and SSE/API error frames are classified into structured
+`ModelErrorKind` values, and `Retry-After` / `Retry-After-Ms` headers become `retry_after_ms`
+hints for the core retry loop. `/model` discovers the live catalog from `<base_url>/models`
+(OpenAI-style `{ "data": [...] }`, chat models only) and merges any `WRIT_MODELS` / config
+`models` extras and the active model. The catalog is cached in memory and on disk at
+`~/.cache/writ/models.json` (`WRIT_MODELS_CACHE` overrides the path): the panel shows the cached
+list immediately and refreshes from the provider in the background when the cache is older than
+5 minutes. If discovery fails it falls back to the built-in choices.
 
 Credential lookup order (same sources pi/opencode-console use):
 
@@ -111,6 +124,8 @@ Configuration (environment, read once at startup by `writ.opencode.load_config`)
 | `WRIT_EFFORT` / `OPENCODE_EFFORT` | `high` | `reasoning_effort` sent with the request (matches Pi's default thinking level) |
 | `WRIT_MODEL_BASE_URL` / `OPENCODE_BASE_URL` | `https://opencode.ai/inference/go/openai/v1` | endpoint prefix (`/chat/completions` is appended) |
 | `WRIT_SESSION_ID` | `writ-opencode-session` | `x-opencode-session` header |
+| `WRIT_MODELS` | empty | comma-separated extra model ids merged into the live `/model` catalog (also config `models`) |
+| `WRIT_MODELS_CACHE` | `~/.cache/writ/models.json` | on-disk cache of the provider model list (TTL 5 minutes) |
 | `WRIT_CONFIG` | `~/.writ/config.json` | JSON config file for model/effort/base_url/session_id/max_tokens |
 | `WRIT_MAX_STEPS` | `0` (unlimited) | optional per-turn tool-step safety cap; `0` = unlimited like pi/DSH, `N` stops after N model steps |
 | `WRIT_MAX_TOKENS` | `16384` | max output tokens per model reply (also config file `max_tokens`); 4096 was too low for reasoning models and could return reasoning-only/empty replies |
@@ -118,12 +133,15 @@ Configuration (environment, read once at startup by `writ.opencode.load_config`)
 | `WRIT_CODEMODE_ALLOW` | empty (allow all) | comma-separated inner-call allowlist for `codemode` (`echo,mcp__server__*`); unlisted calls return a script error |
 | `WRIT_PROGRAM_STATUS` | `1` | terminal activity integration: OSC 7501 program status + OSC 9;4 progress + title (`0` disables) |
 
-Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens` (all optional). Precedence is
-environment > config file > built-in defaults. `/model <id> [effort]` switches the active model
-at runtime (provider layer holds the config in a shared mutex; `ModelSwitch.current()` drives the
-header and `/model` output). `ModelSwitch` also exposes `choices()` (unique models),
-`select_model()`, `current_effort()`, `select_effort()` and `efforts()` for the separate model
-and effort panels / `Ctrl-T`.
+Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens`, `models` (all
+optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
+switches the active model at runtime (provider layer holds the config in a shared mutex;
+`ModelSwitch.current()` drives the header and `/model` output). `ModelSwitch` also exposes
+`choices()` (unique models), `current_model()`, `select_model()`, `current_effort()`,
+`select_effort()` and `efforts()` for the separate model and effort panels / `Ctrl-T`.
+The selected model and effort are saved per session in `<session>.jsonl.state.json` whenever they
+change (also copied on branch/rewind and initialized on `/new`), and restored automatically when
+that session is resumed or when writ restarts into it.
 
 Tested end-to-end through the TUI with tool calls:
 
@@ -265,8 +283,11 @@ channel, so model and tool calls do not block rendering.
 - **Scrolling**: the transcript follows the newest entry; `PgUp` / `PgDn` scroll manually.
 - **Streaming**: assistant text appears as `● writ (writing)` while deltas arrive; each model
   step emits `AssistantEnd` so a streamed block closes before its tool cards appear, and the
-  final `Done` reuses that block instead of duplicating it. The spinner in the status row shows
-  `thinking...`, `responding...`, `running <tool>...`, or `cancelling...`.
+  final `Done` reuses that block instead of duplicating it. Streaming `Delta`/`Reasoning` messages
+  only update state; an 80 ms busy pulse (the poller `Tick`) coalesces and redraws at most ~12 fps
+  while a turn is running, and idle ticks are no-ops, keeping high-frequency output cheap. The
+  spinner in the status row shows `thinking...`, `responding...`, `running <tool>...`, or
+  `cancelling...`.
 - **Thinking / reasoning**: provider `reasoning_content` deltas accumulate into a
   `▸ thinking (N chars) — click to show` block above the assistant text; clicking it toggles
   `▾ thinking ... click to hide` and shows the full reasoning in faint text. Reasoning is
@@ -371,7 +392,9 @@ channel, so model and tool calls do not block rendering.
   individually (and shows `[click or Ctrl+E to collapse]` when open); `Ctrl+E` remains the
   expand/collapse-all shortcut and resets per-card overrides.
 - **Markdown rendering**: assistant text strips inline `**`/`__`/backtick markers, renders
-  headings without `#` and code fences as indented quiet lines.
+  headings without `#`, code fences as indented quiet lines with comment/keyword tinting, and
+  markdown pipe tables (header + `---` separator + rows, including `:---` / `---:` alignment) as
+  box-drawn grids fitted to the transcript width.
 - **Diff cards**: `edit` results carry `- old` / `+ new` lines; tool cards color added lines green
   and removed lines red, and `write`/`read`/`bash` cards show their output.
 - **Tool approval is opt-in**: the default policy is `off`, like pi — all tools run directly.
