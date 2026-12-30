@@ -179,22 +179,48 @@ priv fn repair_tool_pairs(entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessag
     out
 }
 
+/// Projection parameters: same immutable log, different views (model view, raw/debug view,
+/// replay up to a past seq, or a future strategy-specific filtered view).
+@derive(Copy, std.Show, std.Eq)
+pub struct ProjectionOptions {
+    pub apply_compaction: bool = true,
+    pub apply_shadow: bool = true,
+    /// If `.Some(seq)`, ignore events after that seq (time-travel/replay view).
+    pub through_seq: Option<u64> = .None,
+}
+
 /// Pure projection: apply shadow markers and the latest active compaction checkpoint, then
 /// repair tool-call/result pairing. Does not mutate or delete log events.
 pub fn project_log(events: Vec<SessionEvent>) -> Vec<ProjectedMessage> {
+    project_log_with(events, ProjectionOptions {})
+}
+
+pub fn project_log_with(events: Vec<SessionEvent>, options: ProjectionOptions) -> Vec<ProjectedMessage> {
+    let scoped: Vec<SessionEvent> = []
+    if options.through_seq is .Some(limit) {
+        for ev in events {
+            if ev.seq <= limit { scoped.push(ev.clone()) }
+        }
+    } else {
+        for ev in events { scoped.push(ev.clone()) }
+    }
     let ranges: Vec<ShadowMark> = []
-    for ev in events {
-        if ev.kind == EVENT_SHADOW && ev.shadow is .Some(m) {
-            ranges.push(m.clone())
+    if options.apply_shadow {
+        for ev in scoped {
+            if ev.kind == EVENT_SHADOW && ev.shadow is .Some(m) {
+                ranges.push(m.clone())
+            }
         }
     }
     let cp_opt: Option<CompactionCheckpoint> = Option.None
     let cp_seq = 0u64
-    for ev in events {
-        if ev.kind == EVENT_COMPACTION && ev.compaction is .Some(cp) {
-            if !seq_hidden(ev.seq, ranges) {
-                cp_opt = Option.Some(cp.clone())
-                cp_seq = ev.seq
+    if options.apply_compaction {
+        for ev in scoped {
+            if ev.kind == EVENT_COMPACTION && ev.compaction is .Some(cp) {
+                if !seq_hidden(ev.seq, ranges) {
+                    cp_opt = Option.Some(cp.clone())
+                    cp_seq = ev.seq
+                }
             }
         }
     }
@@ -212,7 +238,7 @@ pub fn project_log(events: Vec<SessionEvent>) -> Vec<ProjectedMessage> {
         })
         if cp.anchor_seq is .Some(a) {
             if a < kept_from && !seq_hidden(a, ranges) {
-                for ev in events {
+                for ev in scoped {
                     if ev.seq == a && ev.kind == EVENT_MESSAGE && ev.message is .Some(m) {
                         raw.push(ProjectedMessage { seq: a, message: m.clone() })
                         break
@@ -221,7 +247,7 @@ pub fn project_log(events: Vec<SessionEvent>) -> Vec<ProjectedMessage> {
             }
         }
     }
-    for ev in events {
+    for ev in scoped {
         if ev.kind != EVENT_MESSAGE { continue }
         if seq_hidden(ev.seq, ranges) { continue }
         if has_cp && ev.seq < kept_from { continue }
@@ -239,6 +265,19 @@ pub fn project_messages(events: Vec<SessionEvent>) -> Vec<Message> {
         out.push(entry.message.clone())
     }
     out
+}
+
+pub fn project_messages_with(events: Vec<SessionEvent>, options: ProjectionOptions) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for entry in project_log_with(events, options) {
+        out.push(entry.message.clone())
+    }
+    out
+}
+
+/// Raw/debug view: all original message events, ignoring checkpoints and shadow markers.
+pub fn raw_messages(events: Vec<SessionEvent>) -> Vec<Message> {
+    project_messages_with(events, ProjectionOptions { apply_compaction: false, apply_shadow: false })
 }
 
 pub service SessionStore {

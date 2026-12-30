@@ -998,14 +998,14 @@ test "compaction appends checkpoints and keeps raw history recoverable across re
         assert saw_turn1
         assert saw_cp
 
-        // Raw view is recoverable purely by filtering out markers/checkpoints.
-        let only_messages: Vec<SessionEvent> = []
-        for ev in events {
-            if ev.kind == "message" { only_messages.push(ev.clone()) }
-        }
-        let raw = project_messages(only_messages)
+        // Raw/debug view is recoverable via projection options (ignore markers/checkpoints).
+        let raw = raw_messages(events)
         assert raw.len() == 6u64
         assert raw[0].content == "turn 1"
+        // Time-travel view up to seq 2 sees only the first turn even after compaction.
+        let past = project_messages_with(events, ProjectionOptions { through_seq: .Some(2u64) })
+        assert past.len() == 2u64
+        assert past[0].content == "turn 1"
 
         // More turns, then compact again: only a second checkpoint is appended; prior raw
         // messages remain and the projection shows exactly one latest summary.
@@ -1024,11 +1024,7 @@ test "compaction appends checkpoints and keeps raw history recoverable across re
         }
         assert systems == 1u64
         assert projected2[0].content.contains("SUMMARY OK")
-        let all_messages: Vec<SessionEvent> = []
-        for ev in events2 {
-            if ev.kind == "message" { all_messages.push(ev.clone()) }
-        }
-        let raw2 = project_messages(all_messages)
+        let raw2 = raw_messages(events2)
         assert raw2.len() == 10u64
         assert raw2[0].content == "turn 1"
         assert raw2[9].content == "answer 5"

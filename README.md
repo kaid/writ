@@ -267,7 +267,9 @@ overrides the directory.
   `project_messages`: apply shadow ranges, apply the latest active compaction checkpoint
   (summary system message + optional verbatim goal anchor + message events from `keptFromSeq`
   onward), and repair tool-call/result pairing. `SessionStore.len()` is the projected count;
-  `events()` exposes the raw log truth.
+  `events()` exposes the raw log truth. `ProjectionOptions` / `project_messages_with` allow the
+  same log to produce raw/debug views (`raw_messages`), time-travel replay (`throughSeq`), or
+  future budget/retention views without touching the log.
 - `/compact` and auto-compaction append a checkpoint; the raw events stay recoverable for audit,
   replay and strategy changes. A checkpoint is committed only if the projected view is strictly
   smaller; summary failure or a non-shrinking projection leaves the log/projection untouched.
