@@ -31,6 +31,9 @@ pub struct ToolResult {
     pub name: str = "",
     pub content: str = "",
     pub is_error: bool = false,
+    /// Image attachments the tool produced (stored through `writ.core.Attachments`); the text in
+    /// `content` is the model-facing envelope naming them. Empty for text-only results.
+    @std.Json(omit_empty: true) pub images: Vec<ImageRef> = [],
 }
 
 @derive(std.Json)
@@ -48,6 +51,9 @@ pub struct Message {
     /// Provider route (adapter id) that produced an assistant message. Empty on user/tool/system
     /// messages; replay of provider-private reasoning is scoped to this route.
     @std.Json(omit_empty: true) pub provider: str = "",
+    /// Image attachments carried by a user or tool message. `content` stays the text part; the
+    /// session log stores only these content-addressed references, never base64.
+    @std.Json(omit_empty: true) pub images: Vec<ImageRef> = [],
 }
 
 /// One context file (AGENTS.md and friends) included by the prompt builder.

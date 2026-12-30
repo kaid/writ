@@ -259,3 +259,44 @@ test "file session compaction appends a checkpoint without rewriting raw message
         }
     }
 }
+
+test "message image references persist as metadata and reload intact" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/img.jsonl", id: "img" }
+        let ref = writ.core.ImageRef {
+            id: "abcdef0123456789".repeat(4u64).clone(),
+            media_type: "image/png",
+            bytes: 33u64,
+            width: 800u64,
+            height: 600u64,
+            name: "shot.png",
+        }
+        provide { FileSession(cfg) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "look" })
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "", tool_calls: [writ.core.ToolCall { id: "c1", name: "read_image", arguments: "{}" }] })
+            writ.core.SessionStore.append(writ.core.Message {
+                role: .Tool,
+                content: "<path>shot.png</path>",
+                tool_call_id: "c1",
+                name: "read_image",
+                images: [ref.clone()],
+            })
+        }
+        // The log carries the reference metadata, never image bytes.
+        let log: str = std.sys.Fs.read_text("/data/img.jsonl")?
+        assert log.contains("\"images\":[{\"id\":\"abcdef0123456789")
+        assert log.contains("\"mediaType\":\"image/png\"")
+        assert log.contains("\"name\":\"shot.png\"")
+        assert log.len() < 2000u64
+        let cfg2 = SessionConfig { path: "/data/img.jsonl", id: "img" }
+        provide { FileSession(cfg2) } {
+            let ms = writ.core.SessionStore.messages()
+            assert ms.len() == 3u64
+            assert ms[0].images.len() == 0u64
+            assert ms[2].images.len() == 1u64
+            assert ms[2].images[0].id == ref.id
+            assert ms[2].images[0].width == 800u64
+            assert ms[2].images[0].height == 600u64
+        }
+    }
+}

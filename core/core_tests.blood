@@ -67,7 +67,7 @@ test "minimal prompt stays compact and lists only available tools" {
         context_files: [ContextFile { path: "AGENTS.md", content: "Be brief." }],
     })
     assert with_tools.contains("Tools: read, bash.")
-    assert with_tools.contains("- read: view a text file (offset/limit for long ones).")
+    assert with_tools.contains("- read: view a text file (offset/limit for long ones); it is text only, images go through read_image.")
     assert with_tools.contains("- bash: each call runs in a fresh shell in /work (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.")
     assert with_tools.contains("- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.")
     assert with_tools.contains("Instructions from AGENTS.md:\nBe brief.")
@@ -745,7 +745,7 @@ test "minimal prompt for the four built-in tools matches the classic OPPI layout
         ],
     })
     assert four.contains("Tools: bash, read, edit, write.")
-    assert four.contains("- bash: each call runs in a fresh shell in /work (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.\n- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.\n- read: view a text file (offset/limit for long ones).")
+    assert four.contains("- bash: each call runs in a fresh shell in /work (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.\n- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.\n- read: view a text file (offset/limit for long ones); it is text only, images go through read_image.")
     assert four.contains("- edit: exact-text replacements in one file; put several changes to a file in one call.")
     assert four.contains("- write: create or overwrite a file.")
     assert !four.contains("bg_start")
@@ -1073,5 +1073,81 @@ test "assistant messages keep the reply provider for route-scoped replay" {
         assert msgs[1].role is Role.Assistant
         assert msgs[1].provider == "vercel"
         assert msgs[1].reasoning == ""
+    }
+}
+
+/// Tool that returns one stored image reference alongside its text envelope.
+layer ImageToolOnly: Tools {
+    fn specs() -> Vec<ToolSpec> { [ToolSpec { name: "read_image", description: "Read an image." }] }
+
+    fn call(call: ToolCall) -> ToolResult {
+        ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            content: "<path>pic.png</path>",
+            is_error: false,
+            images: [ImageRef { id: "abcdef0123456789".repeat(4u64).clone(), media_type: "image/png", bytes: 33u64, width: 800u64, height: 600u64, name: "pic.png" }],
+        }
+    }
+}
+
+/// Model that asks for `read_image` first, then reports how many images reached it.
+layer ImageScriptedModel: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            return ModelReply { tool_calls: [ToolCall { id: "call-1", name: "read_image", arguments: "{}" }] }
+        }
+        let seen: u64 = 0u64
+        for m in req.messages {
+            seen += m.images.len()
+        }
+        ModelReply { text: "images: ${seen}" }
+    }
+
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        if cancelled() { fail ModelError { message: "cancelled" } }
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            return ModelReply { tool_calls: [ToolCall { id: "call-1", name: "read_image", arguments: "{}" }] }
+        }
+        let seen: u64 = 0u64
+        for m in req.messages {
+            seen += m.images.len()
+        }
+        let text: str = "images: ${seen}"
+        on_event(ModelStreamEvent.Text { delta: text.clone() })
+        ModelReply { text }
+    }
+}
+
+test "tool result images reach the session message, the token budget and the summary transcript" {
+    provide { MemorySession, ImageToolOnly, MinimalPrompt, ImageScriptedModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let report = AgentLoop.run_turn("look at the image", "/work")?
+        assert report.text == "images: 1"
+        let ms = SessionStore.messages()
+        assert ms.len() == 4u64
+        assert ms[2].role is Role.Tool
+        assert ms[2].images.len() == 1u64
+        assert ms[2].images[0].media_type == "image/png"
+        assert ms[2].images[0].width == 800u64
+
+        // Each attached image adds its flat estimate to the context budget.
+        let text_only = estimate_message_tokens(Message { role: .Tool, content: ms[2].content.clone(), name: ms[2].name.clone(), tool_call_id: ms[2].tool_call_id.clone() })
+        let with_image = estimate_message_tokens(ms[2].clone())
+        assert with_image == text_only + ESTIMATED_IMAGE_TOKENS
+        // The compaction transcript names the images so a summary can keep track of them.
+        let transcript = compaction_transcript(ms)
+        assert transcript.contains("[images: image/png 800x600]")
     }
 }

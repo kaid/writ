@@ -18,7 +18,8 @@ core/                 writ.core     seams + minimal defaults + manifest host + p
 plugins/openai/       writ.openai   shared OpenAI-compatible provider engine (requests, SSE, errors, model cache)
 plugins/opencode/     writ.opencode OpenAI-compatible model provider (OpenCode Go/Zen)
 plugins/vercel/       writ.vercel   Vercel AI Gateway model provider (AI_GATEWAY_API_KEY)
-plugins/tools/        writ.tools    bash, read, edit, write tools
+plugins/attachment/   writ.attachment content-addressed image attachment store (writ.core.Attachments)
+plugins/tools/        writ.tools    bash, read, edit, write, read_image tools
 plugins/session/      writ.session  append-only JSONL event log + pure projection + --resume + session control
 plugins/background/   writ.background detached background jobs (bg_start/bg_status/bg_kill) + JobBoard
 plugins/subagent/     writ.subagent one-shot focused subagent tool
@@ -35,8 +36,9 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 
 | Seam | Default / current layer | Purpose |
 |---|---|---|
-| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel`, `writ.openai.MultiOpenAiModel` (composite over provider routes) | complete/stream and switch provider/model at runtime |
-| `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls |
+| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel`, `writ.openai.MultiOpenAiModel` (composite over provider routes) | complete/stream and switch provider/model at runtime; reports declared input modalities (text/image) per model |
+| `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.tools.ImageReadTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls (images via `read_image` when an attachment store is mounted) |
+| `writ.core.Attachments` | `NoAttachments`, `writ.attachment.LocalAttachments` | content-addressed image store referenced by messages and tool results |
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
 | `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
@@ -85,10 +87,11 @@ Shipped manifests:
 | `core/` | `writ.core` | `core` | core defaults | — |
 | `plugins/opencode/` | `writ.opencode` | `model` | `model.opencode` | `writ.core` |
 | `plugins/vercel/` | `writ.vercel` | `model` | `model.vercel` | `writ.core` |
+| `plugins/attachment/` | `writ.attachment` | `storage` | `attachments.local` | `writ.core` |
 | `plugins/tools/` | `writ.tools` | `tools` | `tools.builtin` | `writ.core` |
 | `plugins/mcp/` | `writ.mcp` | `tools` | `tools.mcp` | `writ.core` |
 | `plugins/codemode/` | `writ.codemode` | `tools` | `tools.codemode` | `writ.core` |
-| `tui/` | `writ.tui` | `frontend` | `frontend.tui` | `writ.core`, `writ.opencode`, `writ.vercel`, `writ.tools`, `writ.codemode` |
+| `tui/` | `writ.tui` | `frontend` | `frontend.tui` | `writ.core`, `writ.attachment`, `writ.opencode`, `writ.vercel`, `writ.tools`, `writ.codemode` |
 
 `writ.core.Manifest.parse`, `Manifest.validate` and `writ.core.PluginHost` implement the format in
 `core/manifest.blood`. `plugins/openai/` is a shared library package (`writ.openai`), not a
@@ -102,7 +105,8 @@ separate plugin manifest. See [core/README.md](core/README.md) for the host and 
 | [plugins/openai/README.md](plugins/openai/README.md) | shared OpenAI engine and multi-provider activation |
 | [plugins/opencode/README.md](plugins/opencode/README.md) | OpenCode provider, credentials, env/config table, effort levels |
 | [plugins/vercel/README.md](plugins/vercel/README.md) | Vercel AI Gateway provider |
-| [plugins/tools/README.md](plugins/tools/README.md) | `bash`, `read`, `edit`, `write` |
+| [plugins/attachment/README.md](plugins/attachment/README.md) | image attachment store, limits, Kitty PNG conversion |
+| [plugins/tools/README.md](plugins/tools/README.md) | `bash`, `read`, `read_image`, `edit`, `write` |
 | [plugins/session/README.md](plugins/session/README.md) | append-only event log, projection, resume, branching |
 | [plugins/background/README.md](plugins/background/README.md) | `bg_start`/`bg_status`/`bg_kill`, `/jobs` |
 | [plugins/subagent/README.md](plugins/subagent/README.md) | `subagent` tool |

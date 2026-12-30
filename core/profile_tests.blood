@@ -3,6 +3,7 @@ namespace writ.core
 priv fn full_host() -> PluginHost fails { ManifestError } {
     let host = PluginHost {}
     host.register(core_manifest(), "core")?
+    host.register(Manifest { id: "writ.attachment", name: "attachment", version: "0.1.0", kind: "storage" }, "attachment")?
     host.register(Manifest { id: "writ.session", name: "session", version: "0.1.0", kind: "session" }, "session")?
     host.register(Manifest { id: "writ.opencode", name: "opencode", version: "0.1.0", kind: "model" }, "opencode")?
     host.register(Manifest { id: "writ.vercel", name: "vercel", version: "0.1.0", kind: "model" }, "vercel")?

@@ -163,3 +163,110 @@ test "bash background jobs survive a timeout and normal call return" {
         assert checked.content.contains("done")
     }
 }
+
+priv fn png_800x600() -> Vec<u8> {
+    [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+     0x00u8, 0x00u8, 0x00u8, 0x0du8,
+     0x49u8, 0x48u8, 0x44u8, 0x52u8,
+     0x00u8, 0x00u8, 0x03u8, 0x20u8,
+     0x00u8, 0x00u8, 0x02u8, 0x58u8,
+     0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+     0x00u8, 0x00u8, 0x00u8, 0x00u8].to_vec()
+}
+
+/// A model switch that declares image input, for the read_image happy path.
+priv layer VisionSwitch: writ.core.ModelSwitch {
+    fn current() -> str { "vision/model · high" }
+    fn current_provider() -> str { "vision" }
+    fn current_model() -> str { "model" }
+    fn select(spec: str) -> bool {
+        let _ = spec
+        false
+    }
+    fn select_provider(provider: str) -> bool {
+        let _ = provider
+        false
+    }
+    fn providers() -> Vec<str> { ["vision"] }
+    fn choices() -> Vec<writ.core.ModelChoice> { [] }
+    fn refresh_choices() -> Vec<writ.core.ModelChoice> { [] }
+    fn current_effort() -> str { "high" }
+    fn select_model(model: str) -> bool {
+        let _ = model
+        false
+    }
+    fn select_effort(effort: str) -> bool {
+        let _ = effort
+        false
+    }
+    fn efforts() -> Vec<str> { [] }
+    fn input_modalities() -> Vec<str> { ["text", "image"] }
+    fn context_window() -> u64 { writ.core.DEFAULT_CONTEXT_WINDOW }
+    fn output_reserve() -> u64 { writ.core.DEFAULT_OUTPUT_RESERVE }
+}
+
+test "read_image refuses a text-only model and read points images at read_image" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.EchoModel, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/pic.png", png_800x600())?
+
+        let refused = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "read_image", arguments: r#"{"path":"pic.png"}"# })
+        assert refused.is_error
+        assert refused.content.contains("does not declare image input")
+        assert refused.images.len() == 0u64
+        // A refused read leaves nothing in the store.
+        assert !std.sys.Fs.exists("/att")?
+
+        let text = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "read", arguments: r#"{"path":"pic.png"}"# })
+        assert text.is_error
+        assert text.content.contains("PNG image (800x600 px)")
+        assert text.content.contains("use read_image")
+
+        let specs = writ.core.Tools.specs()
+        assert specs.len() == 5u64
+        assert specs[4].name == "read_image"
+        assert specs[4].parameters.contains("\"path\"")
+    }
+}
+
+test "read_image stores the image and returns its envelope and reference" {
+    let bytes: Vec<u8> = png_800x600()
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, VisionSwitch, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/pic.png", bytes)?
+
+        let result = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "read_image", arguments: r#"{"file_path":"pic.png"}"# })
+        assert !result.is_error
+        assert result.images.len() == 1u64
+        let img = result.images[0]
+        assert img.media_type == "image/png"
+        assert img.width == 800u64 && img.height == 600u64
+        assert img.bytes == bytes.len()
+        assert img.name == "pic.png"
+        assert img.id == std.enc.hex_str(std.hash.blake3(bytes.view_of()))
+        assert result.content.contains("<path>pic.png</path>")
+        assert result.content.contains("image/png image, 800x600 px, ${bytes.len()} bytes")
+        let stored = writ.core.Attachments.image_bytes(img)?
+        assert stored == bytes
+    }
+}
+
+test "read_image rejects non-images, missing files and bad arguments" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, VisionSwitch, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/notes.txt", std.bytes.of_str("plain text"))?
+
+        let not_image = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "read_image", arguments: r#"{"path":"notes.txt"}"# })
+        assert not_image.is_error
+        assert not_image.content.contains("not a PNG/JPEG/GIF/WebP image")
+        assert not_image.images.len() == 0u64
+
+        let missing = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "read_image", arguments: r#"{"path":"nope.png"}"# })
+        assert missing.is_error
+        assert missing.content.contains("cannot read nope.png")
+
+        let no_path = writ.core.Tools.call(writ.core.ToolCall { id: "3", name: "read_image", arguments: "{}" })
+        assert no_path.is_error
+        assert no_path.content.contains("missing required argument")
+    }
+}

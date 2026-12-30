@@ -1,6 +1,6 @@
 # writ.tools
 
-Built-in coding tools (`bash`, `read`, `edit`, `write`). Part of [writ](../../README.md).
+Built-in coding tools (`bash`, `read`, `read_image`, `edit`, `write`). Part of [writ](../../README.md).
 
 ## Built-in tools
 
@@ -16,7 +16,17 @@ Built-in coding tools (`bash`, `read`, `edit`, `write`). Part of [writ](../../RE
   `file_path`/`filePath`/`filename`/`file`/`absolute_path` for path, `old_string`/`new_string`/
   `old`/`new` for edit fields, `contents`/`text`/`data` for write content); missing required
   arguments report the parameter name and expected signature.
-- `read` — UTF-8 text, 1-based `offset` and `limit` (default 2000 lines), clipped output (no image support; the prompt says text file).
+- `read` — UTF-8 text, 1-based `offset` and `limit` (default 2000 lines), clipped output. Text
+  only: when the bytes turn out to be an image, the error names the format and size and points at
+  `read_image`.
+- `read_image` — registered by the `ImageReadTools` wrapper above `BuiltinTools`, only in
+  compositions that mount an attachment store (DSH-style split, so `BuiltinTools` needs neither
+  the attachment nor the model seam). It reads a PNG/JPEG/GIF/WebP file, stores it through
+  `writ.core.Attachments`, and returns a text envelope (`<path>…</path>`, `<type>image</type>`,
+  media type, pixel size, byte count) plus the `ImageRef` on `ToolResult.images`. A route whose
+  model declares text-only input is refused **before** anything is stored
+  (`does not declare image input; switch to an image-capable model`), and the tool description
+  tells the model not to install image libraries or build thumbnails itself.
 - `edit` — exact `oldText` → `newText` replacements; each `oldText` must match exactly once;
   the result includes `- old` / `+ new` diff lines.
 - `write` — create or overwrite a file.

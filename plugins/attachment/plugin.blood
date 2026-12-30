@@ -1,0 +1,39 @@
+/// Manifest of the attachment-store plugin. Mirrors `writ.plugin.json`.
+namespace writ.attachment
+
+pub const MANIFEST_JSON: str = r#"{
+  "id": "writ.attachment",
+  "name": "Attachment store",
+  "version": "0.1.0",
+  "kind": "storage",
+  "entry": "",
+  "description": "Content-addressed local store for image attachments referenced by messages and tool results.",
+  "provides": ["attachments.local"],
+  "requires": ["writ.core"],
+  "capabilities": ["fs", "env", "process"],
+  "trusted": true
+}"#
+
+pub fn manifest() -> writ.core.Manifest {
+    try {
+        writ.core.Manifest.parse(MANIFEST_JSON)?
+    } catch {
+        std.json.Bad { .. } => fallback_manifest(),
+        writ.core.ManifestError { .. } => fallback_manifest(),
+    }
+}
+
+priv fn fallback_manifest() -> writ.core.Manifest {
+    writ.core.Manifest {
+        id: "writ.attachment",
+        name: "Attachment store",
+        version: "0.1.0",
+        kind: "storage",
+        entry: "",
+        description: "Content-addressed local store for image attachments referenced by messages and tool results.",
+        provides: ["attachments.local"],
+        needs_plugins: ["writ.core"],
+        capabilities: ["fs", "env", "process"],
+        trusted: true,
+    }
+}

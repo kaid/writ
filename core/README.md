@@ -9,8 +9,9 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 
 | Seam | Default / current layer | Purpose |
 |---|---|---|
-| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel`, `writ.openai.MultiOpenAiModel` (composite over provider routes) | complete/stream and switch provider/model at runtime |
-| `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls |
+| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel`, `writ.openai.MultiOpenAiModel` (composite over provider routes) | complete/stream and switch provider/model at runtime; `ModelChoice.input_modalities` / `ModelSwitch.input_modalities()` report declared text/image input |
+| `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.tools.ImageReadTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls |
+| `writ.core.Attachments` | `NoAttachments`, `writ.attachment.LocalAttachments` | content-addressed image store: `save_image(bytes, name) -> ImageRef`, `image_bytes(ref)` |
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
 | `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
@@ -79,7 +80,7 @@ it with their own credentials, headers and model filters.
 
 ```json
 {
-  "plugins": ["writ.core", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.codemode", "writ.tui"],
+  "plugins": ["writ.core", "writ.attachment", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.codemode", "writ.tui"],
   "model": "auto",
   "tools": "builtin",
   "prompt": "minimal",
@@ -94,11 +95,11 @@ it with their own credentials, headers and model filters.
   (`writ.background`, `writ.subagent`, `writ.mcp`) are **opt-in**: add their id to `plugins` to
   make their tools callable. When `writ.codemode` is enabled, MCP tools are hidden from the
   provider-facing tool list (no 133-schema dump) and become discoverable/callable inside a
-  `codemode` script; direct tools are `bash`, `read`, `edit`, `write`, `codemode`.
+  `codemode` script; direct tools are `bash`, `read`, `read_image`, `edit`, `write`, `codemode`.
 - `model`: `auto` (OpenCode when a credential exists, then Vercel AI Gateway, else echo),
   `opencode`, `vercel` (alias `vercel-ai-gateway`), or `echo`.
-- `tools`: `builtin` (the four OPPI-style tools: bash/read/edit/write, plus `codemode` when the
-  plugin is enabled) or `none`.
+- `tools`: `builtin` (the OPPI-style tools: bash/read/read_image/edit/write, plus `codemode`
+  when the plugin is enabled) or `none`.
 - `prompt`: `minimal` (compact OPPI-style prompt).
 - `session`: `file` (append-only JSONL event log + projection) or `memory`.
 - `approval`: `off` (default, pi-like: no approval prompts), `dangerous` (only risky bash
@@ -154,3 +155,21 @@ extra tool lines: optional plugins (background/subagent/MCP) are only listed whe
 MCP schemas are never dumped into the provider tools list while Code Mode is active. Built-in
 tool descriptions/schemas are tightened to the same concise style to keep tool-definition
 context small.
+
+## Images in messages
+
+`writ.core.Message` and `writ.core.ToolResult` keep `content` as the text part and add
+`images: Vec<ImageRef>` (defaulted, `omit_empty` in JSON, so logging and projections predating
+images decode unchanged). `ImageRef` is metadata only: BLAKE3 digest id, `mediaType`, `bytes`,
+`width`, `height`, optional `name`, and `originalWidth`/`originalHeight` when the store shrank the
+image. An image enters a turn through `read_image` (`plugins/tools`): it sniffs the header, calls
+`Attachments.save_image`, and returns the text envelope (`<path>`, `<type>image</type>`, format,
+pixel size) beside the reference.
+
+- `estimate_message_tokens` bills `ESTIMATED_IMAGE_TOKENS` (2000) per attached image, and
+  `compaction_transcript` writes `[images: image/png 800x600]` so summaries keep track of them.
+- `modalities_allow_images` / `modalities_refuse_images` interpret the modality list a provider
+  declares: an **empty** list means "unknown" and never blocks an image request; only a declared
+  list without `"image"` marks the model text-only.
+- Providers encode `images` into request parts (`writ.openai`); a message replayed to a text-only
+  model degrades to `[image omitted: model <id> does not accept images; attachment <digest>]`.

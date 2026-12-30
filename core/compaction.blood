@@ -110,10 +110,16 @@ pub fn estimate_text_tokens(text: str) -> u64 {
     8u64 + text.len() / 4u64
 }
 
+/// Per-image token estimate for the context budget. Providers bill an image by its pixel area
+/// (roughly `pixels / 750`, about 1_400 tokens for 1024x1024); `2_000` is a deliberately
+/// conservative flat value, close to pi's 4_800-character estimate.
+pub const ESTIMATED_IMAGE_TOKENS: u64 = 2_000u64;
+
 pub fn estimate_message_tokens(m: Message) -> u64 {
     let total: u64 = 8u64 + m.content.len() / 4u64
     total += m.name.len() / 4u64 + m.tool_call_id.len() / 4u64
     total += m.reasoning.len() / 4u64
+    total += m.images.len() * ESTIMATED_IMAGE_TOKENS
     for tc in m.tool_calls {
         total += 8u64 + (tc.name.len() + tc.arguments.len()) / 4u64
     }
@@ -474,6 +480,16 @@ pub fn compaction_transcript(msgs: Vec<Message>) -> str {
             }
             out.push(" [reasoning: ")
             out.push(m.reasoning[0..end])
+            out.push("]")
+        }
+        if m.images.len() > 0u64 {
+            out.push(" [images: ")
+            let first = true
+            for img in m.images {
+                if !first { out.push(", ") }
+                out.push("${img.media_type} ${img.width}x${img.height}")
+                first = false
+            }
             out.push("]")
         }
         if m.tool_calls.len() > 0u64 {

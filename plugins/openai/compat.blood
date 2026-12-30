@@ -226,11 +226,41 @@ pub struct ApiToolCall {
 @derive(std.Json)
 pub struct ApiMessage {
     pub role: str,
-    @std.Json(omit_empty: true) pub content: Option<str> = .None,
+    /// Complete JSON value as text: a JSON string (text-only message) or a content-part array
+    /// (`text` / `image_url` parts). Built by `content_text` / `parts_content`; empty omits the key.
+    @std.Json(omit_empty: true, raw: true) pub content: str = "",
     @std.Json(omit_empty: true) pub tool_calls: Vec<ApiToolCall> = [],
     @std.Json(omit_empty: true, rename: "tool_call_id") pub tool_call: str = "",
     @std.Json(omit_empty: true) pub name: str = "",
     @std.Json(omit_empty: true, rename: "reasoning_content") pub reasoning: Option<str> = .None,
+}
+
+/// JSON text for a plain-text message content value.
+pub fn content_text(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+/// JSON text for a `text` content part.
+pub fn text_part_json(text: str) -> str {
+    "{\"type\":\"text\",\"text\":${std.json.encode<str>(text)}}"
+}
+
+/// JSON text for an `image_url` content part carrying a data URL.
+pub fn image_part_json(url: str) -> str {
+    "{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode<str>(url)}}}"
+}
+
+/// JSON text for a content-part array.
+pub fn parts_content(parts: Vec<str>) -> str {
+    let out: str = "["
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    out.push("]")
+    out
 }
 
 @derive(std.Json)
@@ -320,11 +350,19 @@ pub struct ApiResponse {
 }
 
 @derive(std.Json)
+pub struct ApiModalities {
+    pub input: Vec<str> = [],
+    pub output: Vec<str> = [],
+}
+
+@derive(std.Json)
 pub struct ApiModel {
     pub id: str = "",
     pub name: Option<str> = .None,
     @std.Json(rename: "type") pub kind: Option<str> = .None,
     pub tags: Vec<str> = [],
+    /// Input/output modalities (Vercel AI Gateway publishes `modalities.input`).
+    pub modalities: Option<ApiModalities> = .None,
 }
 
 @derive(std.Json)
@@ -336,6 +374,7 @@ pub struct ApiModelsResponse {
 struct CachedModelChoice {
     pub model: str = "",
     pub label: str = "",
+    @std.Json(omit_empty: true, rename: "inputModalities") pub input_modalities: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -437,10 +476,126 @@ pub fn release_engine(move engine: Engine) {
     std.sync.Shared.release_mutex(move engine.models_fetched_ns)
 }
 
-priv fn to_api_message(m: writ.core.Message, provider_id: str) -> ApiMessage {
+/// Caption of the user message that carries tool-result images (OpenAI tool messages are text
+/// only, so images ride the next user turn, as pi does).
+pub const TOOL_IMAGE_CAPTION: str = "Attached image(s) from tool result:";
+
+/// Model-facing placeholder for an image that is not sent as an image part.
+pub fn image_omitted_text(ref: writ.core.ImageRef, model: str, text_only: bool) -> str {
+    if text_only {
+        "[image omitted: model ${model} does not accept images; attachment ${ref.digest_prefix()}]"
+    } else {
+        "[image omitted: attachment ${ref.digest_prefix()} could not be loaded from the attachment store]"
+    }
+}
+
+/// Resolves stored image references into request values, one entry per `Message.images` entry of
+/// each message: a `data:` URL to send as an `image_url` part, or placeholder text when the active
+/// model declares text-only input (`allow_images` false) or the attachment store cannot produce
+/// the bytes. Pure apart from asking `writ.core.Attachments` for the bytes.
+pub fn resolve_request_images(
+    messages: Vec<writ.core.Message>,
+    model: str,
+    allow_images: bool,
+) -> Vec<Vec<str>> needs { writ.core.Attachments } {
+    let out: Vec<Vec<str>> = []
+    for m in messages {
+        let values: Vec<str> = []
+        for img in m.images {
+            if !allow_images {
+                values.push(image_omitted_text(img, model, true))
+                continue
+            }
+            let data: Option<str> = try {
+                let bytes: Vec<u8> = writ.core.Attachments.image_bytes(img)?
+                Option.Some("data:${img.media_type};base64,${std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)}")
+            } catch {
+                writ.core.AttachmentError { .. } => Option.None,
+            }
+            match data {
+                .Some(url) => values.push(url),
+                .None => values.push(image_omitted_text(img, model, false)),
+            }
+        }
+        out.push(values)
+    }
+    out
+}
+
+priv fn is_image_url(value: str) -> bool {
+    value.starts_with("data:")
+}
+
+priv fn omitted_lines(m: writ.core.Message, values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < values.len() {
+        if !is_image_url(values[i].clone()) {
+            out.push(values[i].clone())
+        }
+        i += 1u64
+    }
+    let _ = m
+    out
+}
+
+/// Appends placeholder lines for the images of `m` that are not sent as image parts.
+priv fn text_with_omitted(text: str, m: writ.core.Message, values: Vec<str>) -> str {
+    let out: str = text.clone()
+    for note in omitted_lines(m, values) {
+        if out.len() > 0u64 { out.push("\n") }
+        out.push(note)
+    }
+    out
+}
+
+priv fn user_api_message(m: writ.core.Message, values: Vec<str>) -> ApiMessage {
+    if m.images.len() == 0u64 {
+        return ApiMessage { role: "user", content: content_text(m.content) }
+    }
+    let parts: Vec<str> = []
+    if m.content.len() > 0u64 { parts.push(text_part_json(m.content)) }
+    for value in values {
+        if is_image_url(value) {
+            parts.push(image_part_json(value))
+        } else {
+            parts.push(text_part_json(value))
+        }
+    }
+    ApiMessage { role: "user", content: parts_content(parts) }
+}
+
+/// Tool messages are text-only on the wire: resolved image parts are returned separately so the
+/// caller can send them in one user message after the run of tool results.
+priv fn tool_api_message(m: writ.core.Message, values: Vec<str>) -> (ApiMessage, Vec<str>) {
+    let images: Vec<str> = []
+    for value in values.clone() {
+        if is_image_url(value) { images.push(image_part_json(value)) }
+    }
+    let body: str = if m.images.len() == 0u64 {
+        m.content.clone()
+    } else {
+        let text: str = text_with_omitted(m.content, m, values)
+        if text.len() > 0u64 {
+            text
+        } else if images.len() > 0u64 {
+            "(see attached image)"
+        } else {
+            "(no tool output)"
+        }
+    }
+    (ApiMessage {
+        role: "tool",
+        content: content_text(body),
+        tool_call: m.tool_call_id.clone(),
+        name: m.name.clone(),
+    }, images)
+}
+
+priv fn to_api_message(m: writ.core.Message, provider_id: str, values: Vec<str>) -> (ApiMessage, Vec<str>) {
     match m.role {
-        .System => ApiMessage { role: "system", content: .Some(m.content.clone()) },
-        .User => ApiMessage { role: "user", content: .Some(m.content.clone()) },
+        .System => (ApiMessage { role: "system", content: content_text(m.content) }, []),
+        .User => (user_api_message(m, values), []),
         .Assistant => {
             let calls: Vec<ApiToolCall> = []
             for tc in m.tool_calls {
@@ -449,34 +604,50 @@ priv fn to_api_message(m: writ.core.Message, provider_id: str) -> ApiMessage {
                     func: ApiFunction { name: tc.name.clone(), arguments: tc.arguments.clone() },
                 })
             }
-            let content: Option<str> = if m.content.len() > 0 { .Some(m.content.clone()) } else { .None }
+            let content: str = if m.content.len() > 0u64 { content_text(m.content) } else { "" }
             // Provider-private replay state (reasoning) only travels within the same route.
-            let replay_reasoning: bool = m.reasoning.len() > 0 && m.provider == provider_id
+            let replay_reasoning: bool = m.reasoning.len() > 0u64 && m.provider == provider_id
             let reasoning: Option<str> = if replay_reasoning { .Some(m.reasoning.clone()) } else { .None }
-            ApiMessage { role: "assistant", content, reasoning, tool_calls: calls }
+            (ApiMessage { role: "assistant", content, reasoning, tool_calls: calls }, [])
         },
-        .Tool => ApiMessage {
-            role: "tool",
-            content: .Some(m.content.clone()),
-            tool_call: m.tool_call_id.clone(),
-            name: m.name.clone(),
-        },
+        .Tool => tool_api_message(m, values),
     }
 }
 
-priv fn build_api_request(
+priv fn flush_tool_images(mut messages: Vec<ApiMessage>, pending: Vec<str>) {
+    if pending.len() == 0u64 { return }
+    let parts: Vec<str> = []
+    parts.push(text_part_json(TOOL_IMAGE_CAPTION))
+    for p in pending { parts.push(p.clone()) }
+    messages.push(ApiMessage { role: "user", content: parts_content(parts) })
+}
+
+pub fn build_api_request(
     model: str,
     effort: str,
     max_tokens: u64,
     stream: bool,
     req: writ.core.ModelRequest,
     provider_id: str,
+    resolved_images: Vec<Vec<str>>,
 ) -> ApiRequest {
     let messages: Vec<ApiMessage> = []
-    messages.push(ApiMessage { role: "system", content: .Some(req.system.clone()) })
+    messages.push(ApiMessage { role: "system", content: content_text(req.system) })
+    let pending: Vec<str> = []
+    let mi = 0u64
     for m in req.messages {
-        messages.push(to_api_message(m, provider_id))
+        let values: Vec<str> = if mi < resolved_images.len() { resolved_images[mi].clone() } else { [] }
+        let (api_msg, images) = to_api_message(m, provider_id, values)
+        let is_tool: bool = api_msg.role == "tool"
+        if !is_tool {
+            flush_tool_images(mut messages, pending)
+            pending.clear()
+        }
+        messages.push(api_msg)
+        for img in images { pending.push(img.clone()) }
+        mi += 1u64
     }
+    flush_tool_images(mut messages, pending)
     let tools: Vec<ApiTool> = []
     for t in req.tools {
         tools.push(ApiTool {
@@ -734,7 +905,11 @@ priv fn fetch_remote_models(cfg: OpenAiConfig) -> Vec<writ.core.ModelChoice> nee
         if seen { continue }
         let name: str = match m.name { .Some(v) => v.trim().clone(), .None => "" }
         let label: str = if name.len() > 0u64 && name != id { "${name}  (${id})" } else { id.clone() }
-        out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: id, label })
+        let modalities: Vec<str> = []
+        if m.modalities is .Some(mods) {
+            for input in mods.input { modalities.push(input.clone()) }
+        }
+        out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: id, label, input_modalities: modalities })
     }
     out
 }
@@ -756,7 +931,7 @@ priv fn read_disk_models(cfg: OpenAiConfig) -> (Vec<writ.core.ModelChoice>, u64)
     for m in file.models {
         if m.model.len() > 0u64 {
             let label: str = if m.label.len() > 0u64 { m.label.clone() } else { m.model.clone() }
-            out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: m.model.clone(), label })
+            out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: m.model.clone(), label, input_modalities: m.input_modalities.clone() })
         }
     }
     (out, file.fetched_at_ns)
@@ -776,7 +951,7 @@ priv fn write_disk_models(cfg: OpenAiConfig, choices: Vec<writ.core.ModelChoice>
     }
     let cached: Vec<CachedModelChoice> = []
     for c in choices {
-        cached.push(CachedModelChoice { model: c.model.clone(), label: c.label.clone() })
+        cached.push(CachedModelChoice { model: c.model.clone(), label: c.label.clone(), input_modalities: c.input_modalities.clone() })
     }
     let body: str = std.json.encode<ModelCacheFile>(ModelCacheFile { fetched_at_ns, models: cached })
     let written: bool = try {
@@ -799,6 +974,7 @@ priv fn merge_model_choices(cfg: OpenAiConfig, base: Vec<writ.core.ModelChoice>)
                 model: c.model.clone(),
                 effort: c.effort.clone(),
                 label: c.label.clone(),
+                input_modalities: c.input_modalities.clone(),
             })
         }
     }
@@ -943,12 +1119,13 @@ pub fn normalize_usage(raw: ApiUsage) -> Option<writ.core.TokenUsage> {
     })
 }
 
-pub fn complete(engine: Engine, req: writ.core.ModelRequest) -> writ.core.ModelReply needs { http.Client } fails { writ.core.ModelError } {
+pub fn complete(engine: Engine, req: writ.core.ModelRequest) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments } fails { writ.core.ModelError } {
         let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
         if cfg.api_key.len() == 0 {
             fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
         }
-        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, false, req, cfg.provider_id)
+        let resolved: Vec<Vec<str>> = resolve_for_engine(engine, cfg.model.clone(), req.messages)
+        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, false, req, cfg.provider_id, resolved)
         let body: str = std.json.encode<ApiRequest>(api_req)
         let request: http.ClientRequest = build_http_request(cfg, body, false)?
 
@@ -1007,7 +1184,7 @@ pub fn stream(
     req: writ.core.ModelRequest,
     on_event: |writ.core.ModelStreamEvent| -> (),
     cancelled: || -> bool,
-) -> writ.core.ModelReply needs { http.Client } fails { writ.core.ModelError } {
+) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments } fails { writ.core.ModelError } {
         if cancelled() {
             fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
         }
@@ -1015,7 +1192,8 @@ pub fn stream(
         if cfg.api_key.len() == 0 {
             fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
         }
-        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, true, req, cfg.provider_id)
+        let resolved: Vec<Vec<str>> = resolve_for_engine(engine, cfg.model.clone(), req.messages)
+        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, true, req, cfg.provider_id, resolved)
         let body: str = std.json.encode<ApiRequest>(api_req)
         let request: http.ClientRequest = build_http_request(cfg, body, true)?
 
@@ -1173,6 +1351,44 @@ pub fn stream(
         }
         writ.core.ModelReply { text: full_text.clone(), tool_calls: out_calls, reasoning: full_reasoning.clone(), effort: cfg.effort.clone(), finish_reason: finish_reason.clone(), usage, provider: cfg.provider_id.clone() }
     }
+
+/// Resolves one request's image values for the engine's active model: data URLs when the model
+/// accepts images (or its modalities are unknown), placeholders when it declares text-only input
+/// or the store cannot produce the bytes.
+pub fn resolve_for_engine(engine: Engine, model: str, messages: Vec<writ.core.Message>) -> Vec<Vec<str>> needs { writ.core.Attachments, std.sys.Fs } {
+    let allow: bool = !writ.core.modalities_refuse_images(current_input_modalities(engine))
+    resolve_request_images(messages, model, allow)
+}
+
+/// Input modalities the active model declares, looked up in the in-memory catalog, then the disk
+/// cache, then the fallback choices. Empty when the provider never declares modalities (unknown).
+pub fn current_input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
+    let found: Option<Vec<str>> = find_input_modalities(cached, cfg.model.clone())
+    if found is .Some(value) { return value }
+    let (disk, _stamp) = read_disk_models(cfg.clone())
+    let found = find_input_modalities(disk, cfg.model.clone())
+    if found is .Some(value) { return value }
+    match find_input_modalities(cfg.fallback_models, cfg.model) {
+        .Some(value) => value,
+        .None => [],
+    }
+}
+
+priv fn find_input_modalities(choices: Vec<writ.core.ModelChoice>, model: str) -> Option<Vec<str>> {
+    for c in choices {
+        if c.model == model && c.input_modalities.len() > 0u64 {
+            return Option.Some(c.input_modalities.clone())
+        }
+    }
+    Option.None
+}
+
+/// `ModelSwitch.input_modalities` for engine-backed provider layers.
+pub fn input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs } {
+    current_input_modalities(engine)
+}
 
 pub fn context_window(engine: Engine) -> u64 {
     std.sync.Shared.with_mutex(engine.state, { c =>

@@ -1,0 +1,155 @@
+/// `writ.attachment`: local, content-addressed storage of image attachments. The BLAKE3 digest of
+/// the bytes names the object (`<root>/<digest[0..2]>/<digest>`), so the same image read twice is
+/// one stored object and a `writ.core.ImageRef` carries only metadata. Reference plus storage
+/// follow the DeepSeek Harness attachment split: the message references the image, the bytes live
+/// in the store, and providers resolve them per request.
+namespace writ.attachment
+
+pub const DEFAULT_RELATIVE_DIR: str = "writ/attachments";
+
+/// Store root: `WRIT_ATTACHMENTS_DIR`, else `$XDG_CACHE_HOME/writ/attachments`, else
+/// `$HOME/.cache/writ/attachments`, else `.writ/attachments`.
+pub fn default_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("WRIT_ATTACHMENTS_DIR") is .Some(v) {
+        let trimmed: str = v.trim().clone()
+        if trimmed.len() > 0u64 { return trimmed }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) {
+        let trimmed: str = v.trim().clone()
+        if trimmed.len() > 0u64 { return std.path.join(trimmed, DEFAULT_RELATIVE_DIR) }
+    }
+    if std.sys.Env.var("HOME") is .Some(v) {
+        let trimmed: str = v.trim().clone()
+        if trimmed.len() > 0u64 { return std.path.join(trimmed, ".cache/${DEFAULT_RELATIVE_DIR}") }
+    }
+    ".writ/attachments"
+}
+
+priv fn object_path(root: str, id: str) -> str {
+    let bucket: str = if id.len() >= 2u64 { id[0..2u64].clone() } else { "00" }
+    std.path.join(std.path.join(root, bucket), id)
+}
+
+/// Content-addressed local store. `root` is the directory that holds the two-character digest
+/// buckets; every object is written once and verified against its digest on read.
+pub layer LocalAttachments(move root: str): writ.core.Attachments needs { std.sys.Fs } {
+    fn save_image(bytes: Vec<u8>, name: str) -> writ.core.ImageRef fails { writ.core.AttachmentError } {
+        let probed: writ.core.ProbedImage = match writ.core.probe_image(bytes.view_of()) {
+            .Some(p) => p,
+            .None => fail writ.core.AttachmentError {
+                kind: .UnsupportedFormat,
+                message: "not a PNG/JPEG/GIF/WebP image (no recognized file signature); read_image accepts those four formats",
+            },
+        }
+        writ.core.validate_image_size(probed, bytes.len())?
+        let digest: str = std.enc.hex_str(std.hash.blake3(bytes.view_of()))
+        let path: str = object_path(root, digest)
+        let present: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !present {
+            let dir: str = std.path.parent(path) ?? root.clone()
+            let stored: Result<(), std.sys.IoError> = try {
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write(path, bytes)?
+            }
+            match stored {
+                .Ok(_) => (),
+                .Err(std.sys.IoError { kind, .. }) => fail writ.core.AttachmentError {
+                    kind: .WriteFailed,
+                    message: "cannot store the image at ${path} (${kind})",
+                },
+            }
+        }
+        let stored_name: str = if name.len() > writ.core.MAX_IMAGE_NAME_CHARS {
+            name[0..name.floor_char_boundary(writ.core.MAX_IMAGE_NAME_CHARS)].clone()
+        } else {
+            name.clone()
+        }
+        writ.core.ImageRef {
+            id: digest,
+            media_type: probed.media_type.clone(),
+            bytes: bytes.len(),
+            width: probed.width,
+            height: probed.height,
+            name: stored_name,
+        }
+    }
+
+    fn image_bytes(ref: writ.core.ImageRef) -> Vec<u8> fails { writ.core.AttachmentError } {
+        if ref.id.len() == 0u64 {
+            fail writ.core.AttachmentError { kind: .NotFound, message: "image reference has no id" }
+        }
+        let path: str = object_path(root, ref.id)
+        let loaded: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+        let bytes: Vec<u8> = match loaded {
+            .Ok(b) => b,
+            .Err(std.sys.IoError { kind, .. }) => fail writ.core.AttachmentError {
+                kind: .NotFound,
+                message: "stored image ${ref.digest_prefix()} is missing (${kind})",
+            },
+        }
+        let digest: str = std.enc.hex_str(std.hash.blake3(bytes.view_of()))
+        if digest != ref.id {
+            fail writ.core.AttachmentError {
+                kind: .Corrupt,
+                message: "stored image ${ref.digest_prefix()} does not match its digest",
+            }
+        }
+        bytes
+    }
+}
+
+/// Runs `program args...`, reporting whether it exited zero.
+priv fn run_quiet(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let ok: bool = try {
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    ok
+}
+
+/// PNG bytes for a Kitty graphics transmission: the stored object itself for a PNG, else a PNG
+/// converted by `sips` (macOS) or `magick` (ImageMagick) and cached under `<root>/derived/`.
+/// `.None` when the store cannot produce the bytes or no converter succeeds, so the caller can
+/// fall back to a text line.
+pub fn png_bytes_for_kitty(root: str, ref: writ.core.ImageRef) -> Option<Vec<u8>> needs { writ.core.Attachments, std.sys.Fs, std.sys.Process } {
+    let stored: Result<Vec<u8>, writ.core.AttachmentError> = try writ.core.Attachments.image_bytes(ref)
+    let raw: Vec<u8> = match stored {
+        .Ok(b) => b,
+        .Err(writ.core.AttachmentError { .. }) => return Option.None,
+    }
+    if ref.media_type == "image/png" { return Option.Some(raw.clone()) }
+    let dir: str = std.path.join(root, "derived")
+    let dst: str = std.path.join(dir, "${ref.id}.png")
+    let cached: Result<Option<Vec<u8>>, std.sys.IoError> = try {
+        if std.sys.Fs.exists(dst)? { Option.Some(std.sys.Fs.read(dst)?) } else { Option.None }
+    }
+    match cached {
+        .Ok(.Some(bytes)) => return Option.Some(bytes),
+        .Ok(.None) => (),
+        .Err(std.sys.IoError { .. }) => (),
+    }
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir)? }
+    match made {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { .. }) => return Option.None,
+    }
+    let src: str = std.path.join(dir, "${ref.id}${writ.core.image_extension(ref.media_type)}")
+    let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write(src, raw.clone())? }
+    match wrote {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { .. }) => return Option.None,
+    }
+    let converted: bool = run_quiet("sips", ["-s", "format", "png", src.clone(), "--out", dst.clone()])
+        || run_quiet("magick", [src.clone(), "png:${dst}"])
+    if !converted { return Option.None }
+    let out: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(dst)
+    match out {
+        .Ok(bytes) => Option.Some(bytes),
+        .Err(std.sys.IoError { .. }) => Option.None,
+    }
+}

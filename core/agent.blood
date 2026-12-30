@@ -64,7 +64,7 @@ pub enum LoopEvent {
     /// Context was compacted mid-turn because it exceeded the configured token threshold.
     Compacted { before_tokens: u64, after_tokens: u64, before_messages: u64, after_messages: u64 },
     ToolStart { id: str, name: str, arguments: str },
-    ToolEnd { id: str, name: str, content: str, is_error: bool },
+    ToolEnd { id: str, name: str, content: str, is_error: bool, images: Vec<ImageRef> = [] },
 }
 
 /// Default per-turn tool-step safety cap. `0` means unlimited (pi/DSH-style: stop on a reply
@@ -525,6 +525,7 @@ priv fn run_loop_inner(
                     name: result.name.clone(),
                     content: result.content.clone(),
                     is_error: result.is_error,
+                    images: result.images.clone(),
                 })
                 tool_calls += 1u64
                 SessionStore.append(Message {
@@ -533,6 +534,7 @@ priv fn run_loop_inner(
                     tool_call_id: result.call_id,
                     name: result.name,
                     effort: reply.effort.clone(),
+                    images: result.images.clone(),
                 })
                 on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
             }

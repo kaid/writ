@@ -1,0 +1,241 @@
+/// Terminal image display for the transcript: the Kitty graphics protocol through its Unicode
+/// placeholder mode (the same protocol pi shows images with), with a text caption as the fallback
+/// when the terminal has no Kitty graphics support or no PNG is available.
+///
+/// A placeholder cell is `U+10EEEE` plus the row and column diacritics, painted with a foreground
+/// color whose 24-bit RGB value is the image id; the image itself is transmitted once with
+/// `a=T,U=1` and the terminal scales it into the cells that carry the placeholders. Because the
+/// image lives in ordinary grid cells, scrolling, clipping and redraws behave like text.
+namespace writ.tui
+
+/// Kitty chunk limit for one escape-sequence payload (base64 characters).
+pub const KITTY_CHUNK_CHARS: u64 = 4096u64;
+/// Cell geometry assumed when converting pixels to cells (width : height = 1 : 2).
+pub const CELL_W_PX: u64 = 9u64;
+pub const CELL_H_PX: u64 = 18u64;
+/// Grid bounds for one transcript image.
+pub const MAX_IMAGE_COLS: u64 = 60u64;
+pub const MIN_IMAGE_COLS: u64 = 8u64;
+pub const MAX_IMAGE_ROWS: u64 = 18u64;
+
+/// Kitty row/column diacritic scalars (index = encoded value), the leading 129 entries of the
+/// same `rowcolumn-diacritics.txt` table `ui.tokens` carries for decoding. The table stops at
+/// 129 because an image grid is capped well below that (18 rows, 60 columns).
+priv const DIACRITICS: [u32; 129] = [
+    0x0305u32, 0x030Du32, 0x030Eu32, 0x0310u32, 0x0312u32, 0x033Du32, 0x033Eu32, 0x033Fu32,
+    0x0346u32, 0x034Au32, 0x034Bu32, 0x034Cu32, 0x0350u32, 0x0351u32, 0x0352u32, 0x0357u32,
+    0x035Bu32, 0x0363u32, 0x0364u32, 0x0365u32, 0x0366u32, 0x0367u32, 0x0368u32, 0x0369u32,
+    0x036Au32, 0x036Bu32, 0x036Cu32, 0x036Du32, 0x036Eu32, 0x036Fu32, 0x0483u32, 0x0484u32,
+    0x0485u32, 0x0486u32, 0x0487u32, 0x0592u32, 0x0593u32, 0x0594u32, 0x0595u32, 0x0597u32,
+    0x0598u32, 0x0599u32, 0x059Cu32, 0x059Du32, 0x059Eu32, 0x059Fu32, 0x05A0u32, 0x05A1u32,
+    0x05A8u32, 0x05A9u32, 0x05ABu32, 0x05ACu32, 0x05AFu32, 0x05C4u32, 0x0610u32, 0x0611u32,
+    0x0612u32, 0x0613u32, 0x0614u32, 0x0615u32, 0x0616u32, 0x0617u32, 0x0657u32, 0x0658u32,
+    0x0659u32, 0x065Au32, 0x065Bu32, 0x065Du32, 0x065Eu32, 0x06D6u32, 0x06D7u32, 0x06D8u32,
+    0x06D9u32, 0x06DAu32, 0x06DBu32, 0x06DCu32, 0x06DFu32, 0x06E0u32, 0x06E1u32, 0x06E2u32,
+    0x06E4u32, 0x06E7u32, 0x06E8u32, 0x06EBu32, 0x06ECu32, 0x0730u32, 0x0732u32, 0x0733u32,
+    0x0735u32, 0x0736u32, 0x073Au32, 0x073Du32, 0x073Fu32, 0x0740u32, 0x0741u32, 0x0743u32,
+    0x0745u32, 0x0747u32, 0x0749u32, 0x074Au32, 0x07EBu32, 0x07ECu32, 0x07EDu32, 0x07EEu32,
+    0x07EFu32, 0x07F0u32, 0x07F1u32, 0x07F3u32, 0x0816u32, 0x0817u32, 0x0818u32, 0x0819u32,
+    0x081Bu32, 0x081Cu32, 0x081Du32, 0x081Eu32, 0x081Fu32, 0x0820u32, 0x0821u32, 0x0822u32,
+    0x0823u32, 0x0825u32, 0x0826u32, 0x0827u32, 0x0829u32, 0x082Au32, 0x082Bu32, 0x082Cu32,
+    0x082Du32,
+];
+
+/// Diacritic scalar for a row/column index (clamped to the table).
+pub fn kitty_diacritic(index: u64) -> u32 {
+    if index >= 129u64 { return DIACRITICS[128] }
+    DIACRITICS[index]
+}
+
+/// One transcript image that was transmitted to the terminal: its reference id and the
+/// placeholder grid it occupies. The grid is fixed at transmission time so the view and the
+/// plain-text projection keep identical row counts.
+pub struct ShownImage {
+    pub id: str = "",
+    pub cols: u64 = 0u64,
+    pub rows: u64 = 0u64,
+}
+
+/// Whether the terminal can show images: Kitty graphics plus truecolor (the image id rides the
+/// cell foreground color, which only survives 24-bit output). `WRIT_IMAGE_PROTOCOL=none` disables
+/// images outright; tmux/screen/zellij are refused by `Caps.resolve_image_protocol`.
+pub fn detect_image_display(caps: terminal.Caps) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("WRIT_IMAGE_PROTOCOL") is .Some(v) {
+        let low: str = std.text.ascii_lower_str(v)
+        if low == "none" || low == "0" || low == "off" || low == "blocks" || low == "text" {
+            return false
+        }
+    }
+    let c: terminal.Caps = caps
+    let kitty_env: bool = std.sys.Env.var("KITTY_WINDOW_ID") is .Some(_)
+        || std.sys.Env.var("GHOSTTY_RESOURCES_DIR") is .Some(_)
+        || std.sys.Env.var("WEZTERM_PANE") is .Some(_)
+    let kind_kitty: bool = c.kind is .Kitty | .Ghostty | .Libghostty | .WezTerm
+    if kitty_env || kind_kitty {
+        c.kitty_graphics = true
+    }
+    if std.sys.Env.var("WRIT_IMAGE_PROTOCOL") is .Some(v) {
+        if std.text.ascii_lower_str(v) == "kitty" {
+            c.image_protocol = terminal.ImageProtocol.Kitty
+            c.kitty_graphics = true
+        }
+    }
+    let protocol: terminal.ImageProtocol = terminal.Caps.resolve_image_protocol(c)
+    protocol is .Kitty && c.color is std.sys.ColorDepth.Truecolor
+}
+
+/// 24-bit Kitty image id derived from the attachment digest (never zero).
+pub fn image_id(ref: writ.core.ImageRef) -> u32 {
+    if ref.id.len() < 6u64 { return 1u32 }
+    let id = 0u64
+    for i in 0..6u64 {
+        let b: u8 = ref.id.byte(i)
+        let nibble: u8 = match std.enc.hex_nibble(b) {
+            .Some(v) => v,
+            .None => 0u8,
+        }
+        id = id * 16u64 + nibble.to_u64()
+    }
+    if id == 0u64 { 1u32 } else { id.to_u32() }
+}
+
+/// Foreground color carrying the image id (`R = id >> 16`, `G = id >> 8`, `B = id`).
+pub fn image_color(id: u32) -> ui.tokens.PackedColor {
+    let v: u32 = id
+    ui.tokens.PackedColor.rgb(((v >> 16u32) & 255u32).to_u8(), ((v >> 8u32) & 255u32).to_u8(), (v & 255u32).to_u8())
+}
+
+/// Column/row grid for an image inside `avail_cols` transcript cells. Images keep their natural
+/// cell size when small, shrink to the transcript width when wide, and never exceed `MAX_IMAGE_ROWS`.
+pub fn image_grid(width_px: u64, height_px: u64, avail_cols: u64) -> (u64, u64) {
+    let avail: u64 = if avail_cols < MIN_IMAGE_COLS { MIN_IMAGE_COLS } else if avail_cols > MAX_IMAGE_COLS { MAX_IMAGE_COLS } else { avail_cols }
+    let w: u64 = if width_px < 1u64 { 1u64 } else { width_px }
+    let h: u64 = if height_px < 1u64 { 1u64 } else { height_px }
+    let cols: u64 = (w + CELL_W_PX - 1u64) / CELL_W_PX
+    if cols < MIN_IMAGE_COLS { cols = MIN_IMAGE_COLS }
+    if cols > avail { cols = avail }
+    let rows: u64 = (cols * h * CELL_W_PX + w * CELL_H_PX - 1u64) / (w * CELL_H_PX)
+    if rows < 1u64 { rows = 1u64 }
+    if rows > MAX_IMAGE_ROWS {
+        rows = MAX_IMAGE_ROWS
+        cols = (rows * w * CELL_H_PX) / (h * CELL_W_PX)
+        if cols < MIN_IMAGE_COLS { cols = MIN_IMAGE_COLS }
+        if cols > avail { cols = avail }
+    }
+    (cols, rows)
+}
+
+/// One transcript row of placeholder cells for image `id` at `row` of `cols` columns.
+pub fn placeholder_row(id: u32, row: u64, cols: u64) -> str {
+    let _ = id
+    let out: str = ""
+    let placeholder: str = std.text.from_scalar(ui.tokens.KITTY_PLACEHOLDER)
+    let row_d: str = std.text.from_scalar(kitty_diacritic(row))
+    for c in 0..cols {
+        out.push(placeholder)
+        out.push(row_d)
+        out.push(std.text.from_scalar(kitty_diacritic(c)))
+    }
+    out
+}
+
+/// Kitty graphics transmission for a virtual placement referenced by Unicode placeholder cells.
+/// `U=1` stores the image without displaying it; `c`/`r` fix the cell grid the placeholders
+/// address; `q=2` silences replies. The base64 payload is chunked at `KITTY_CHUNK_CHARS`.
+pub fn kitty_transmit(id: u32, png: [u8], cols: u64, rows: u64) -> str {
+    let b64: str = std.enc.base64_str(png, std.enc.Base64.Standard)
+    let out: str = ""
+    let at = 0u64
+    let first = true
+    if b64.len() == 0u64 { return out }
+    while at < b64.len() {
+        let end: u64 = if at + KITTY_CHUNK_CHARS < b64.len() { at + KITTY_CHUNK_CHARS } else { b64.len() }
+        let chunk: str = b64[at..end].clone()
+        let last: bool = end >= b64.len()
+        let more: str = if last { "0" } else { "1" }
+        if first {
+            out.push("\x1b_Ga=T,f=100,U=1,q=2,c=${cols},r=${rows},i=${id},m=${more};")
+            first = false
+        } else {
+            out.push("\x1b_Gm=${more};")
+        }
+        out.push(chunk)
+        out.push("\x1b\\")
+        at = end
+    }
+    out
+}
+
+/// Delete every transmitted image and its placements (used when the transcript clears the screen).
+pub fn kitty_clear_all() -> str {
+    "\x1b_Ga=d,d=A,q=2\x1b\\"
+}
+
+/// Text under/inside a transcript image: a compact caption when the image itself is shown, a
+/// `[Image: ...]` line when the terminal can only show text.
+pub fn image_caption(img: writ.core.ImageRef, shown: bool) -> str {
+    let name: str = if img.name.len() > 0u64 { img.name.clone() } else { img.digest_prefix() }
+    if shown {
+        "${name} · ${img.media_type} · ${img.width}x${img.height} px · ${img.bytes} bytes"
+    } else {
+        "[Image: ${name} [${img.media_type}] ${img.width}x${img.height}]"
+    }
+}
+
+/// Grid recorded for a transmitted image, if it was sent in this session.
+pub fn shown_image(s: State, id: str) -> Option<ShownImage> {
+    for img in s.shown_images {
+        if img.id == id { return Option.Some(img.clone()) }
+    }
+    Option.None
+}
+
+pub fn image_unavailable(s: State, id: str) -> bool {
+    s.image_skipped.contains(id.clone())
+}
+
+/// Transmits every entry image the terminal has not seen yet and records its placeholder grid.
+/// Runs before a frame is encoded, so the transmission lands ahead of the cells that show it.
+pub fn prepare_images(mut s: State) -> () needs { writ.core.Attachments, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if !s.image_display { return }
+    let avail: u64 = if s.transcript_content_w > 0u64 { s.transcript_content_w } else { MAX_IMAGE_COLS }
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        for k in 0..e.images.len() {
+            let img: writ.core.ImageRef = e.images[k].clone()
+            let id: str = img.id.clone()
+            if shown_image(s, id) is .Some(_) { continue }
+            if s.image_skipped.contains(id.clone()) { continue }
+            let png: Option<Vec<u8>> = writ.attachment.png_bytes_for_kitty(s.attachments_root, img)
+            match png {
+                .None => {
+                    s.image_skipped.push(id)
+                },
+                .Some(bytes) => {
+                    let (cols, rows) = image_grid(img.width, img.height, avail)
+                    let seq: str = kitty_transmit(image_id(img), bytes.view_of(), cols, rows)
+                    let ok = true
+                    try {
+                        std.sys.Stdio.write_out(seq)?
+                    } catch {
+                        std.sys.IoError { .. } => ok = false,
+                    }
+                    if ok {
+                        s.shown_images.push(ShownImage { id, cols, rows })
+                    } else {
+                        s.image_skipped.push(id)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Rows a transcript image adds to both the view and the plain-text projection: the placeholder
+/// grid plus one caption row when it is shown, one caption row otherwise.
+pub fn image_block_rows(s: State, img: writ.core.ImageRef) -> u64 {
+    match shown_image(s, img.id) {
+        .Some(shown) => shown.rows + 1u64,
+        .None => 1u64,
+    }
+}

@@ -122,10 +122,10 @@ test "built-in effort profiles, custom rules and clamping are model specific" {
 
 test "off omits reasoning_effort from the wire request" {
     let request = writ.core.ModelRequest { system: "s", messages: [], tools: [] }
-    let off_body = std.json.encode(build_api_request("unknown/model", "off", 1024u64, false, request, ""))
+    let off_body = std.json.encode(build_api_request("unknown/model", "off", 1024u64, false, request, "", []))
     assert off_body.contains("\"model\":\"unknown/model\"")
     assert !off_body.contains("reasoning_effort")
-    let high_body = std.json.encode(build_api_request("unknown/model", "high", 1024u64, false, request, ""))
+    let high_body = std.json.encode(build_api_request("unknown/model", "high", 1024u64, false, request, "", []))
     assert high_body.contains("\"reasoning_effort\":\"high\"")
 }
 
@@ -468,5 +468,130 @@ test "model conformance proves every reachable selection edge" {
             assert edges > 0u64
         },
         _ => assert false,
+    }
+}
+
+// --- image attachments and declared model modalities --------------------------------------
+
+priv fn png_ref(id: str) -> writ.core.ImageRef {
+    writ.core.ImageRef { id: id.clone(), media_type: "image/png", bytes: 33u64, width: 800u64, height: 600u64, name: "shot.png" }
+}
+
+priv layer FixedAttachments: writ.core.Attachments {
+    fn save_image(bytes: Vec<u8>, name: str) -> writ.core.ImageRef fails { writ.core.AttachmentError } {
+        let _ = bytes
+        let _ = name
+        fail writ.core.AttachmentError { kind: .Unavailable, message: "read-only test store" }
+    }
+
+    fn image_bytes(ref: writ.core.ImageRef) -> Vec<u8> fails { writ.core.AttachmentError } {
+        if ref.id == "good" { return [1u8, 2u8, 3u8].to_vec() }
+        fail writ.core.AttachmentError { kind: .NotFound, message: "missing object" }
+    }
+}
+
+test "stored images resolve to data URLs, or placeholders for text-only models and failures" {
+    provide { FixedAttachments } {
+        let msgs: Vec<writ.core.Message> = [writ.core.Message {
+            role: .User,
+            content: "look",
+            images: [png_ref("good"), png_ref("bad")],
+        }].to_vec()
+        let allowed: Vec<Vec<str>> = resolve_request_images(msgs, "vision/model", true)
+        assert allowed.len() == 1u64
+        // base64 of [1, 2, 3] is "AQID".
+        assert allowed[0][0] == "data:image/png;base64,AQID"
+        assert allowed[0][1].contains("could not be loaded from the attachment store")
+        assert allowed[0][1].contains("bad")
+
+        let refused: Vec<Vec<str>> = resolve_request_images(msgs, "text/model", false)
+        assert refused[0][0] == "[image omitted: model text/model does not accept images; attachment good]"
+    }
+}
+
+test "images become content parts and tool-result images ride the next user message" {
+    let img = png_ref("good")
+    let req = writ.core.ModelRequest {
+        system: "sys",
+        messages: [
+            writ.core.Message { role: .User, content: "look at this", images: [img.clone()] },
+            writ.core.Message { role: .Assistant, content: "", tool_calls: [writ.core.ToolCall { id: "c1", name: "read_image", arguments: "{}" }] },
+            writ.core.Message { role: .Tool, content: "<path>a.png</path>", tool_call_id: "c1", name: "read_image", images: [img.clone()] },
+            writ.core.Message { role: .Tool, content: "<path>b.png</path>", tool_call_id: "c2", name: "read_image", images: [img.clone()] },
+            writ.core.Message { role: .User, content: "thanks" },
+        ],
+        tools: [],
+    }
+    let resolved: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    resolved.push(["data:image/png;base64,AQID"].to_vec())
+    resolved.push(Vec.new<str>())
+    resolved.push(["data:image/png;base64,AQID"].to_vec())
+    resolved.push(["[image omitted: model vision/model does not accept images; attachment good]"].to_vec())
+    resolved.push(Vec.new<str>())
+    let body: str = std.json.encode(build_api_request("vision/model", "off", 1024u64, false, req, "", resolved))
+
+    // A user message with images becomes a text + image_url part array.
+    assert body.contains(r#""role":"user","content":[{"type":"text","text":"look at this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]"#)
+    // Plain messages keep the string form, and an assistant with only tool calls omits content.
+    assert body.contains(r#""role":"user","content":"thanks""#)
+    assert body.contains(r#""role":"system","content":"sys""#)
+    // Tool messages stay text-only; omitted images are noted in the tool text; the loaded image
+    // follows as one user message after the run of tool results.
+    assert body.contains(r#""role":"tool","content":"<path>a.png</path>""#)
+    assert body.contains(r#""role":"tool","content":"<path>b.png</path>\n[image omitted: model vision/model does not accept images; attachment good]""#)
+    assert body.contains(r#""content":[{"type":"text","text":"Attached image(s) from tool result:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]"#)
+
+    // A text-only model gets the placeholder inside the user message, never an image part.
+    let refused_req = writ.core.ModelRequest {
+        system: "sys",
+        messages: [writ.core.Message { role: .User, content: "look", images: [img] }],
+        tools: [],
+    }
+    let denied: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    denied.push(["[image omitted: model text/model does not accept images; attachment good]"].to_vec())
+    let denied_body: str = std.json.encode(build_api_request("text/model", "off", 1024u64, false, refused_req, "", denied))
+    assert denied_body.contains(r#""content":[{"type":"text","text":"look"},{"type":"text","text":"[image omitted: model text/model does not accept images; attachment good]"}]"#)
+    assert !denied_body.contains("image_url")
+}
+
+test "the model catalog records declared input modalities and the engine exposes the active model's" {
+    let cfg = OpenAiConfig { api_key: "k", base_url: "https://gw.test/v1", model: "vision/m", provider_id: "vercel" }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let payload = r#"{"data":[{"id":"vision/m","type":"language","tags":["tool-use"],"modalities":{"input":["text","image"],"output":["text"]}},{"id":"text/m","type":"language","tags":["tool-use"],"modalities":{"input":["text"],"output":["text"]}},{"id":"plain/m","type":"language","tags":["tool-use"]}]}"#
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
+        let got: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg)
+        assert got.len() == 3u64
+        assert got[0].input_modalities == ["text", "image"].to_vec()
+        assert got[1].input_modalities == ["text"].to_vec()
+        assert got[2].input_modalities.len() == 0u64
+
+        let engine: Engine = engine_new(cfg.clone())
+        // Unknown until the catalog is known: an empty list never means text-only.
+        assert input_modalities(engine).len() == 0u64
+        let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
+            for c in got { list.push(c.clone()) }
+        })
+        assert input_modalities(engine) == ["text", "image"].to_vec()
+        assert !writ.core.modalities_refuse_images(input_modalities(engine))
+        let _ = select_model(engine, "text/m")
+        assert input_modalities(engine) == ["text"].to_vec()
+        assert writ.core.modalities_refuse_images(input_modalities(engine))
+        release_engine(move engine)
+    }
+}
+
+test "the cached catalog preserves declared modalities across disk round-trips" {
+    let cfg = OpenAiConfig { api_key: "k", base_url: "https://gw.test/v1", model: "vision/m", provider_id: "vercel", cache_path: "/cache/models.json" }
+    provide { std.sys.MemFs } {
+        let choices: Vec<writ.core.ModelChoice> = [
+            writ.core.ModelChoice { provider: "vercel", model: "vision/m", label: "Vision", input_modalities: ["text", "image"] },
+            writ.core.ModelChoice { provider: "vercel", model: "text/m", label: "Text", input_modalities: ["text"] },
+        ]
+        write_disk_models(cfg, choices, 123u64)
+        let (back, stamp) = read_disk_models(cfg)
+        assert stamp == 123u64
+        assert back.len() == 2u64
+        assert back[0].input_modalities == ["text", "image"].to_vec()
+        assert back[1].input_modalities == ["text"].to_vec()
     }
 }

@@ -27,7 +27,7 @@ pub enum Job {
 pub enum UiMsg {
     Delta { text: str },
     ToolStart { id: str, name: str, arguments: str },
-    ToolEnd { id: str, content: str, is_error: bool },
+    ToolEnd { id: str, content: str, is_error: bool, images: Vec<writ.core.ImageRef> = [] },
     Done { text: str },
     /// A retryable failure is being retried after `delay_ms` (clears partial streamed output).
     Retrying { attempt: u64, max_retries: u64, delay_ms: u64, message: str },
@@ -91,6 +91,9 @@ pub struct Entry {
     pub msg_index: i64 = -1i64,
     /// Per-tool-card override: -1 follow global Ctrl+E, 0 collapsed, 1 expanded.
     pub expand_override: i8 = -1i8,
+    /// Image attachments this entry carries (user/tool messages with images): drawn in the
+    /// transcript when the terminal can show images, else as a caption line.
+    pub images: Vec<writ.core.ImageRef> = [],
 }
 
 @derive(Copy, std.Eq)
@@ -230,6 +233,14 @@ pub struct State {
     pub activity_progress_on: bool = false,
     pub activity_progress_keepalive_ns: u64 = 0u64,
     pub activity_enabled: bool = true,
+    /// Kitty graphics display is available and not disabled by `WRIT_IMAGE_PROTOCOL`.
+    pub image_display: bool = false,
+    /// Attachment store root used to resolve stored bytes for on-screen display.
+    pub attachments_root: str = "",
+    /// Images transmitted to the terminal with the placeholder grid each one occupies.
+    pub shown_images: Vec<writ.tui.ShownImage> = [],
+    /// Image ids that stay text-only (no converter, unreadable bytes, or a failed write).
+    pub image_skipped: Vec<str> = [],
 }
 
 @derive(Copy, std.Eq)
@@ -480,6 +491,44 @@ fn draw_assistant_text(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, table_w
     }
 }
 
+/// Draws the images an entry carries: Kitty placeholder rows plus a caption when the image was
+/// transmitted, else the one-line text fallback. Row counts match `push_image_text_lines`.
+fn draw_entry_images(mut v: tui.View<UiMsg>, s: State, e: Entry, th: tui.Theme) {
+    let avail: u64 = if s.transcript_content_w > 0u64 { s.transcript_content_w } else { 1u64 }
+    for img in e.images {
+        match shown_image(s, img.id) {
+            .Some(shown) => {
+                let cols: u64 = if shown.cols < avail { shown.cols } else { avail }
+                let id: u32 = image_id(img)
+                let fg: ui.tokens.PackedColor = image_color(id)
+                for r in 0..shown.rows {
+                    v.text(placeholder_row(id, r, cols), foreground: fg)
+                }
+                let cap: str = fit_line(image_caption(img, true), avail, s.transcript_wm)
+                v.text_untrusted(cap, .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+            },
+            .None => {
+                let cap: str = fit_line(image_caption(img, false), avail, s.transcript_wm)
+                v.text_untrusted(cap, .{ width: .Fill, foreground: th.quiet.foreground, dim: true })
+            },
+        }
+    }
+}
+
+/// Plain-text projection of an entry's image block (selection/copy and scroll geometry): one
+/// caption row plus `rows` blank rows when the placeholder grid is shown, else one caption row.
+priv fn push_image_text_lines(mut out: Vec<str>, s: State, img: writ.core.ImageRef, w: u64, method: ui.tokens.WidthMethod) {
+    match shown_image(s, img.id) {
+        .Some(shown) => {
+            for _r in 0..shown.rows {
+                out.push("  ")
+            }
+            out.push("  ${fit_line(image_caption(img, true), w, method)}")
+        },
+        .None => out.push("  ${fit_line(image_caption(img, false), w, method)}"),
+    }
+}
+
 fn draw_tool_body(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, expanded: bool, lang: str, entry_index: u64) {
     let lines: Vec<str> = text.lines()
     let total: u64 = lines.len()
@@ -596,6 +645,9 @@ priv fn build_transcript_lines(s: State, content_w: u64, method: ui.tokens.Width
             }
             out.push("")
             push_wrapped_prefixed(mut out, "› ${e.text}", w, method)
+            for img in e.images {
+                push_image_text_lines(mut out, s, img, w, method)
+            }
             out.push("")
         } else if e.who == "tool" {
             let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
@@ -618,6 +670,9 @@ priv fn build_transcript_lines(s: State, content_w: u64, method: ui.tokens.Width
                 out.push("  ${fit_line(tf1(s.lang, "tool.more", hidden_txt), w, method)}")
             } else if expanded && total > 8u64 {
                 out.push("  ${fit_line(tr(s.lang, "tool.collapse"), w, method)}")
+            }
+            for img in e.images {
+                push_image_text_lines(mut out, s, img, w, method)
             }
             out.push("")
         } else if e.who == "error" {
@@ -1126,6 +1181,9 @@ fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
             if e.who == "you" {
                 v.col_keyed("entry-$i", width: .Fill, background: eth.selected, padding: .xy(2, 1)) { v =>
                     v.text_untrusted("› ${e.text}", .{ wrap: true, width: .Fill, foreground: eth.text.foreground })
+                    if e.images.len() > 0u64 {
+                        draw_entry_images(mut v, s, e, eth)
+                    }
                 }
             } else if e.who == "tool" {
                 let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
@@ -1136,6 +1194,9 @@ fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
                     v.text_untrusted(head, .{ width: .Fill, foreground: marker_fg, bold: true, wrap: true })
                     if e.text.len() > 0u64 {
                         draw_tool_body(mut v, e.text, eth, entry_tools_expanded(s, e), s.lang, i)
+                    }
+                    if e.images.len() > 0u64 {
+                        draw_entry_images(mut v, s, e, eth)
                     }
                 }
             } else if e.who == "error" {
@@ -1188,7 +1249,7 @@ fn tool_title(name: str, arguments: str) -> str {
             return cmd
         }
     }
-    if name == "read" || name == "edit" || name == "write" {
+    if name == "read" || name == "read_image" || name == "edit" || name == "write" {
         if args.path.len() > 0u64 {
             return "${name} ${args.path}"
         }
@@ -1207,7 +1268,7 @@ fn entries_from_messages(msgs: Vec<writ.core.Message>) -> Vec<Entry> {
         let msg = msgs[idx]
         let midx: i64 = idx.to_i64()
         match msg.role {
-            .User => entries.push(Entry { who: "you", text: msg.content.clone(), msg_index: midx }),
+            .User => entries.push(Entry { who: "you", text: msg.content.clone(), msg_index: midx, images: msg.images.clone() }),
             .Assistant => {
                 if msg.tool_calls.len() > 0u64 {
                     for tc in msg.tool_calls {
@@ -1236,11 +1297,12 @@ fn entries_from_messages(msgs: Vec<writ.core.Message>) -> Vec<Entry> {
                     who: "tool",
                     id: msg.tool_call_id.clone(),
                     title: tool_title(name, args),
-                    text: msg.content.clone(),
+                    text: if msg.images.len() > 0u64 { "" } else { msg.content.clone() },
                     running: false,
                     is_error: false,
                     effort: msg.effort.clone(),
                     msg_index: midx,
+                    images: msg.images.clone(),
                 })
             },
             .System => (),
@@ -2992,8 +3054,9 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.status = tf1(s.lang, "status.running", name)
             .Redraw
         },
-        .ToolEnd { id, content, is_error } => {
-            let body: str = clip_text(content, 3000u64)
+        .ToolEnd { id, content, is_error, images } => {
+            // A tool result that carries images shows them instead of the text envelope.
+            let body: str = if images.len() > 0u64 { "" } else { clip_text(content, 3000u64) }
             let found = false
             let n: u64 = s.entries.len()
             for i in 0..n {
@@ -3001,11 +3064,12 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                     s.entries[i].text = body.clone()
                     s.entries[i].running = false
                     s.entries[i].is_error = is_error
+                    s.entries[i].images = images.clone()
                     found = true
                 }
             }
             if !found {
-                s.entries.push(Entry { who: "tool", id, title: "tool", text: body, running: false, is_error, effort: s.turn_effort.clone() })
+                s.entries.push(Entry { who: "tool", id, title: "tool", text: body, running: false, is_error, effort: s.turn_effort.clone(), images: images.clone() })
             }
             s.status = tr(s.lang, "status.thinking")
             s.busy = true
@@ -3364,6 +3428,7 @@ pub struct Startup {
     pub jobs_dir: str,
     pub mcp_path: str,
     pub codemode_allow: str = "",
+    pub attachments_root: str = "",
 }
 
 fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
@@ -3405,11 +3470,14 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Process,
+    std.sys.Fs,
+    writ.core.Attachments,
 } {
     // Register trusted plugin manifests and validate the composition profile.
     let host = writ.core.PluginHost {}
     let registered: bool = try {
         host.register(writ.core.core_manifest(), "core")?
+        host.register(writ.attachment.manifest(), "attachment")?
         host.register(writ.session.manifest(), "session")?
         host.register(writ.opencode.manifest(), "opencode")?
         host.register(writ.vercel.manifest(), "vercel")?
@@ -3452,7 +3520,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     writ.core.AgentLoop.set_max_steps(env_max_steps)
 
     let config = tui.RunConfig { title: activity_title(cwd), tick_ms: 0u64 }
-    let rt = tui.Runtime.new<UiMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let attachments_root: str = writ.attachment.default_root()
+    let term_caps: terminal.Caps = terminal.caps_from_env()
+    let image_display: bool = detect_image_display(term_caps)
+    let rt = tui.Runtime.new<UiMsg>(80, 24, ui.tokens.Theme.Dark, term_caps, config)
     let wake = terminal.WakeChannel.open()
     let inbox = std.sync.Channel<UiMsg>.new(64u64)
     // The UI event loop produces both the job commands and the approval decisions, so neither
@@ -3492,6 +3563,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         input: tui.TextInputState.multiline(),
         defer_submit: true,
         activity_enabled,
+        image_display,
+        attachments_root,
     }
     state.entries = entries_from_messages(writ.core.SessionStore.messages())
     state.tokens = writ.core.AgentLoop.usage_tokens()
@@ -3713,7 +3786,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                             message: message.clone(),
                                         },
                                         .ToolStart { id, name, arguments } => UiMsg.ToolStart { id: id.clone(), name: name.clone(), arguments: arguments.clone() },
-                                        .ToolEnd { id, name: _, content, is_error } => UiMsg.ToolEnd { id: id.clone(), content: content.clone(), is_error },
+                                        .ToolEnd { id, name: _, content, is_error, images } => UiMsg.ToolEnd { id: id.clone(), content: content.clone(), is_error, images: images.clone() },
                                     }
                                     let _ = ui_sink.send(msg)
                                     let _ = waker.wake()
@@ -3831,6 +3904,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 flush_pending_submit(mut s, job_sink)
                 flush_pending_retry(mut s, job_sink)
                 flush_pending_rewind(mut s, job_sink)
+                prepare_images(mut s)
                 draw(mut s, mut v)
                 publish_activity(mut s)
             },
@@ -3983,6 +4057,7 @@ pub fn main() -> u8 {
             let host = writ.core.PluginHost {}
             let built: bool = try {
                 host.register(writ.core.core_manifest(), "core")?
+                host.register(writ.attachment.manifest(), "attachment")?
                 host.register(writ.session.manifest(), "session")?
                 host.register(writ.opencode.manifest(), "opencode")?
                 host.register(writ.vercel.manifest(), "vercel")?
@@ -4014,7 +4089,7 @@ pub fn main() -> u8 {
             return if ok { 0 } else { 1 }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_COMPACT_TOKENS, WRIT_CONTEXT_WINDOW,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true
@@ -4051,7 +4126,7 @@ pub fn main() -> u8 {
         } else {
             Option.None
         }
-        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "" }
+        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root() }
     }
     let profile = startup.profile
     let cwd = startup.cwd
@@ -4076,6 +4151,7 @@ pub fn main() -> u8 {
     let enable_mcp: bool = profile.has_plugin("writ.mcp")
     let enable_codemode: bool = profile.has_plugin("writ.codemode")
     let codemode_allow: str = startup.codemode_allow.clone()
+    let attachments_root: str = startup.attachments_root.clone()
 
     if (want_opencode || want_vercel) && use_builtin {
         let routes = build_provider_routes(want_opencode, want_vercel, startup.config, startup.vercel_config)
@@ -4092,7 +4168,9 @@ pub fn main() -> u8 {
             std.os.Libc,
             std.os.ExitCleanup,
             writ.openai.MultiOpenAiModel(move routes),
+            writ.attachment.LocalAttachments(attachments_root.clone()),
             writ.tools.BuiltinTools(cwd.clone()),
+            writ.tools.ImageReadTools(cwd.clone()),
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
             writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
@@ -4121,6 +4199,7 @@ pub fn main() -> u8 {
             std.os.Libc,
             std.os.ExitCleanup,
             writ.openai.MultiOpenAiModel(move routes),
+            writ.attachment.LocalAttachments(attachments_root.clone()),
             writ.core.NoTools,
             writ.core.NoJobs,
             writ.session.FileSession(session_cfg),
@@ -4142,7 +4221,9 @@ pub fn main() -> u8 {
             terminal.TermWakeSys,
             std.tasks.Tasks = std.tasks.PoolTasks,
             writ.core.EchoModel,
+            writ.attachment.LocalAttachments(attachments_root.clone()),
             writ.tools.BuiltinTools(cwd.clone()),
+            writ.tools.ImageReadTools(cwd.clone()),
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
             writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
@@ -4167,6 +4248,7 @@ pub fn main() -> u8 {
             std.tasks.Tasks = std.tasks.PoolTasks,
             writ.core.EchoModel,
             writ.core.NoTools,
+            writ.core.NoAttachments,
             writ.core.NoJobs,
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,

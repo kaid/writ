@@ -41,7 +41,7 @@ priv fn multi_routes() -> Vec<ProviderRoute> {
 
 test "multi provider activates all routes and switches provider/model independently" {
     let routes = multi_routes()
-    provide { std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+    provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
         assert writ.core.ModelSwitch.providers() == ["opencode", "vercel"]
         assert writ.core.ModelSwitch.current_provider() == "opencode"
         assert writ.core.ModelSwitch.current_model() == "oc-model"
@@ -92,7 +92,7 @@ test "multi provider activates all routes and switches provider/model independen
 
 test "multi provider aggregates choices and routes complete/stream to the active engine" {
     let routes = multi_routes()
-    provide { std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+    provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
         let oc_payload = r#"{"object":"list","data":[{"id":"oc-model","name":"OC Model","type":"chat"},{"id":"oc-2","name":"OC Two","type":"chat"}]}"#
         let vx_payload = r#"{"object":"list","data":[{"id":"vx-group/vx-model","name":"VX Model","type":"language","tags":["tool-use"]},{"id":"vx-group/vx-2","name":"VX Two","type":"language","tags":["tool-use"]}]}"#
         http.ClientStubCtrl.on_get("/oc/v1/models", 200u16, oc_payload)
@@ -136,7 +136,7 @@ test "multi provider aggregates choices and routes complete/stream to the active
 
 test "multi provider scopes reasoning replay to the same provider route" {
     let routes = multi_routes()
-    provide { std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+    provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
         http.ClientStubCtrl.on_post("/oc/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"oc-ok"},"finish_reason":"stop"}]}"#)
         http.ClientStubCtrl.on_post("/vx/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"vx-ok"},"finish_reason":"stop"}]}"#)
         let req = writ.core.ModelRequest {
@@ -187,7 +187,7 @@ test "multi provider scopes reasoning replay to the same provider route" {
 
 test "multi provider accepts the vercel-ai-gateway alias" {
     let routes = multi_routes()
-    provide { std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+    provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
         // Provider-qualified selection accepts the documented `vercel-ai-gateway` alias.
         assert writ.core.ModelSwitch.select("vercel-ai-gateway/vx-group/vx-model low")
         assert writ.core.ModelSwitch.current_provider() == "vercel"

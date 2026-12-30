@@ -34,3 +34,23 @@ effort, catalog cache, context-window and output-reserve state.
   `/provider` or `/model` to another route drops the old route's reasoning replay (the text stays
   in session history and the TUI thinking block); messages with no provider stamp are never
   replayed.
+
+## Images and model capabilities
+
+- **Message encoding**: a message with `images` becomes an OpenAI content-part array
+  (`{"type":"text"}`, then one `{"type":"image_url","image_url":{"url":"data:<mime>;base64,…"}}`
+  per stored image); text-only messages keep the plain string form, and an assistant message with
+  only tool calls omits `content`. `writ.openai.resolve_request_images(messages, model, allow)`
+  asks `writ.core.Attachments` for the bytes (data URL) or produces the placeholder text.
+- **Tool results with images**: chat-completions `role:"tool"` is text-only, so those images are
+  sent as one follow-up `role:"user"` message (`Attached image(s) from tool result:` + image
+  parts) after the run of tool messages, as pi does. Images that are omitted from a tool result
+  are noted inside its text.
+- **Text-only routes**: when the active model declared modalities without `"image"`, images are
+  replaced by `[image omitted: model <id> does not accept images; attachment <digest>]`, so a
+  session keeps working after `/model` switches to a text-only model.
+- **Model modalities**: `/models` entries are parsed for `modalities.input` (Vercel AI Gateway
+  publishes it); `ModelChoice.input_modalities` carries the list, `writ.openai` persists it in
+  the disk catalog, and `ModelSwitch.input_modalities()` reports the active model's list. An
+  empty list means the provider did not declare modalities: requests are attempted rather than
+  refused.

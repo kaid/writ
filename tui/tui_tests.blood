@@ -9,14 +9,15 @@ test "tui manifest parses, validates and declares its core requirement" {
     assert m.trusted
     assert m.provides[0] == "frontend.tui"
     assert m.needs_plugins[0] == "writ.core"
-    assert m.needs_plugins[1] == "writ.session"
-    assert m.needs_plugins[2] == "writ.opencode"
-    assert m.needs_plugins[3] == "writ.vercel"
-    assert m.needs_plugins[4] == "writ.tools"
-    assert m.needs_plugins[5] == "writ.background"
-    assert m.needs_plugins[6] == "writ.subagent"
-    assert m.needs_plugins[7] == "writ.mcp"
-    assert m.needs_plugins[8] == "writ.codemode"
+    assert m.needs_plugins[1] == "writ.attachment"
+    assert m.needs_plugins[2] == "writ.session"
+    assert m.needs_plugins[3] == "writ.opencode"
+    assert m.needs_plugins[4] == "writ.vercel"
+    assert m.needs_plugins[5] == "writ.tools"
+    assert m.needs_plugins[6] == "writ.background"
+    assert m.needs_plugins[7] == "writ.subagent"
+    assert m.needs_plugins[8] == "writ.mcp"
+    assert m.needs_plugins[9] == "writ.codemode"
     let from_const = writ.core.Manifest.parse(MANIFEST_JSON)?
     assert from_const.id == m.id
     assert from_const.description == m.description
@@ -25,6 +26,7 @@ test "tui manifest parses, validates and declares its core requirement" {
 test "plugin host composes core, session, provider, tools and the tui plugin" {
     let host = writ.core.PluginHost {}
     host.register(writ.core.core_manifest(), "core")?
+    host.register(writ.attachment.manifest(), "attachment")?
     host.register(writ.session.manifest(), "session")?
     host.register(writ.opencode.manifest(), "opencode")?
     host.register(writ.vercel.manifest(), "vercel")?
@@ -34,18 +36,19 @@ test "plugin host composes core, session, provider, tools and the tui plugin" {
     host.register(writ.mcp.manifest(), "mcp")?
     host.register(writ.codemode.manifest(), "codemode")?
     host.register(manifest(), "tui")?
-    assert host.len() == 10u64
+    assert host.len() == 11u64
     let ids = host.ids()
     assert ids[0] == "writ.core"
-    assert ids[1] == "writ.session"
-    assert ids[2] == "writ.opencode"
-    assert ids[3] == "writ.vercel"
-    assert ids[4] == "writ.tools"
-    assert ids[5] == "writ.background"
-    assert ids[6] == "writ.subagent"
-    assert ids[7] == "writ.mcp"
-    assert ids[8] == "writ.codemode"
-    assert ids[9] == "writ.tui"
+    assert ids[1] == "writ.attachment"
+    assert ids[2] == "writ.session"
+    assert ids[3] == "writ.opencode"
+    assert ids[4] == "writ.vercel"
+    assert ids[5] == "writ.tools"
+    assert ids[6] == "writ.background"
+    assert ids[7] == "writ.subagent"
+    assert ids[8] == "writ.mcp"
+    assert ids[9] == "writ.codemode"
+    assert ids[10] == "writ.tui"
     assert host.find("writ.core") is .Some(_)
 }
 

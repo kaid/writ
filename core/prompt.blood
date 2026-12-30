@@ -29,7 +29,9 @@ pub layer MinimalPrompt: Prompt {
                     section.push("\n- bash: each call runs in a fresh shell in ${input.cwd} (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.")
                     section.push("\n- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.")
                 } else if t.name == "read" {
-                    section.push("\n- read: view a text file (offset/limit for long ones).")
+                    section.push("\n- read: view a text file (offset/limit for long ones); it is text only, images go through read_image.")
+                } else if t.name == "read_image" {
+                    section.push("\n- read_image: view a PNG/JPEG/GIF/WebP image file; the image itself is attached to the conversation and the tool result names its path, format and pixel size. Do not install image libraries or build thumbnails to inspect an image.")
                 } else if t.name == "edit" {
                     section.push("\n- edit: exact-text replacements in one file; put several changes to a file in one call.")
                 } else if t.name == "write" {

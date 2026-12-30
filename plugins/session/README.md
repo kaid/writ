@@ -11,7 +11,8 @@ deleted. The session file lives under `~/.writ/sessions/<id>.jsonl` by default; 
 overrides the directory.
 
 - Every log record is a `SessionEvent` with monotonic `seq` and `kind`: `meta` (v2 header),
-  `message` (verbatim `Message`), `compaction` (`CompactionCheckpoint` with `shadowFromSeq`,
+  `message` (verbatim `Message`, including any `images` references — metadata only, never image
+  bytes; old records without the field decode with an empty list), `compaction` (`CompactionCheckpoint` with `shadowFromSeq`,
   `shadowThroughSeq`, `summary`, cumulative `readFiles`/`modifiedFiles`, `keptFromSeq`, optional
   `anchorSeq`, `strategy`, `tokensBefore`, `tokensAfter`, message counts), or `shadow`
   (`fromSeq`/`throughSeq`/`reason`).

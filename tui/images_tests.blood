@@ -1,0 +1,139 @@
+namespace writ.tui
+
+priv fn sample_ref() -> writ.core.ImageRef {
+    writ.core.ImageRef {
+        id: "abcdef0123456789".repeat(4u64).clone(),
+        media_type: "image/png",
+        bytes: 1200u64,
+        width: 800u64,
+        height: 600u64,
+        name: "shot.png",
+    }
+}
+
+test "image ids and colors encode the attachment digest" {
+    let img = sample_ref()
+    // First six hex digits of the digest: 0xabcdef.
+    assert image_id(img) == 11_259_375u32
+    let col = image_color(0x123456u32)
+    assert col == ui.tokens.PackedColor.rgb(0x12u8, 0x34u8, 0x56u8)
+    // A short or all-zero id still names a usable image (Kitty reserves id 0).
+    let tiny = writ.core.ImageRef { id: "0", media_type: "image/png", width: 1u64, height: 1u64 }
+    assert image_id(tiny) == 1u32
+    let zero = writ.core.ImageRef { id: "0".repeat(64u64).clone(), media_type: "image/png", width: 1u64, height: 1u64 }
+    assert image_id(zero) == 1u32
+}
+
+test "image grids scale to the transcript width and keep the aspect ratio" {
+    // 800x600 shrinks to the 60-column cap; rows clamp at 18 and columns follow the aspect.
+    let (cols, rows) = image_grid(800u64, 600u64, 60u64)
+    assert cols == 48u64
+    assert rows == 18u64
+    // A small image keeps its natural size (ceil(width / 9) columns, at least 8).
+    let (small_c, small_r) = image_grid(100u64, 100u64, 60u64)
+    assert small_c == 12u64
+    assert small_r == 6u64
+    let (tiny_c, tiny_r) = image_grid(30u64, 30u64, 60u64)
+    assert tiny_c == 8u64
+    assert tiny_r == 4u64
+    // A narrow transcript caps the columns first.
+    let (narrow_c, _narrow_r) = image_grid(800u64, 600u64, 20u64)
+    assert narrow_c == 20u64
+}
+
+test "placeholder rows are one cell per column with row and column diacritics" {
+    let row: str = placeholder_row(7u32, 1u64, 4u64)
+    assert ui.tokens.str_width_with(row, ui.tokens.WidthMethod.Unicode) == 4u64
+    // Row 1 -> diacritic index 1 (U+030D); column 0 -> U+0305.
+    let expected_cell: str = "${std.text.from_scalar(ui.tokens.KITTY_PLACEHOLDER)}${std.text.from_scalar(0x030Du32)}${std.text.from_scalar(0x0305u32)}"
+    assert row.starts_with(expected_cell)
+    assert kitty_diacritic(0u64) == 0x0305u32
+    assert kitty_diacritic(1u64) == 0x030Du32
+    // Out-of-range indices clamp rather than panic.
+    assert kitty_diacritic(9999u64) == kitty_diacritic(128u64)
+}
+
+test "the kitty transmission is a virtual placement in 4096-char chunks" {
+    let small: [u8] = [1u8, 2u8, 3u8]
+    let seq: str = kitty_transmit(11_259_375u32, small, 4u64, 2u64)
+    assert seq.starts_with("\x1b_Ga=T,f=100,U=1,q=2,c=4,r=2,i=11259375,m=0;")
+    assert seq.ends_with("\x1b\\")
+    assert seq.contains(std.enc.base64_str(small, std.enc.Base64.Standard))
+    assert !seq.contains("\x1b_Gm=")
+
+    let big: Vec<u8> = Vec.filled<u8>(4000u64, 0u8)
+    let long_seq: str = kitty_transmit(2u32, big.view_of(), 10u64, 4u64)
+    assert long_seq.contains("m=1;")
+    assert long_seq.contains("\x1b_Gm=1;") || long_seq.contains("\x1b_Gm=0;")
+    assert long_seq.contains("\x1b_Gm=0;")
+    // Concatenated base64 still decodes to the original 4000 zero bytes.
+    let payload: str = ""
+    let parts: Vec<str> = long_seq.split("\x1b\\")
+    for p in parts {
+        if p.starts_with("\x1b_G") {
+            let semi: u64 = try {
+                p.find(";")?
+            } catch {
+                std.NotFound { .. } => 0u64,
+            }
+            if semi > 0u64 { payload.push(p[semi + 1u64..p.len()]) }
+        }
+    }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(payload).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => [],
+    }
+    assert decoded.len() == 4000u64
+}
+
+test "image display stays off for plain terminals and when disabled" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let plain = terminal.caps_for("xterm-256color", "", Option.None, Option.None)
+        assert !detect_image_display(plain)
+        let kitty = terminal.caps_for("xterm-kitty", "truecolor", Option.None, Option.Some("kitty"))
+        assert detect_image_display(kitty)
+        std.sys.Env.Test.set("WRIT_IMAGE_PROTOCOL", "none")
+        assert !detect_image_display(kitty)
+        std.sys.Env.Test.set("WRIT_IMAGE_PROTOCOL", "kitty")
+        let force = terminal.caps_for("xterm-256color", "truecolor", Option.None, Option.None)
+        assert detect_image_display(force)
+        // Truecolor is required: the image id rides the cell foreground color.
+        let mono = terminal.caps_for("xterm-kitty", "", Option.None, Option.Some("kitty"))
+        std.sys.Env.Test.set("WRIT_IMAGE_PROTOCOL", "kitty")
+        assert !detect_image_display(mono)
+    }
+}
+
+test "a transmitted image draws placeholder rows and a caption; without one it falls back to text" {
+    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    let img = sample_ref()
+    let _ = on_ui(mut state, UiMsg.ToolEnd { id: "c1", content: "<path>a.png</path>", is_error: false, images: [img] })
+    state.entries[0].title = "read_image a.png"
+
+    // No transmission: the caption line is the whole block.
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("[Image: shot.png [image/png] 800x600]")
+    let before_rows: u64 = state.transcript_content_h
+    assert state.transcript_lines.len() == before_rows
+
+    // Transmitted: two placeholder rows + the caption line, and the plain projection keeps the
+    // same row count.
+    let state2 = State { cwd: "/work", input: tui.TextInputState.single_line(), image_display: true }
+    let _ = on_ui(mut state2, UiMsg.ToolEnd { id: "c1", content: "", is_error: false, images: [sample_ref()] })
+    let shown = ShownImage { id: sample_ref().id.clone(), cols: 10u64, rows: 2u64 }
+    state2.shown_images.push(shown)
+    let app2 = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app2.draw { mut v => draw(mut state2, mut v) }
+    let cell: str = "${std.text.from_scalar(ui.tokens.KITTY_PLACEHOLDER)}${std.text.from_scalar(0x0305u32)}${std.text.from_scalar(0x0305u32)}"
+    assert app2.contains(cell)
+    assert app2.contains("shot.png · image/png · 800x600 px · 1200 bytes")
+    assert !app2.contains("[Image:")
+    // 2 placeholder rows + 1 caption = 3 rows more than the same entry without an image.
+    let plain = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    let _ = on_ui(mut plain, UiMsg.ToolEnd { id: "c1", content: "", is_error: false })
+    let app3 = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app3.draw { mut v => draw(mut plain, mut v) }
+    assert state2.transcript_content_h == plain.transcript_content_h + 3u64
+}

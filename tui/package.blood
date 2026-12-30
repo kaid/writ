@@ -12,7 +12,8 @@ Package {
         Dep { name: "writ.opencode", caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "writ.vercel", caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "writ.openai", caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "writ.tools", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "writ.attachment", caps: [.Env, .Fs, .Process, .Clock] }
+        Dep { name: "writ.tools", caps: [.Clock, .Fs, .Process, .Env] }
         Dep { name: "writ.session", caps: [.Env, .Fs, .Clock] }
         Dep { name: "writ.background", caps: [.Clock, .Fs, .Process] }
         Dep { name: "writ.subagent", caps: [.Clock] }

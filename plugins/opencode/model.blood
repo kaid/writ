@@ -319,7 +319,7 @@ priv fn engine_from_config(cfg: OpenCodeConfig) -> writ.openai.Engine {
     writ.openai.engine_new(move ready)
 }
 
-pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs } {
+pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments } {
     let engine: writ.openai.Engine = engine_from_config(cfg);
     defer writ.openai.release_engine(move engine);
 
@@ -381,6 +381,10 @@ pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.Mo
 
     fn efforts() -> Vec<str> {
         writ.openai.efforts(engine)
+    }
+
+    fn input_modalities() -> Vec<str> {
+        writ.openai.input_modalities(engine)
     }
 
     fn context_window() -> u64 {

@@ -1,6 +1,7 @@
 {
   "plugins": [
     "writ.core",
+    "writ.attachment",
     "writ.session",
     "writ.opencode",
     "writ.vercel",

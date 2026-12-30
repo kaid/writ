@@ -57,8 +57,25 @@ before releasing channels and shared flags.
 - **Tool cards**: every tool call is a raised card with a running/done/failed marker and its
   output (display-capped at 3000 chars); `ToolEnd` updates the same card in place. The card
   header shows the actual call: `bash` displays its full command (wrapped if long/multiline),
-  `read`/`edit`/`write` display name + path, and resumed sessions recover these titles from the
-  preceding assistant `tool_calls`.
+  `read`/`read_image`/`edit`/`write` display name + path, and resumed sessions recover these
+  titles from the preceding assistant `tool_calls`. A `read_image` result shows the image (see
+  below) instead of the text envelope the model receives.
+- **Images in the transcript**: a tool result or user message that carries `writ.core.ImageRef`s
+  shows the image itself in the card when the terminal speaks the Kitty graphics protocol
+  (`tui/images.blood`). Images are transmitted once with a virtual placement (`a=T,f=100,U=1`)
+  written straight to stdout before the frame that shows them, and drawn as grid cells: each cell
+  is the Kitty placeholder `U+10EEEE` plus the row and column diacritics, colored with a
+  foreground RGB whose 24-bit value is the image id (`PackedColor.rgb`). Because the picture lives
+  in ordinary cells, scrolling, clipping, selection geometry and redraws all behave like text —
+  the plain-text transcript projection reserves the same number of rows as blank lines so the
+  layout matches. Detection: `terminal.caps_from_env()` plus Kitty/WezTerm/Ghostty environment
+  signals fed through `terminal.Caps.resolve_image_protocol` (tmux, screen and zellij stay
+  text-only); truecolor is required because the id rides the cell foreground color. PNG objects
+  are transmitted as stored; JPEG/GIF/WebP are converted with `sips` (macOS) or `magick` and
+  cached under the attachment store's `derived/` directory. Either way every image also gets a
+  caption line; terminals without image support show `[Image: shot.png [image/png] 800x600]`
+  instead. `WRIT_IMAGE_PROTOCOL=none|kitty` forces text or Kitty, and `WRIT_ATTACHMENTS_DIR`
+  relocates the store the TUI reads bytes from.
 - **Cancellation**: while a turn is running, `Esc` or `Ctrl-C` cancels it (the model stream polls
   the cancel flag per chunk, the approval wait polls it too, and the loop stops before the next
   step or tool); a cancelled turn shows `turn cancelled` and the worker is ready for the next

@@ -1,0 +1,92 @@
+/// Attachment seam: durable, content-addressed image storage referenced from messages and tool
+/// results. Messages carry only `ImageRef` metadata (never base64), so the session log stays
+/// small and the same image read twice is one stored object; providers resolve the bytes at
+/// request time.
+namespace writ.core
+
+/// Per-image byte cap for stored images.
+pub const MAX_IMAGE_BYTES: u64 = 5_000_000u64;
+/// Longest accepted image side in pixels.
+pub const MAX_IMAGE_DIMENSION: u64 = 8_000u64;
+/// Largest accepted decoded pixel count (width * height).
+pub const MAX_IMAGE_PIXELS: u64 = 24_000_000u64;
+/// Most `ImageRef`s kept on one message.
+pub const MAX_IMAGES_PER_MESSAGE: u64 = 8u64;
+/// Longest recorded file name in an `ImageRef`.
+pub const MAX_IMAGE_NAME_CHARS: u64 = 120u64;
+
+@derive(Copy, std.Show, std.Eq)
+pub enum AttachmentErrorKind {
+    /// Not a PNG/JPEG/GIF/WebP image (or the deployment does not accept the media type).
+    UnsupportedFormat,
+    /// The header could not be read or reports nonsensical dimensions.
+    InvalidImage,
+    /// Bytes exceed `MAX_IMAGE_BYTES`.
+    TooLarge,
+    /// A side exceeds `MAX_IMAGE_DIMENSION`.
+    DimensionTooLarge,
+    /// width * height exceeds `MAX_IMAGE_PIXELS`.
+    TooManyPixels,
+    /// No stored object for the reference.
+    NotFound,
+    /// Stored bytes disagree with the reference digest.
+    Corrupt,
+    /// The store could not write the object.
+    WriteFailed,
+    /// No attachment store is mounted.
+    Unavailable,
+}
+
+@derive(std.Show, std.Eq)
+pub struct AttachmentError {
+    pub kind: AttachmentErrorKind,
+    pub message: str,
+}
+
+/// Reference to one immutable, content-addressed image. `id` is the BLAKE3 hex digest of the
+/// stored bytes and doubles as the store key.
+@derive(std.Show, std.Eq, std.Json)
+pub struct ImageRef {
+    pub id: str = "",
+    @std.Json(rename: "mediaType") pub media_type: str = "",
+    pub bytes: u64 = 0u64,
+    pub width: u64 = 0u64,
+    pub height: u64 = 0u64,
+    @std.Json(omit_empty: true) pub name: str = "",
+    /// Dimensions before the store downscaled the image (absent when stored as-is).
+    @std.Json(omit_empty: true, rename: "originalWidth") pub original_width: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "originalHeight") pub original_height: Option<u64> = .None,
+}
+
+/// Short digest used in model-facing placeholder text.
+pub fn ImageRef.digest_prefix(r: ImageRef) -> str {
+    if r.id.len() <= 12u64 { r.id.clone() } else { r.id[0..12u64].clone() }
+}
+
+/// True for the media types the harness accepts anywhere (sniffing and storage).
+pub fn image_media_type_accepted(media_type: str) -> bool {
+    media_type == "image/png" || media_type == "image/jpeg" || media_type == "image/gif" || media_type == "image/webp"
+}
+
+pub service Attachments {
+    /// Validates and stores image bytes, returning a content-addressed reference. Fails with a
+    /// typed `AttachmentError` for non-images, corrupt headers, or limit violations.
+    fn save_image(bytes: Vec<u8>, name: str) -> ImageRef fails { AttachmentError }
+    /// Stored bytes for `ref`, verified against its digest (providers call this per request).
+    fn image_bytes(ref: ImageRef) -> Vec<u8> fails { AttachmentError }
+}
+
+/// Minimal default: no durable store. Compositions without image reading keep this layer;
+/// `read_image` then reports that no attachment store is mounted.
+pub layer NoAttachments: Attachments {
+    fn save_image(bytes: Vec<u8>, name: str) -> ImageRef fails { AttachmentError } {
+        let _ = bytes
+        let _ = name
+        fail AttachmentError { kind: .Unavailable, message: "no attachment store is mounted" }
+    }
+
+    fn image_bytes(ref: ImageRef) -> Vec<u8> fails { AttachmentError } {
+        let _ = ref
+        fail AttachmentError { kind: .Unavailable, message: "no attachment store is mounted" }
+    }
+}

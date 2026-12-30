@@ -1,0 +1,12 @@
+{
+  "id": "writ.attachment",
+  "name": "Attachment store",
+  "version": "0.1.0",
+  "kind": "storage",
+  "entry": "",
+  "description": "Content-addressed local store for image attachments referenced by messages and tool results.",
+  "provides": ["attachments.local"],
+  "requires": ["writ.core"],
+  "capabilities": ["fs", "env", "process"],
+  "trusted": true
+}

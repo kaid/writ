@@ -6,7 +6,7 @@
   "entry": "writ.tui.main",
   "description": "Minimal terminal frontend for writ: transcript, input box and status line over the core loop.",
   "provides": ["frontend.tui"],
-  "requires": ["writ.core", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.background", "writ.subagent", "writ.mcp", "writ.codemode"],
+  "requires": ["writ.core", "writ.attachment", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.background", "writ.subagent", "writ.mcp", "writ.codemode"],
   "capabilities": ["env", "stdio", "tty", "net", "fs", "process", "clock"],
   "trusted": true
 }

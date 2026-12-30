@@ -110,7 +110,7 @@ pub fn builtin_specs() -> Vec<writ.core.ToolSpec> {
         },
         writ.core.ToolSpec {
             name: "read",
-            description: "Read a text file; offset (1-based) and limit select lines.",
+            description: "Read a text file; offset (1-based) and limit select lines. Text only: use read_image for images.",
             parameters: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number","description":"First line, 1-based"},"limit":{"type":"number","description":"Number of lines"}},"required":["path"]}"#,
         },
         writ.core.ToolSpec {
@@ -138,6 +138,110 @@ pub layer BuiltinTools(move cwd: str): writ.core.Tools needs { std.sys.Fs, std.s
         if call.name == "edit" { return run_edit(cwd, call) }
         err_result(call, "unknown tool: ${call.name}")
     }
+}
+
+/// `read_image` as a `Tools` wrapper above `BuiltinTools`, the way DSH's `tool-fs` adds
+/// `read_image` only while a durable attachment store is mounted. The base layer keeps `read`
+/// text-only and needs neither the attachment nor the model seams, so compositions without an
+/// attachment store are unchanged.
+pub layer ImageReadTools(move cwd: str): writ.core.Tools needs { writ.core.Tools, writ.core.Attachments, writ.core.ModelSwitch, std.sys.Fs } {
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
+        out.push(read_image_spec())
+        out
+    }
+
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        if call.name == "read_image" { return run_read_image(cwd, call) }
+        writ.core.Tools.call(call)
+    }
+}
+
+pub fn read_image_spec() -> writ.core.ToolSpec {
+    writ.core.ToolSpec {
+        name: "read_image",
+        description: "Read a PNG/JPEG/GIF/WebP image file and attach the image itself to the conversation. The path, format and pixel size come back as text. Do not install image libraries or create thumbnails to inspect an image, and do not use read on images.",
+        prompt: "Large images may be stored at a smaller size; the envelope reports the stored pixel size.",
+        parameters: r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the image file"},"file_path":{"type":"string","description":"Alias for path"}},"required":["path"]}"#,
+    }
+}
+
+/// Text envelope that names one attached image for the model. The image itself rides the
+/// adjacent image part, so this is the only text the model gets for it.
+pub fn image_envelope(display_path: str, img: writ.core.ImageRef) -> str {
+    let scaled: str = match img.original_width {
+        .Some(ow) => match img.original_height {
+            .Some(oh) => " (stored from ${ow}x${oh} px; multiply coordinates by ${ow / img.width} to map back to the original)",
+            .None => "",
+        },
+        .None => "",
+    }
+    "<path>${display_path}</path>\n<type>image</type>\n<content>\n${img.media_type} image, ${img.width}x${img.height} px, ${img.bytes} bytes${scaled}\n</content>"
+}
+
+priv fn file_base_name(path: str) -> str {
+    let out: str = path.clone()
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) == 0x2fu8 {
+            out = path[i + 1u64..path.len()].clone()
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_binary_hint(path: str, path_arg: str) -> str needs { std.sys.Fs } {
+    let probed: Option<writ.core.ProbedImage> = try {
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        writ.core.probe_image(bytes.view_of())
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match probed {
+        .Some(p) => "read: ${path_arg} is a ${writ.core.image_format_label(p.media_type)} image (${p.width}x${p.height} px), not UTF-8 text; use read_image to view it",
+        .None => "read: ${path_arg} is not valid UTF-8 text",
+    }
+}
+
+priv fn ok_result_images(call: writ.core.ToolCall, text: str, images: Vec<writ.core.ImageRef>) -> writ.core.ToolResult {
+    writ.core.ToolResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: text.clone(),
+        is_error: false,
+        images: images.clone(),
+    }
+}
+
+priv fn run_read_image(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult needs { writ.core.Attachments, writ.core.ModelSwitch, std.sys.Fs } {
+    let args: ReadArgs = try {
+        std.json.decode<ReadArgs>(_arguments(call))?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "read_image: invalid arguments; expected {\"path\": string}"),
+    }
+    let path_arg: str = match pick_path(args.path, args.file_path, args.file_path_camel, args.filename, args.file, args.absolute_path) {
+        .Some(v) => v,
+        .None => return err_result(call, missing_arg("read_image", "path", "path (string, required)")),
+    }
+    // Route gate first: a model that declares text-only input never stores or sees the image, so
+    // a text route's durable history stays free of image references.
+    let modalities: Vec<str> = writ.core.ModelSwitch.input_modalities()
+    if writ.core.modalities_refuse_images(modalities) {
+        return err_result(call, "read_image: the active model (${writ.core.ModelSwitch.current()}) does not declare image input; switch to an image-capable model with /model to read images")
+    }
+    let path: str = resolve_path(cwd, path_arg)
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "read_image: cannot read ${path_arg} (${kind})"),
+    }
+    let stored: Result<writ.core.ImageRef, writ.core.AttachmentError> = try writ.core.Attachments.save_image(bytes, file_base_name(path_arg))
+    let img: writ.core.ImageRef = match stored {
+        .Ok(v) => v,
+        .Err(writ.core.AttachmentError { kind, message }) => return err_result(call, "read_image: cannot read ${path_arg} as an image: ${message}")
+    }
+    ok_result_images(call, image_envelope(path_arg, img.clone()), [img])
 }
 
 priv fn ok_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
@@ -336,7 +440,7 @@ priv fn run_read(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult nee
         std.sys.Fs.read_text(path)?
     } catch {
         std.sys.IoError { kind, .. } => return err_result(call, "read: cannot read ${path_arg} (${kind})"),
-        std.Malformed { .. } => return err_result(call, "read: ${path_arg} is not valid UTF-8 text"),
+        std.Malformed { .. } => return err_result(call, read_binary_hint(path, path_arg)),
     }
     let lines: Vec<str> = text.lines()
     let total: u64 = lines.len()

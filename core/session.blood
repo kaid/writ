@@ -161,6 +161,7 @@ priv fn repair_tool_pairs(entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessag
                     effort: e.message.effort.clone(),
                     reasoning: e.message.reasoning.clone(),
                     provider: e.message.provider.clone(),
+                    images: e.message.images.clone(),
                 }
                 out.push(ProjectedMessage { seq: e.seq, message: m, synthetic: e.synthetic })
             }

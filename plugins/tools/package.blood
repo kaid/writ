@@ -4,8 +4,11 @@ Package {
     name: "writ.tools"
     version: "0.1.0"
     caps: [.Fs, .Process, .Clock]
-    test_caps: [.Fs, .Process, .Clock]
+    test_caps: [.Env, .Fs, .Process, .Clock]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "writ.attachment", caps: [.Env, .Fs, .Process, .Clock] }
     ]
 }

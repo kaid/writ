@@ -80,6 +80,23 @@ pub struct ModelChoice {
     pub model: str,
     pub effort: str = "",
     pub label: str = "",
+    /// Input modalities the provider catalog declares for this model (for example `["text",
+    /// "image"]`). Empty means the provider does not say.
+    pub input_modalities: Vec<str> = [],
+}
+
+/// True when a declared modality list says the model accepts images. An empty list means the
+/// provider did not declare modalities, which is treated as "unknown" rather than "text only".
+pub fn modalities_allow_images(modalities: Vec<str>) -> bool {
+    for m in modalities {
+        if m == "image" { return true }
+    }
+    false
+}
+
+/// True when the provider declared modalities and they exclude images (a text-only model).
+pub fn modalities_refuse_images(modalities: Vec<str>) -> bool {
+    modalities.len() > 0u64 && !modalities_allow_images(modalities)
 }
 
 /// Optional runtime model-selection seam. `/model` uses it; providers that cannot switch return
@@ -100,6 +117,10 @@ pub service ModelSwitch {
     fn select_model(model: str) -> bool
     fn select_effort(effort: str) -> bool
     fn efforts() -> Vec<str>
+    /// Input modalities the active model declares (`["text", "image"]` for a vision model).
+    /// Empty when the provider does not declare them; `modalities_refuse_images` then stays
+    /// false and image requests are attempted rather than refused.
+    fn input_modalities() -> Vec<str>
     /// Model context window in tokens (0 means unknown -> core default).
     fn context_window() -> u64
     /// Output tokens reserved for the reply (0 means unknown -> core default).
@@ -188,6 +209,10 @@ pub layer EchoModel: Model, ModelSwitch {
 
     fn efforts() -> Vec<str> {
         []
+    }
+
+    fn input_modalities() -> Vec<str> {
+        ["text"]
     }
 
     fn context_window() -> u64 {
