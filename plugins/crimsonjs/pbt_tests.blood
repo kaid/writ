@@ -254,8 +254,8 @@ test "property: optional chaining short-circuits on missing and null links" {
         let sa: u64 = draw_chain_state(mut t)
         let sb: u64 = draw_chain_state(mut t)
         let sc: u64 = draw_chain_state(mut t)
-        let va: u64 = t.uint_span(1u64, 99u64)
-        let vb: u64 = t.uint_span(1u64, 99u64)
+        let _va: u64 = t.uint_span(1u64, 99u64)
+        let _vb: u64 = t.uint_span(1u64, 99u64)
         let vc: u64 = t.uint_span(1u64, 99u64)
         // build o = { a: { b: { c: vc } } } with random truncation at each link
         let c_part: str = if sc == 2u64 { "${vc}" } else if sc == 1u64 { "null" } else { "" }

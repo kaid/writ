@@ -890,7 +890,6 @@ fn Compiler.compile_switch(mut c: Compiler, st: Node) {
     }
     c.push_ctx("", false)
     let match_jumps: Vec<u32> = Vec.new<u32>()
-    let default_idx: i64 = -1i64
     // mutable counter to capture default index
     let def_i: Vec<i64> = Vec.new<i64>()
     def_i.push(-1i64)
@@ -924,7 +923,6 @@ fn Compiler.compile_switch(mut c: Compiler, st: Node) {
         i += 1u64
     }
     let end_pc = c.pc()
-    let mi = 0u64
     let mj = 0u64
     i = 0u64
     while i < cases.len() {
@@ -1506,7 +1504,7 @@ fn Compiler.bind_pattern(mut c: Compiler, pid: u32) {
                 } else {
                     c.src_text(it.a, it.b)
                 }
-                let kidx = c.intern(key.clone())
+                let kidx = c.intern(key)
                 c.emit(I0(OP_DUP))
                 c.emit(IA(OP_CONST_STR, kidx))
                 c.emit(I0(OP_GET_PROP))
@@ -2010,12 +2008,10 @@ fn Compiler.compile_call(mut c: Compiler, e: Node) {
         c.compile_expr(callee.a)
         let mem_optional = (callee.d & OPTIONAL) != 0u32
         let null_patch: u32 = 0u32
-        let mut_has_null = false
         if mem_optional {
             c.emit(I0(OP_DUP))
             null_patch = c.pc()
             c.emit(IA(OP_JIF_NULLISH, 0u32))
-            mut_has_null = true
         }
         // preserve this, get method
         c.emit(I0(OP_DUP))
@@ -2223,7 +2219,7 @@ fn Compiler.assign_destructure(mut c: Compiler, target_id: u32) {
                     } else {
                         c.src_text(it.a, it.b)
                     }
-                    let kidx = c.intern(key.clone())
+                    let kidx = c.intern(key)
                     c.emit(IA(OP_CONST_STR, kidx))
                     c.emit(I0(OP_GET_PROP))
                     seen.push(key)

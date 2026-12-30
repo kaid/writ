@@ -165,6 +165,10 @@ test "parse new, postfix and optional chains" {
 }
 
 test "parse rejects garbage" {
-    let bad = try { parse("let = ;")? ; false } catch { ParseErr.Token => true, _ => false }
+    let bad = try { parse("let = ;")? ; false } catch {
+        ParseErr.Token => true,
+        ParseErr.Eof => false,
+        LexErr.BadChar | LexErr.BadString | LexErr.BadNumber | LexErr.UnterminatedComment => false,
+    }
     assert bad
 }

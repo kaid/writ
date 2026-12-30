@@ -52,10 +52,19 @@ test "lex punctuators longest match" {
 }
 
 test "lex errors" {
-    let e1 = try { lex("\"abc")? ; false } catch { LexErr.BadString => true, _ => false }
+    let e1 = try { lex("\"abc")? ; false } catch {
+        LexErr.BadString => true,
+        LexErr.BadChar | LexErr.BadNumber | LexErr.UnterminatedComment => false,
+    }
     assert e1
-    let e2 = try { lex("a # b")? ; false } catch { LexErr.BadChar => true, _ => false }
+    let e2 = try { lex("a # b")? ; false } catch {
+        LexErr.BadChar => true,
+        LexErr.BadString | LexErr.BadNumber | LexErr.UnterminatedComment => false,
+    }
     assert e2
-    let e3 = try { lex("/* nope")? ; false } catch { LexErr.UnterminatedComment => true, _ => false }
+    let e3 = try { lex("/* nope")? ; false } catch {
+        LexErr.UnterminatedComment => true,
+        LexErr.BadChar | LexErr.BadString | LexErr.BadNumber => false,
+    }
     assert e3
 }

@@ -2,6 +2,7 @@
 namespace crimsonjs
 
 // ----- error type -----
+@derive(Copy)
 pub enum JsThrow {
     Thrown(Value),
 }
@@ -35,17 +36,20 @@ pub struct Task {
     pub is_root: bool = false,
 }
 
+@derive(Copy)
 pub struct RunStop {
     pub kind: u32 = 0u32, // 0 done, 1 await, 2 uncaught throw
     pub value: Value = Value.Undefined,
 }
 
+@derive(Copy)
 pub enum TaskOutcome {
     Done(Value),
     Rejected(Value),
     Suspended,
 }
 
+@derive(Copy)
 pub enum StepResult {
     Continue,
     Done(Value),
@@ -103,6 +107,7 @@ pub struct BoundFn {
     pub args: Vec<Value> = Vec.new<Value>(),
 }
 
+@derive(Copy)
 pub struct CombiCb {
     pub combi: u32 = 0u32,
     pub index: u32 = 0u32,
@@ -119,6 +124,7 @@ pub struct JsonParser {
     pub i: u64 = 0u64,
 }
 
+@derive(Copy)
 pub struct FinallyCb {
     pub fn_val: Value = Value.Undefined,
     pub original: Value = Value.Undefined,
@@ -746,7 +752,7 @@ fn parse_num_text(s: str) -> f64 {
         let n: f64 = std.num.parse_f64(t)?
         n
     } catch {
-        _ => 0.0 / 0.0
+        std.Malformed { .. } => 0.0 / 0.0
     }
 }
 
@@ -1200,7 +1206,7 @@ fn Engine.default_this(v: Value) -> Value {
 
 // ----- frame and task helpers -----
 
-fn Engine.alloc_frame(mut e: Engine, proto_idx: u32, env_parent: u32, this: Value, args: Vec<Value>, is_ctor: bool, ctor_this: Value, is_root: bool) -> Frame fails { Fault } {
+priv fn Engine.alloc_frame(mut e: Engine, proto_idx: u32, env_parent: u32, this: Value, args: Vec<Value>, is_ctor: bool, ctor_this: Value, is_root: bool) -> Frame fails { Fault } {
     let p_idx: u64 = proto_idx.to_u64()
     let slot_count: u64 = e.protos[p_idx].slots.to_u64()
     let temp_count: u64 = e.protos[p_idx].temps.to_u64()
@@ -1426,7 +1432,7 @@ fn Engine.exec_task(mut e: Engine, move task: Task) -> TaskOutcome fails { Fault
     }
     if stop.kind == 2u32 {
         if task.result_promise != 0u32 {
-            e.reject_promise(task.result_promise, stop.value)?
+            e.reject_promise(task.result_promise, stop.value)
             return TaskOutcome.Done(Value.Undefined)
         }
         return TaskOutcome.Rejected(stop.value)
@@ -1448,7 +1454,7 @@ fn Engine.resume_task(mut e: Engine, tid: u32, rejected: bool, value: Value) -> 
                 if !handled {
                     let pid: u32 = t.result_promise
                     if pid != 0u32 {
-                        e.reject_promise(pid, value)?
+                        e.reject_promise(pid, value)
                     }
                     return
                 }
@@ -1473,7 +1479,7 @@ fn Engine.process_job(mut e: Engine, job: Job) -> () fails { Fault } {
             if is_nullish(r.handler) {
                 if r.derived != 0u32 {
                     if r.rejected {
-                        e.reject_promise(r.derived, r.value)?
+                        e.reject_promise(r.derived, r.value)
                     } else {
                         e.resolve_promise(r.derived, r.value)?
                     }
@@ -1488,7 +1494,7 @@ fn Engine.process_job(mut e: Engine, job: Job) -> () fails { Fault } {
             } catch {
                 JsThrow.Thrown(err) => {
                     if r.derived != 0u32 {
-                        e.reject_promise(r.derived, err)?
+                        e.reject_promise(r.derived, err)
                     }
                     Result.Err(err)
                 }
@@ -1516,7 +1522,7 @@ fn Engine.process_job(mut e: Engine, job: Job) -> () fails { Fault } {
                     failed = true
                     errv = err
                 }
-                _ => {}
+                _ => ?
             }
             if failed {
                 let eargs: Vec<Value> = Vec.new<Value>()
@@ -1524,7 +1530,8 @@ fn Engine.process_job(mut e: Engine, job: Job) -> () fails { Fault } {
                 try {
                     let _ = e.call_value(t.reject, Value.Undefined, eargs)?
                 } catch {
-                    _ => {}
+                    JsThrow.Thrown(err) => { let _ = err }
+                    _ => ?
                 }
             }
         }
@@ -1792,6 +1799,8 @@ fn Engine.get_fn_proto(mut e: Engine, fn_idx: u32) -> u32 fails { Fault } {
         }
     }
     let obj = e.heap.alloc_obj(0u32)?
+    let need: u64 = if i + 1u64 > e.fn_protos.len() { i + 1u64 - e.fn_protos.len() } else { 0u64 }
+    e.fn_protos.reserve(need)
     while e.fn_protos.len() <= i {
         e.fn_protos.push(0u32)
     }
@@ -2686,7 +2695,7 @@ fn Engine.typeof_val(mut e: Engine, v: Value) -> str {
     }
 }
 
-fn Engine.unary_val(mut e: Engine, op: u32, v: Value) -> Value fails { Fault, JsThrow } {
+fn Engine.unary_val(mut e: Engine, op: u32, v: Value) -> Value fails { Fault } {
     match v {
         .Num(x) => {
             if op == U_NEG { return Value.Num(-x) }
@@ -3017,7 +3026,7 @@ fn Engine.combi_start(mut e: Engine, kind: u32, src: Value) -> Value fails { Fau
     }
     if !valid {
         let err = e.make_error("TypeError", "iterable is not iterable")?
-        e.reject_promise(result, err)?
+        e.reject_promise(result, err)
         return Value.Cell(result)
     }
     let n: u64 = items.len()
@@ -3030,7 +3039,7 @@ fn Engine.combi_start(mut e: Engine, kind: u32, src: Value) -> Value fails { Fau
             e.resolve_promise(result, empty)?
         } else if kind == 3u32 {
             let err = e.make_aggregate(empty, "All promises were rejected")?
-            e.reject_promise(result, err)?
+            e.reject_promise(result, err)
         }
         return Value.Cell(result)
     }
@@ -3068,7 +3077,7 @@ fn Engine.combi_cb(mut e: Engine, cb_idx: u32, ok: bool, val: Value) -> () fails
     if cb_idx.to_u64() >= e.combi_cbs.len() {
         return
     }
-    let cb: CombiCb = e.combi_cbs[cb_idx.to_u64()].clone()
+    let cb: CombiCb = e.combi_cbs[cb_idx.to_u64()]
     let ci: u64 = cb.combi.to_u64()
     if ci >= e.combinators.len() {
         return
@@ -3097,7 +3106,7 @@ fn Engine.combi_cb(mut e: Engine, cb_idx: u32, ok: bool, val: Value) -> () fails
             }
         } else {
             e.combinators[ci].done = true
-            e.reject_promise(result, val)?
+            e.reject_promise(result, val)
         }
         return
     }
@@ -3106,7 +3115,7 @@ fn Engine.combi_cb(mut e: Engine, cb_idx: u32, ok: bool, val: Value) -> () fails
         if ok {
             e.resolve_promise(result, val)?
         } else {
-            e.reject_promise(result, val)?
+            e.reject_promise(result, val)
         }
         return
     }
@@ -3150,7 +3159,7 @@ fn Engine.combi_cb(mut e: Engine, cb_idx: u32, ok: bool, val: Value) -> () fails
                 }
                 let arr: Value = e.alloc_arr_vals(vals)?
                 let err = e.make_aggregate(arr, "All promises were rejected")?
-                e.reject_promise(result, err)?
+                e.reject_promise(result, err)
             }
         }
         return
@@ -3169,21 +3178,21 @@ fn Engine.make_promise_from(mut e: Engine, val: Value) -> u32 fails { Fault } {
     pid
 }
 
-fn Engine.finally_cb(mut e: Engine, idx: u32, value: Value, rejected: bool) -> () fails { Fault, JsThrow } {
+fn Engine.finally_cb(mut e: Engine, idx: u32, value: Value, rejected: bool) -> () fails { Fault } {
     if idx.to_u64() >= e.finally_cbs.len() {
         return
     }
-    let cb: FinallyCb = e.finally_cbs[idx.to_u64()].clone()
+    let cb: FinallyCb = e.finally_cbs[idx.to_u64()]
     let derived: u32 = cb.derived
     let r: Value = try {
         let out: Value = e.call_value(cb.fn_val, Value.Undefined, Vec.new<Value>())?
         out
     } catch {
         JsThrow.Thrown(err) => {
-            e.reject_promise(derived, err)?
+            e.reject_promise(derived, err)
             return
         }
-        _ => { return }
+        _ => ?
     }
     let is_prom = false
     match r {
@@ -3209,7 +3218,7 @@ fn Engine.finally_cb(mut e: Engine, idx: u32, value: Value, rejected: bool) -> (
         return
     }
     if rejected {
-        e.reject_promise(derived, value)?
+        e.reject_promise(derived, value)
     } else {
         e.resolve_promise(derived, value)?
     }
@@ -3546,13 +3555,13 @@ fn json_indent(space: str, depth: u32) -> str {
     let out: str = ""
     let d = 0u32
     while d < depth {
-        out.push(space.clone())
+        out.push(space)
         d += 1u32
     }
     out
 }
 
-fn Engine.json_replacer_keys(mut e: Engine, replacer: Value) -> Option<Vec<str>> fails { Fault } {
+fn Engine.json_replacer_keys(mut e: Engine, replacer: Value) -> Option<Vec<str>> {
     match replacer {
         .Cell(rid) => {
             match e.heap.cell(rid) {
@@ -3664,15 +3673,9 @@ fn Engine.json_write(mut e: Engine, v0: Value, key: str, holder: Value, replacer
                     }
                     active.push(id)
                     let keys: Vec<str> = Vec.new<str>()
-                    let use_replacer: bool = false
-                    match e.json_replacer_keys(replacer)? {
-                        .Some(rk) => {
-                            keys = rk
-                            use_replacer = true
-                        }
-                        .None => {
-                            keys = e.obj_keys_vec(id)
-                        }
+                    match e.json_replacer_keys(replacer) {
+                        .Some(rk) => { keys = rk }
+                        .None => { keys = e.obj_keys_vec(id) }
                     }
                     let pretty_all: bool = space.len() > 0u64
                     out.push("{")
@@ -3680,19 +3683,19 @@ fn Engine.json_write(mut e: Engine, v0: Value, key: str, holder: Value, replacer
                     let i = 0u64
                     while i < keys.len() {
                         let k: str = keys[i].clone()
-                        let kv: Value = match e.heap.obj_get(id, k.clone()) {
+                        let kv: Value = match e.heap.obj_get(id, k) {
                             .Some(v) => v,
                             .None => Value.Undefined,
                         }
                         let child_out: str = ""
-                        let wrote: bool = e.json_write(kv, k.clone(), mut_v, replacer, mut child_out, mut active, space, depth + 1u32)?
+                        let wrote: bool = e.json_write(kv, k, mut_v, replacer, mut child_out, mut active, space, depth + 1u32)?
                         if wrote {
                             if emitted > 0u64 { out.push(",") }
                             if pretty_all {
                                 out.push("\n")
                                 out.push(json_indent(space, depth + 1u32))
                             }
-                            out.push(json_quote(k.clone()))
+                            out.push(json_quote(k))
                             out.push(":")
                             if space.len() > 0u64 { out.push(" ") }
                             out.push(child_out)
@@ -3716,14 +3719,13 @@ fn Engine.json_write(mut e: Engine, v0: Value, key: str, holder: Value, replacer
 }
 
 fn Engine.json_revive(mut e: Engine, holder: Value, name: str, reviver: Value) -> Value fails { Fault, JsThrow } {
-    let val: Value = e.get_prop(holder, name.clone())?
+    let val: Value = e.get_prop(holder, name)?
     match val {
         .Cell(id) => match e.heap.cell(id) {
             .Arr(_) => {
                 let len: u32 = e.heap.arr_len(id)
                 let i = 0u32
                 while i < len {
-                    let old: Value = e.heap.arr_get(id, i)
                     let ik: str = format_num(i.to_f64())
                     let nv: Value = e.json_revive(val, ik, reviver)?
                     if is_undef(nv) {
@@ -3739,7 +3741,7 @@ fn Engine.json_revive(mut e: Engine, holder: Value, name: str, reviver: Value) -
                 let i = 0u64
                 while i < keys.len() {
                     let k: str = keys[i].clone()
-                    let nv: Value = e.json_revive(val, k.clone(), reviver)?
+                    let nv: Value = e.json_revive(val, k, reviver)?
                     if is_undef(nv) {
                         e.heap.obj_delete(id, k)?
                     } else {
@@ -4193,7 +4195,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
         match this_val {
             .Cell(cid) => match e.heap.cell(cid) {
                 .Obj(_) => {
-                    match e.heap.obj_get(cid, key.clone()) {
+                    match e.heap.obj_get(cid, key) {
                         .Some(_) => yes = true,
                         .None => {}
                     }
@@ -4201,7 +4203,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                 .Arr(_) => {
                     if key == "length" { yes = true }
                     else {
-                        match parse_index(key.clone()) {
+                        match parse_index(key) {
                             .Some(i) => if i.to_u64() < e.heap.arr_len(cid).to_u64() { yes = true },
                             .None => {}
                         }
@@ -4210,7 +4212,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                 .Str(_) => {
                     if key == "length" { yes = true }
                     else {
-                        match parse_index(key.clone()) {
+                        match parse_index(key) {
                             .Some(i) => if i.to_u64() < e.heap.str_of(cid).len() { yes = true },
                             .None => {}
                         }
@@ -4451,7 +4453,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                     break
                 }
                 out2.push(substr_range(s, pos3, f2.to_u64()))
-                out2.push(repl.clone())
+                out2.push(repl)
                 pos3 = f2.to_u64() + seplen2
                 if !all { 
                     out2.push(substr_range(s, pos3, sl))
@@ -4470,7 +4472,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
             let out3: str = ""
             let i3 = 0i64
             while i3 < n {
-                out3.push(s.clone())
+                out3.push(s)
                 i3 += 1i64
             }
             return e.str_val(out3)?
@@ -4639,7 +4641,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
             let out3: str = ""
             let i3 = 0u32
             while i3 < len {
-                if i3 > 0u32 { out3.push(sep.clone()) }
+                if i3 > 0u32 { out3.push(sep) }
                 let el: Value = e.heap.arr_get(arr, i3)
                 if !is_nullish(el) {
                     let es: str = e.to_string_val(el)?
@@ -4998,10 +5000,10 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                 failed = true
                 errv = err
             }
-            _ => {}
+            _ => ?
         }
         if failed {
-            e.reject_promise(pid, errv)?
+            e.reject_promise(pid, errv)
         }
         return Value.Cell(pid)
     }
@@ -5010,7 +5012,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
         return Value.Undefined
     }
     if id == N_REJECT_CB {
-        e.reject_promise(data, a0)?
+        e.reject_promise(data, a0)
         return Value.Undefined
     }
     if id == N_AWAIT_OK {
@@ -5031,7 +5033,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
     if id == N_ASSIM_ERR {
         if e.promise_locked(data) {
             e.set_promise_locked(data, false)
-            e.reject_promise(data, a0)?
+            e.reject_promise(data, a0)
         }
         return Value.Undefined
     }
@@ -5060,7 +5062,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
     }
     if id == N_PROMISE_REJECT {
         let pid: u32 = e.heap.alloc_promise()?
-        e.reject_promise(pid, a0)?
+        e.reject_promise(pid, a0)
         return Value.Cell(pid)
     }
     if id == N_PROMISE_ALL || id == N_PROMISE_RACE || id == N_PROMISE_ALLSETTLED || id == N_PROMISE_ANY {
@@ -5071,7 +5073,7 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
         let pid: u32 = e.heap.alloc_promise()?
         if !e.is_callable(a0) {
             let ev = e.make_error("TypeError", "Promise.try requires a function")?
-            e.reject_promise(pid, ev)?
+            e.reject_promise(pid, ev)
             return Value.Cell(pid)
         }
         let targs: Vec<Value> = Vec.new<Value>()
@@ -5091,10 +5093,10 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
                 failed = true
                 errv = err
             }
-            _ => {}
+            _ => ?
         }
         if failed {
-            e.reject_promise(pid, errv)?
+            e.reject_promise(pid, errv)
         } else {
             e.resolve_promise(pid, out)?
         }
@@ -5161,9 +5163,9 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
     }
     if id == N_FINALLY_PROP_OK {
         if data.to_u64() < e.finally_cbs.len() {
-            let cb: FinallyCb = e.finally_cbs[data.to_u64()].clone()
+            let cb: FinallyCb = e.finally_cbs[data.to_u64()]
             if cb.rejected {
-                e.reject_promise(cb.derived, cb.original)?
+                e.reject_promise(cb.derived, cb.original)
             } else {
                 e.resolve_promise(cb.derived, cb.original)?
             }
@@ -5172,8 +5174,8 @@ fn Engine.call_native(mut e: Engine, id: u32, data: u32, this_val: Value, args: 
     }
     if id == N_FINALLY_PROP_ERR {
         if data.to_u64() < e.finally_cbs.len() {
-            let cb2: FinallyCb = e.finally_cbs[data.to_u64()].clone()
-            e.reject_promise(cb2.derived, a0)?
+            let cb2: FinallyCb = e.finally_cbs[data.to_u64()]
+            e.reject_promise(cb2.derived, a0)
         }
         return Value.Undefined
     }
@@ -5199,7 +5201,7 @@ fn Engine.set_promise_locked(mut e: Engine, pid: u32, v: bool) -> () {
     e.promise_locked[pid.to_u64()] = if v { 1u8 } else { 0u8 }
 }
 
-fn Engine.settle_promise(mut e: Engine, pid: u32, state: u32, val: Value) -> () fails { Fault } {
+fn Engine.settle_promise(mut e: Engine, pid: u32, state: u32, val: Value) -> () {
     if e.heap.promise_state(pid) != 0u32 {
         return
     }
@@ -5257,14 +5259,14 @@ fn Engine.is_thenable_cell(mut e: Engine, val: Value, pid: u32) -> () fails { Fa
         .Cell(cid) => {
             if cid == pid {
                 let err = e.make_error("TypeError", "Cannot resolve promise with itself")?
-                e.reject_promise(pid, err)?
+                e.reject_promise(pid, err)
                 return
             }
             match e.heap.cell(cid) {
                 .Promise(_) => {
                     let st: u32 = e.heap.promise_state(cid)
                     if st == 1u32 || st == 2u32 {
-                        e.settle_promise(pid, st, e.heap.promise_result(cid))?
+                        e.settle_promise(pid, st, e.heap.promise_result(cid))
                         return
                     }
                     e.set_promise_locked(pid, true)
@@ -5279,10 +5281,10 @@ fn Engine.is_thenable_cell(mut e: Engine, val: Value, pid: u32) -> () fails { Fa
                         tv
                     } catch {
                         JsThrow.Thrown(err) => {
-                            e.reject_promise(pid, err)?
+                            e.reject_promise(pid, err)
                             return
                         }
-                        _ => { return }
+                        _ => ?
                     }
                     let callable: bool = match thenv {
                         .Cell(tid) => match e.heap.cell(tid) {
@@ -5304,7 +5306,7 @@ fn Engine.is_thenable_cell(mut e: Engine, val: Value, pid: u32) -> () fails { Fa
                         }))
                         return
                     }
-                    e.settle_promise(pid, 1u32, val)?
+                    e.settle_promise(pid, 1u32, val)
                     return
                 }
                 _ => {}
@@ -5312,7 +5314,7 @@ fn Engine.is_thenable_cell(mut e: Engine, val: Value, pid: u32) -> () fails { Fa
         }
         _ => {}
     }
-    e.settle_promise(pid, 1u32, val)?
+    e.settle_promise(pid, 1u32, val)
 }
 
 fn Engine.resolve_promise(mut e: Engine, pid: u32, val: Value) -> () fails { Fault } {
@@ -5325,14 +5327,14 @@ fn Engine.resolve_promise(mut e: Engine, pid: u32, val: Value) -> () fails { Fau
     e.is_thenable_cell(val, pid)?
 }
 
-fn Engine.reject_promise(mut e: Engine, pid: u32, val: Value) -> () fails { Fault } {
+fn Engine.reject_promise(mut e: Engine, pid: u32, val: Value) -> () {
     if e.heap.promise_state(pid) != 0u32 {
         return
     }
     if e.promise_locked(pid) {
         return
     }
-    e.settle_promise(pid, 2u32, val)?
+    e.settle_promise(pid, 2u32, val)
 }
 
 
@@ -5369,7 +5371,7 @@ fn Engine.obj_lookup(mut e: Engine, id: u32, key: str) -> Value fails { Fault, J
                     .Func(_) | .Native(_) => {
                         let args: Vec<Value> = Vec.new<Value>()
                         args.push(Value.Cell(pr.target))
-                        args.push(e.str_val(key.clone())?)
+                        args.push(e.str_val(key)?)
                         args.push(Value.Cell(pr.proxy))
                         return e.call_value(trap, handler, args)?
                     }
@@ -5384,7 +5386,7 @@ fn Engine.obj_lookup(mut e: Engine, id: u32, key: str) -> Value fails { Fault, J
     let mut_cur: u32 = id
     let depth = 0u32
     while mut_cur != 0u32 && depth < 64u32 {
-        match e.heap.obj_get(mut_cur, key.clone()) {
+        match e.heap.obj_get(mut_cur, key) {
             .Some(v) => return v,
             .None => {}
         }
@@ -5463,11 +5465,11 @@ fn Engine.get_prop_id(mut e: Engine, obj: Value, key_id: u32) -> Value fails { F
                     .Some(cached) => return cached,
                     .None => {
                         let key: str = e.heap.str_of(key_id)
-                        match parse_index(key.clone()) {
+                        match parse_index(key) {
                             .Some(i) => return e.heap.arr_get(id, i),
                             .None => {}
                         }
-                        let m: Value = e.array_method(key.clone())?
+                        let m: Value = e.array_method(key)?
                         let res: Value = match m {
                             .Undefined => e.object_method(key)?,
                             _ => m,
@@ -5487,7 +5489,7 @@ fn Engine.get_prop_id(mut e: Engine, obj: Value, key_id: u32) -> Value fails { F
                     .None => {
                         let key: str = e.heap.str_of(key_id)
                         let s: str = e.heap.str_of(id)
-                        match parse_index(key.clone()) {
+                        match parse_index(key) {
                             .Some(i) => {
                                 if i.to_u64() < utf8_char_count(s) {
                                     return e.str_val(utf8_char_at(s, i.to_u64()))?
@@ -5565,7 +5567,7 @@ fn Engine.get_prop(mut e: Engine, obj: Value, key: str) -> Value fails { Fault, 
                     if key == "length" {
                         return Value.Num(utf8_char_count(s).to_f64())
                     }
-                    match parse_index(key.clone()) {
+                    match parse_index(key) {
                         .Some(i) => {
                             if i.to_u64() < utf8_char_count(s) {
                                 return e.str_val(utf8_char_at(s, i.to_u64()))?
@@ -5580,18 +5582,18 @@ fn Engine.get_prop(mut e: Engine, obj: Value, key: str) -> Value fails { Fault, 
                     if key == "length" {
                         return Value.Num(e.heap.arr_len(id).to_f64())
                     }
-                    match parse_index(key.clone()) {
+                    match parse_index(key) {
                         .Some(i) => return e.heap.arr_get(id, i),
                         .None => {}
                     }
-                    let m: Value = e.array_method(key.clone())?
+                    let m: Value = e.array_method(key)?
                     match m {
                         .Undefined => e.object_method(key)?,
                         _ => m,
                     }
                 }
                 .Obj(_) => {
-                    let v: Value = e.obj_lookup(id, key.clone())?
+                    let v: Value = e.obj_lookup(id, key)?
                     match v {
                         .Undefined => {
                             // built-in error/object helpers
@@ -5769,7 +5771,7 @@ fn Engine.set_prop(mut e: Engine, obj: Value, key: str, val: Value) -> () fails 
                                 .Func(_) | .Native(_) => {
                                     let args: Vec<Value> = Vec.new<Value>()
                                     args.push(Value.Cell(pr.target))
-                                    args.push(e.str_val(key.clone())?)
+                                    args.push(e.str_val(key)?)
                                     args.push(val)
                                     args.push(Value.Cell(pr.proxy))
                                     let _ = e.call_value(trap, handler, args)?
@@ -5787,7 +5789,7 @@ fn Engine.set_prop(mut e: Engine, obj: Value, key: str, val: Value) -> () fails 
                 e.heap.obj_set(id, key, val)?
             }
             .Arr(_) => {
-                match parse_index(key.clone()) {
+                match parse_index(key) {
                     .Some(i) => e.heap.arr_set(id, i, val)?,
                     .None => {
                         if key == "length" {
@@ -6003,7 +6005,7 @@ fn Engine.has_prop(mut e: Engine, key: str, right: Value) -> bool fails { Fault,
     }
 }
 
-fn Engine.instanceof_val(mut e: Engine, left: Value, right: Value) -> bool fails { Fault, JsThrow } {
+fn Engine.instanceof_val(mut e: Engine, left: Value, right: Value) -> bool fails { Fault } {
     match left {
         .Cell(lid) => match e.heap.cell(lid) {
             .Obj(o) => {

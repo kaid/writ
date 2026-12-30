@@ -53,7 +53,7 @@ test "heap respects mem_limit" {
     let i = 0u64
     let failed = false
     while i < 10000u64 {
-        let ok: bool = try { let c: u32 = h.str_cell(s)?; true } catch { Fault.Oom => false }
+        let ok: bool = try { let _c: u32 = h.str_cell(s)?; true } catch { Fault.Oom => false }
         if !ok {
             failed = true
             break
