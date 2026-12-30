@@ -70,6 +70,8 @@ pub struct PanelItem {
     pub label: str,
     pub value: str,
     pub detail: str = "",
+    /// Extra text searched by fuzzy panel filters (empty falls back to label + value).
+    pub search: str = "",
 }
 
 pub struct Entry {
@@ -143,6 +145,8 @@ pub struct State {
     /// Active overlay panel and its selectable rows.
     pub panel: PanelKind = .None,
     pub panel_items: Vec<PanelItem> = [],
+    /// Unfiltered panel rows; the model panel keeps the full list and derives `panel_items`.
+    pub panel_all_items: Vec<PanelItem> = [],
     pub panel_cursor: u64 = 0u64,
     pub panel_loading: bool = false,
     /// Slash-command completion rows shown below the prompt while typing `/...`.
@@ -1653,6 +1657,11 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     s.tick += 1u64
 
     let input_h: u16 = if in_rows > 65535u64 { 65535u16 } else { in_rows.to_u16() }
+    let input_placeholder: str = if s.panel == .Models {
+        tr(s.lang, "panel.search.models")
+    } else {
+        tr(s.lang, "placeholder")
+    }
 
     v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
         // Header: brand, active model, and the loaded plugin ids.
@@ -1710,7 +1719,7 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
         v.row_keyed("input-row", width: .Fill, height: .fixed(input_h), gap: 1, padding: .x(1), background: th.raised, align: .Center) { v =>
             v.text("›", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
             if s.input.is_empty() {
-                v.input_box("input", tr(s.lang, "placeholder"), tui.InputOptions {
+                v.input_box("input", input_placeholder, tui.InputOptions {
                     foreground: th.text.foreground,
                     background: th.raised,
                     placeholder_color: th.faint.foreground,
@@ -1764,7 +1773,9 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 if s.panel_loading {
                     v.text(tr(s.lang, "panel.loading"), .{ width: .Fill, foreground: th.quiet.foreground })
                 } else if s.panel_items.len() == 0u64 {
-                    v.text(tr(s.lang, "panel.empty"), .{ width: .Fill, foreground: th.quiet.foreground })
+                    let filtering: bool = s.panel == .Models && s.panel_all_items.len() > 0u64 && s.input.text().trim().len() > 0u64
+                    let empty_key: str = if filtering { "panel.no_matches" } else { "panel.empty" }
+                    v.text(tr(s.lang, empty_key), .{ width: .Fill, foreground: th.quiet.foreground })
                 } else {
                     let total: u64 = s.panel_items.len()
                     let visible: u64 = std.num.min<u64>(total, 6u64)
@@ -2249,8 +2260,10 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
     if text == "/model" {
         s.panel = .Models
         s.panel_items = []
+        s.panel_all_items = []
         s.panel_cursor = 0u64
         s.panel_loading = true
+        s.input.clear()
         s.status = tr(s.lang, "status.loading_models")
         s.busy = true
         let _ = sink.send(Job.ListModels)
@@ -2478,28 +2491,109 @@ fn panel_move(mut s: State, delta: i64) {
 }
 
 fn close_panel(mut s: State) {
+    if s.panel == .Models { s.input.clear() }
     s.panel = .None
     s.panel_items = []
+    s.panel_all_items = []
     s.panel_cursor = 0u64
     s.panel_loading = false
     s.status = tr(s.lang, "status.ready")
     s.busy = false
 }
 
-fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) -> tui.Action {
+/// Scores a space-separated query against `target`: every term must fuzzy-match
+/// (case-insensitive subsequence via `tui.fuzzy_score`), and scores sum for ranking.
+priv fn fuzzy_terms_score(query: str, target: str) -> Option<i64> {
+    let needle: str = query.trim()
+    if needle.len() == 0u64 { return .Some(0i64) }
+    let terms: Vec<str> = needle.split(" ")
+    let total: i64 = 0i64
+    let matched: bool = false
+    for term in terms {
+        if term.len() == 0u64 { continue }
+        match tui.fuzzy_score(term, target) {
+            .Some(score) => {
+                total += score
+                matched = true
+            },
+            .None => return .None,
+        }
+    }
+    if matched { .Some(total) } else { .Some(0i64) }
+}
+
+priv fn panel_item_score(query: str, item: PanelItem) -> Option<i64> {
+    let target: str = if item.search.len() > 0u64 {
+        item.search.clone()
+    } else {
+        "${item.label} ${item.value}"
+    }
+    fuzzy_terms_score(query, target)
+}
+
+/// Rebuilds the model panel's visible rows from the full list and the input query,
+/// ranking fuzzy matches by descending score (stable on ties).
+priv fn rebuild_model_panel(mut s: State, reset_cursor: bool) {
+    if s.panel != .Models { return }
+    let query: str = s.input.text().trim().clone()
+    if query.len() == 0u64 {
+        s.panel_items = s.panel_all_items.clone()
+    } else {
+        let n: u64 = s.panel_all_items.len()
+        let scores: Vec<i64> = Vec.filled<i64>(n, 0i64)
+        let order: Vec<u64> = []
+        for i in 0..n {
+            let item = s.panel_all_items[i]
+            match panel_item_score(query, item) {
+                .Some(score) => {
+                    scores[i] = score
+                    order.push(i)
+                    let k = order.len() - 1u64
+                    while k > 0u64 {
+                        let prev_idx: u64 = order[k - 1u64]
+                        if scores[prev_idx] < scores[i] {
+                            order[k] = prev_idx
+                            order[k - 1u64] = i
+                            k -= 1u64
+                        } else { break }
+                    }
+                },
+                .None => (),
+            }
+        }
+        let filtered: Vec<PanelItem> = []
+        for idx in order {
+            filtered.push(s.panel_all_items[idx].clone())
+        }
+        s.panel_items = filtered
+    }
+    if reset_cursor {
+        s.panel_cursor = 0u64
+    } else {
+        let last: u64 = if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 }
+        s.panel_cursor = std.num.min<u64>(s.panel_cursor, last)
+    }
+}
+
+fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>) -> tui.Action {
+    let searchable: bool = s.panel == .Models
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return .None }
             let ctrl_c: bool = (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3)
-            if code == terminal.KEY_ESCAPE || code == 'q' || ctrl_c {
+            if code == terminal.KEY_ESCAPE || ctrl_c {
                 close_panel(mut s)
                 return .Redraw
             }
-            if code == terminal.KEY_UP || code == 'k' {
+            if !searchable && code == 'q' {
+                close_panel(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_UP || (!searchable && code == 'k') {
                 panel_move(mut s, -1i64)
                 return .Redraw
             }
-            if code == terminal.KEY_DOWN || code == 'j' {
+            if code == terminal.KEY_DOWN || (!searchable && code == 'j') {
                 panel_move(mut s, 1i64)
                 return .Redraw
             }
@@ -2564,6 +2658,27 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) 
                     .None => (),
                 }
             }
+            // The /model panel turns the prompt row into a live fuzzy search box: every
+            // non-navigation key edits the query, and the panel rows are re-filtered.
+            if searchable {
+                if code == 10u32 { return .None }
+                let act = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+                if act is .Changed { rebuild_model_panel(mut s, true) }
+                return .Redraw
+            }
+            .None
+        },
+        .Paste { span } => {
+            if !searchable { return .None }
+            let start: u64 = span.off.to_u64()
+            let end: u64 = start + span.len.to_u64()
+            if end <= rx.len() {
+                let raw: str = std.text.from_utf8_lossy(rx[start..end])
+                let one_line: str = raw.replace("\n", " ").replace("\r", " ")
+                let _ = s.input.paste(one_line)
+                rebuild_model_panel(mut s, true)
+                return .Redraw
+            }
             .None
         },
         .Mouse { kind, .. } => {
@@ -2583,7 +2698,7 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) 
 
 pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>) -> tui.Action {
     if s.panel != .None {
-        return handle_panel_key(mut s, ev, sink)
+        return handle_panel_key(mut s, ev, rx, sink)
     }
     match ev {
         .Key { code, mods, kind, us_key, .. } => {
@@ -3273,13 +3388,14 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                     let is_current: bool = label_matches_model(s.model, qualified)
                     let cur_mark: str = tr(s.lang, "panel.current")
                     let label: str = if is_current { "${base_label}${cur_mark}" } else { base_label }
-                    items.push(PanelItem { label, value: qualified })
+                    let search: str = "${qualified} ${c.provider} ${c.label}"
+                    items.push(PanelItem { label, value: qualified, search })
                 }
-                s.panel_items = items
-                s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
+                s.panel_all_items = items
+                rebuild_model_panel(mut s, false)
                 s.panel_loading = false
                 s.busy = false
-                s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_models") } else { tr(s.lang, "status.models") }
+                s.status = if s.panel_all_items.len() == 0u64 { tr(s.lang, "status.no_models") } else { tr(s.lang, "status.models") }
             }
             .Redraw
         },

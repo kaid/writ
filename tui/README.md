@@ -144,6 +144,12 @@ before releasing channels and shared flags.
   `PgUp`/`PgDn` and mouse wheel), `Enter` to act, `n` for a new session in the sessions panel,
   `Esc`/`q` to close. The transcript viewport shrinks accordingly while a panel or suggestion
   list is visible.
+- **Model fuzzy search**: opening `/model` turns the input row into a live search box
+  (placeholder `Search models...`). Typing filters and ranks the model list by case-insensitive
+  fuzzy subsequence match over provider, model id and display label; space-separated terms must
+  all match (for example `verc flash`). `↑↓`/`PgUp`/`PgDn`/mouse wheel move the selection,
+  `Enter` switches to the highlighted model, and `Esc` closes and clears the search. While the
+  model panel is open, letters such as `j`, `k` and `q` are search text rather than panel keys.
 - **Terminal activity / Rex Program Activity**: `writ.tui` (`tui/activity.blood`) is the terminal
   integration layer. It sets the tab title to `writ - <cwd basename>`, reports OSC 7501 program
   status (`working` while a turn/compaction runs, `blocked` while an approval or undo dialog

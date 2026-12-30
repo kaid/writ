@@ -76,11 +76,13 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "panel.title.efforts" { return pick(zh, "effort", "effort") }
     if key == "panel.hint.jobs" { return pick(zh, "↑↓/jk select · Enter kill · Esc close", "↑↓/jk 选择 · Enter 终止 · Esc 关闭") }
     if key == "panel.hint.sessions" { return pick(zh, "↑↓/jk select · Enter resume · n new · Esc close", "↑↓/jk 选择 · Enter 恢复 · n 新建 · Esc 关闭") }
-    if key == "panel.hint.models" { return pick(zh, "↑↓/jk select · Enter switch model · Esc close", "↑↓/jk 选择 · Enter 切换模型 · Esc 关闭") }
+    if key == "panel.hint.models" { return pick(zh, "↑↓ select · type to filter · Enter switch model · Esc close", "↑↓ 选择 · 输入筛选 · Enter 切换模型 · Esc 关闭") }
     if key == "panel.hint.providers" { return pick(zh, "↑↓/jk select · Enter switch provider · Esc close", "↑↓/jk 选择 · Enter 切换 provider · Esc 关闭") }
     if key == "panel.hint.efforts" { return pick(zh, "↑↓/jk select · Enter set effort · Esc close", "↑↓/jk 选择 · Enter 设置 effort · Esc 关闭") }
     if key == "panel.loading" { return pick(zh, "loading...", "加载中...") }
     if key == "panel.empty" { return pick(zh, "(empty)", "（空）") }
+    if key == "panel.no_matches" { return pick(zh, "no matches", "没有匹配项") }
+    if key == "panel.search.models" { return pick(zh, "Search models...", "搜索模型...") }
     if key == "panel.current" { return pick(zh, "  (current)", "  （当前）") }
     if key == "panel.messages" { return pick(zh, "messages", "条消息") }
     if key == "job.running" { return pick(zh, "running", "运行中") }

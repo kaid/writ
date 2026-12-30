@@ -614,6 +614,104 @@ test "model and jobs panels populate, select and send their actions" {
     assert m0 && m1 && m2 && m3
 }
 
+test "model panel turns the input into a live fuzzy search box" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("/model")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .Models
+    assert state.input.text() == ""
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Search models...")
+    let choices: Vec<writ.core.ModelChoice> = [
+        writ.core.ModelChoice { provider: "opencode", model: "iceman-contributor-free", label: "free" },
+        writ.core.ModelChoice { provider: "opencode", model: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
+        writ.core.ModelChoice { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
+    ]
+    assert on_ui(mut state, UiMsg.ModelsLoaded { choices }) is .Redraw
+    assert state.panel_items.len() == 3u64
+    // Typing is search text: q/j/k neither close nor navigate the model panel.
+    assert on_event(mut state, key('q'), b"", sink) is .Redraw
+    assert state.panel is .Models
+    assert state.input.text() == "q"
+    assert on_event(mut state, key(terminal.KEY_BACKSPACE), b"", sink) is .Redraw
+    assert state.input.text() == ""
+    assert state.panel_items.len() == 3u64
+    assert on_event(mut state, key('j'), b"", sink) is .Redraw
+    assert state.panel is .Models
+    assert state.input.text() == "j"
+    assert state.panel_cursor == 0u64
+    assert on_event(mut state, key(terminal.KEY_BACKSPACE), b"", sink) is .Redraw
+    // Multi-term fuzzy query narrows to the Vercel route.
+    let q: str = "verc flash"
+    for i in 0..q.len() {
+        assert on_event(mut state, key(q.byte(i).to_u32()), b"", sink) is .Redraw
+    }
+    assert state.input.text() == "verc flash"
+    assert state.panel_items.len() == 1u64
+    assert state.panel_items[0].value == "vercel/deepseek/deepseek-v4.1-flash"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("vercel · DeepSeek V4.1 Flash")
+    assert !app.contains("opencode · free")
+    // A query with no matches shows an empty-state row, not stale models.
+    state.input.set_text("zzzz")
+    rebuild_model_panel(mut state, true)
+    assert state.panel_items.len() == 0u64
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("no matches")
+    // Enter switches to the highlighted filtered model and clears the search box.
+    state.input.set_text("v4.1 flash")
+    rebuild_model_panel(mut state, true)
+    assert state.panel_items.len() == 2u64
+    let expected: str = state.panel_items[0].value.clone()
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .None
+    assert state.input.text() == ""
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 2u64
+    let l0 = match queued[0] { .ListModels => true, _ => false }
+    let s1 = match queued[1] { .SetModel { spec } => spec == expected, _ => false }
+    assert l0 && s1
+}
+
+test "model search survives refreshed lists and Esc clears it" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("/model")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert on_ui(mut state, UiMsg.ModelsLoaded { choices: [
+        writ.core.ModelChoice { provider: "opencode", model: "iceman-contributor-free", label: "free" },
+        writ.core.ModelChoice { provider: "opencode", model: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
+    ] }) is .Redraw
+    for c in [key('f'), key('l'), key('a')] {
+        assert on_event(mut state, c, b"", sink) is .Redraw
+    }
+    assert state.input.text() == "fla"
+    assert state.panel_items.len() == 1u64
+    // A refreshed provider list arrives after cache; the typed query still filters it.
+    assert on_ui(mut state, UiMsg.ModelsLoaded { choices: [
+        writ.core.ModelChoice { provider: "opencode", model: "iceman-contributor-free", label: "free" },
+        writ.core.ModelChoice { provider: "opencode", model: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
+        writ.core.ModelChoice { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash" },
+    ] }) is .Redraw
+    assert state.input.text() == "fla"
+    assert state.panel_items.len() == 2u64
+    // Paste is inserted as a single search line.
+    let pasted = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: 6u32 } }
+    assert on_event(mut state, pasted, b"x\ny\nz\n", sink) is .Redraw
+    assert state.input.text() == "flax y z "
+    assert on_event(mut state, key(terminal.KEY_ESCAPE), b"", sink) is .Redraw
+    assert state.panel is .None
+    assert state.input.text() == ""
+    assert state.panel_all_items.len() == 0u64
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
 test "mouse wheel scrolls the transcript and disables tail follow" {
     let jobs = std.sync.Channel.new<Job>(4)
     let sink = jobs.sink()
