@@ -1,0 +1,13 @@
+/// `writ.vercel`: Vercel AI Gateway provider (OpenAI-compatible chat-completions endpoint),
+/// wrapping the shared `writ.openai` engine.
+Package {
+    name: "writ.vercel"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+        Dep { name: "writ.openai", caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,5 +1,5 @@
-/// OpenCode Go/Zen model layer. Sends an OpenAI-compatible chat-completions request and maps
-/// the reply back to `writ.core.ModelReply` (text + tool calls).
+/// `writ.opencode`: OpenCode Go/Zen credentials, config and the thin provider layer over the
+/// shared `writ.openai` OpenAI-compatible engine.
 namespace writ.opencode
 
 pub const DEFAULT_BASE_URL: str = "https://opencode.ai/inference/go/openai/v1"
@@ -7,140 +7,6 @@ pub const DEFAULT_BASE_URL: str = "https://opencode.ai/inference/go/openai/v1"
 pub const DEFAULT_MODEL: str = "iceman-contributor-free"
 pub const DEFAULT_EFFORT: str = "high"
 pub const DEFAULT_MAX_TOKENS: u64 = 16384u64
-pub const REQUEST_TIMEOUT_MS: u64 = 180_000u64
-
-@derive(std.Json)
-pub struct ApiFunction {
-    pub name: str = "",
-    pub arguments: str = "",
-}
-
-@derive(std.Json)
-pub struct ApiToolCall {
-    pub id: str = "",
-    @std.Json(rename: "type") pub kind: str = "function",
-    @std.Json(rename: "function") pub func: ApiFunction = ApiFunction { name: "", arguments: "" },
-}
-
-@derive(std.Json)
-pub struct ApiMessage {
-    pub role: str,
-    @std.Json(omit_empty: true) pub content: Option<str> = .None,
-    @std.Json(omit_empty: true) pub tool_calls: Vec<ApiToolCall> = [],
-    @std.Json(omit_empty: true, rename: "tool_call_id") pub tool_call: str = "",
-    @std.Json(omit_empty: true) pub name: str = "",
-    @std.Json(omit_empty: true, rename: "reasoning_content") pub reasoning: Option<str> = .None,
-}
-
-@derive(std.Json)
-pub struct ApiToolDef {
-    pub name: str,
-    pub description: str = "",
-    @std.Json(raw: true) pub parameters: str = r#"{"type":"object","properties":{}}"#,
-}
-
-@derive(std.Json)
-pub struct ApiTool {
-    @std.Json(rename: "type") pub kind: str = "function",
-    @std.Json(rename: "function") pub func: ApiToolDef,
-}
-
-@derive(std.Json)
-pub struct ApiRequest {
-    pub model: str,
-    pub messages: Vec<ApiMessage>,
-    @std.Json(omit_empty: true) pub tools: Vec<ApiTool> = [],
-    pub stream: bool = false,
-    pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
-    @std.Json(omit_empty: true, rename: "reasoning_effort") pub effort: Option<str> = .None,
-}
-
-@derive(std.Json)
-pub struct ApiError {
-    pub message: str = "",
-}
-
-@derive(std.Json)
-pub struct ApiResponseMessage {
-    pub role: str = "",
-    pub content: Option<str> = .None,
-    @std.Json(rename: "reasoning_content") pub reasoning_content: Option<str> = .None,
-    pub reasoning: Option<str> = .None,
-    @std.Json(rename: "reasoning_text") pub reasoning_text: Option<str> = .None,
-    pub tool_calls: Vec<ApiToolCall> = [],
-}
-
-@derive(std.Json)
-pub struct ApiChoice {
-    pub message: ApiResponseMessage = ApiResponseMessage {},
-    pub finish_reason: str = "",
-}
-
-@derive(std.Json)
-pub struct ApiResponse {
-    pub choices: Vec<ApiChoice> = [],
-    pub error: Option<ApiError> = .None,
-}
-
-@derive(std.Json)
-struct ApiModel {
-    pub id: str = "",
-    pub name: Option<str> = .None,
-    @std.Json(rename: "type") pub kind: Option<str> = .None,
-}
-
-@derive(std.Json)
-struct ApiModelsResponse {
-    pub data: Vec<ApiModel> = [],
-}
-
-@derive(std.Json)
-struct CachedModelChoice {
-    pub model: str = "",
-    pub label: str = "",
-}
-
-@derive(std.Json)
-struct ModelCacheFile {
-    pub fetched_at_ns: u64 = 0u64,
-    pub models: Vec<CachedModelChoice> = [],
-}
-
-pub const MODELS_CACHE_TTL_NS: u64 = 300_000_000_000u64
-
-@derive(std.Json)
-pub struct StreamFunction {
-    pub name: str = "",
-    pub arguments: str = "",
-}
-
-@derive(std.Json)
-pub struct StreamToolCall {
-    pub index: u64 = 0,
-    pub id: str = "",
-    @std.Json(rename: "function") pub func: StreamFunction = StreamFunction { name: "", arguments: "" },
-}
-
-@derive(std.Json)
-pub struct StreamDelta {
-    pub content: Option<str> = .None,
-    @std.Json(rename: "reasoning_content") pub reasoning_content: Option<str> = .None,
-    pub reasoning: Option<str> = .None,
-    @std.Json(rename: "reasoning_text") pub reasoning_text: Option<str> = .None,
-    pub tool_calls: Vec<StreamToolCall> = [],
-}
-
-@derive(std.Json)
-pub struct StreamChoice {
-    pub delta: StreamDelta = StreamDelta {},
-    pub finish_reason: Option<str> = .None,
-}
-
-@derive(std.Json)
-pub struct StreamChunk {
-    pub choices: Vec<StreamChoice> = [],
-    pub error: Option<ApiError> = .None,
-}
 
 @derive(std.Json)
 struct CredentialEntry {
@@ -389,698 +255,90 @@ priv fn parse_console_credential(text: str) -> Option<Credential> {
     Option.Some(Credential { api_key: cred.access.clone(), org_id: cred.org_id.clone() })
 }
 
-priv fn to_api_message(m: writ.core.Message) -> ApiMessage {
-    match m.role {
-        .System => ApiMessage { role: "system", content: .Some(m.content.clone()) },
-        .User => ApiMessage { role: "user", content: .Some(m.content.clone()) },
-        .Assistant => {
-            let calls: Vec<ApiToolCall> = []
-            for tc in m.tool_calls {
-                calls.push(ApiToolCall {
-                    id: tc.id.clone(),
-                    func: ApiFunction { name: tc.name.clone(), arguments: tc.arguments.clone() },
-                })
-            }
-            let content: Option<str> = if m.content.len() > 0 { .Some(m.content.clone()) } else { .None }
-            let reasoning: Option<str> = if m.reasoning.len() > 0 { .Some(m.reasoning.clone()) } else { .None }
-            ApiMessage { role: "assistant", content, reasoning, tool_calls: calls }
-        },
-        .Tool => ApiMessage {
-            role: "tool",
-            content: .Some(m.content.clone()),
-            tool_call: m.tool_call_id.clone(),
-            name: m.name.clone(),
-        },
-    }
-}
-
-priv fn build_api_request(
-    model: str,
-    effort: str,
-    max_tokens: u64,
-    stream: bool,
-    req: writ.core.ModelRequest,
-) -> ApiRequest {
-    let messages: Vec<ApiMessage> = []
-    messages.push(ApiMessage { role: "system", content: .Some(req.system.clone()) })
-    for m in req.messages {
-        messages.push(to_api_message(m))
-    }
-    let tools: Vec<ApiTool> = []
-    for t in req.tools {
-        tools.push(ApiTool {
-            func: ApiToolDef {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                parameters: t.parameters.clone(),
-            },
-        })
-    }
-    let effort_opt: Option<str> = if effort.len() > 0 { .Some(effort.clone()) } else { .None }
-    ApiRequest {
-        model: model.clone(),
-        messages,
-        tools,
-        stream,
-        effort: effort_opt,
-    }
-}
-
-priv fn trim_slash(url: str) -> str {
-    if url.ends_with("/") {
-        url[0..url.len() - 1u64].clone()
-    } else {
-        url.clone()
-    }
-}
-
-priv fn client_error_text(err: http.ClientError) -> str {
-    match err {
-        http.ClientError.Request { url, kind, .. } => "request to ${url}: ${kind}",
-        http.ClientError.Response { status, kind, .. } => "response status ${status}: ${kind}",
-    }
-}
-
-priv fn first_reasoning(a: Option<str>, b: Option<str>, c: Option<str>) -> Option<str> {
-    if a is .Some(v) {
-        if v.len() > 0u64 { return Option.Some(v.clone()) }
-    }
-    if b is .Some(v) {
-        if v.len() > 0u64 { return Option.Some(v.clone()) }
-    }
-    if c is .Some(v) {
-        if v.len() > 0u64 { return Option.Some(v.clone()) }
-    }
-    Option.None
-}
-
-priv fn is_quota_text(detail: str) -> bool {
-    let lower: str = std.text.lower(detail)
-    lower.contains("insufficient_quota")
-        || lower.contains("insufficient balance")
-        || lower.contains("insufficient_balance")
-        || lower.contains("available balance")
-        || lower.contains("out of budget")
-        || lower.contains("quota exceeded")
-        || lower.contains("quota")
-        || lower.contains("billing")
-        || lower.contains("monthly usage limit")
-        || lower.contains("usage limit reached")
-        || lower.contains("freeusagelimiterror")
-        || lower.contains("gousagelimiterror")
-}
-
-/// Maps an HTTP error status/body to writ.core's structured error class.
-priv fn classify_http(status: u16, detail: str) -> (writ.core.ModelErrorKind, bool) {
-    let quota: bool = is_quota_text(detail)
-    if status == 402u16 { return (writ.core.ModelErrorKind.Quota, false) }
-    if status == 401u16 { return (writ.core.ModelErrorKind.Auth, false) }
-    if status == 403u16 {
-        if quota { return (writ.core.ModelErrorKind.Quota, false) }
-        return (writ.core.ModelErrorKind.Auth, false)
-    }
-    if status == 429u16 {
-        if quota { return (writ.core.ModelErrorKind.Quota, false) }
-        return (writ.core.ModelErrorKind.RateLimit, true)
-    }
-    if status == 408u16 || status == 409u16 || (status >= 500u16 && status <= 599u16) {
-        return (writ.core.ModelErrorKind.Server, true)
-    }
-    return (writ.core.ModelErrorKind.Unknown, false)
-}
-
-/// Maps a provider error payload / SSE error frame (no HTTP status) to a structured class.
-priv fn classify_error_text(message: str) -> (writ.core.ModelErrorKind, bool) {
-    if is_quota_text(message) { return (writ.core.ModelErrorKind.Quota, false) }
-    let lower: str = std.text.lower(message)
-    if lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("too many requests")
-        || lower.contains("overloaded") {
-        return (writ.core.ModelErrorKind.RateLimit, true)
-    }
-    if lower.contains("unauthorized") || lower.contains("invalid api key") || lower.contains("invalid_api_key")
-        || lower.contains("forbidden") || lower.contains("authentication") {
-        return (writ.core.ModelErrorKind.Auth, false)
-    }
-    if lower.contains("timeout") || lower.contains("timed out") || lower.contains("temporarily")
-        || lower.contains("unavailable") || lower.contains("overloaded") || lower.contains("internal error")
-        || lower.contains("server error") {
-        return (writ.core.ModelErrorKind.Server, true)
-    }
-    return (writ.core.ModelErrorKind.Unknown, false)
-}
-
-priv fn parse_retry_after_ms(headers: http.ClientHeaders) -> Option<u64> {
-    if headers.get("retry-after-ms") is .Some(raw) {
-        let value: Option<f64> = try {
-            Option.Some(std.num.parse_f64(raw.trim())?)
-        } catch {
-            std.Malformed { .. } => Option.None,
-        }
-        if value is .Some(ms) {
-            if ms <= 0.0 { return Option.Some(0u64) }
-            let cap: u64 = 3_600_000u64
-            if ms >= cap.to_f64() { return Option.Some(cap) }
-            return Option.Some(ms.to_u64())
-        }
-    }
-    if headers.get("retry-after") is .Some(raw) {
-        let value: Option<f64> = try {
-            Option.Some(std.num.parse_f64(raw.trim())?)
-        } catch {
-            std.Malformed { .. } => Option.None,
-        }
-        if value is .Some(seconds) {
-            if seconds <= 0.0 { return Option.Some(0u64) }
-            let ms: f64 = seconds * 1000.0
-            let cap: u64 = 3_600_000u64
-            if ms >= cap.to_f64() { return Option.Some(cap) }
-            return Option.Some(ms.to_u64())
-        }
-    }
-    Option.None
-}
-
-priv fn add_header(move request: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { writ.core.ModelError } {
-    try {
-        request.with_header(name, value)?
-    } catch {
-        http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode ${name} header", kind: .Auth },
-        http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode ${name} header", kind: .Auth },
-        http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode ${name} header", kind: .Auth },
-        http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "invalid OpenCode ${name} header", kind: .Auth },
-    }
-}
-
-priv fn optional_header(move request: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { writ.core.ModelError } {
-    if value.len() == 0u64 { return request }
-    add_header(move request, name, value)?
-}
-
-priv fn build_http_request(cfg: OpenCodeConfig, body: str, stream: bool) -> http.ClientRequest fails { writ.core.ModelError } {
-    let url: str = "${trim_slash(cfg.base_url)}/chat/completions"
-    let request0: http.ClientRequest = http.ClientRequest.post(url).with_json_body(body)
-    let request1: http.ClientRequest = try {
-        request0.with_bearer(cfg.api_key)?
-    } catch {
-        http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
-        http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
-        http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
-        http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "empty OpenCode credential", kind: .Auth },
-    }
-    let request2: http.ClientRequest = optional_header(move request1, "x-opencode-org-id", cfg.org_id)?
-    let request3: http.ClientRequest = add_header(move request2, "x-opencode-session", cfg.session_id)?
-    let request4: http.ClientRequest = add_header(move request3, "x-opencode-client", "writ")?
-    let request5: http.ClientRequest = add_header(move request4, "User-Agent", "writ/0.1.0")?
-    let request6: http.ClientRequest = add_header(move request5, "Accept", if stream { "text/event-stream" } else { "application/json" })?
-    request6.with_timeout(if stream {
-        http.ClientTimeout {
-            connect_ms: 10_000u64,
-            headers_ms: 120_000u64,
-            total_ms: 0u64,
-            idle_ms: 120_000u64,
-        }
-    } else {
-        http.ClientTimeout {
-            connect_ms: 10_000u64,
-            headers_ms: 120_000u64,
-            total_ms: REQUEST_TIMEOUT_MS,
-            idle_ms: 60_000u64,
-        }
-    })
-}
-
-priv const MODELS_TIMEOUT_MS: u64 = 6_000u64
-
-priv fn build_models_request(cfg: OpenCodeConfig) -> http.ClientRequest fails { writ.core.ModelError } {
-    let url: str = "${trim_slash(cfg.base_url)}/models"
-    let request0: http.ClientRequest = http.ClientRequest.get(url)
-    let request1: http.ClientRequest = if cfg.api_key.len() > 0u64 {
-        try {
-            request0.with_bearer(cfg.api_key)?
-        } catch {
-            http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
-            http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
-            http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
-            http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "empty OpenCode credential", kind: .Auth },
-        }
-    } else {
-        request0
-    }
-    let request2: http.ClientRequest = optional_header(move request1, "x-opencode-org-id", cfg.org_id)?
-    let request3: http.ClientRequest = add_header(move request2, "x-opencode-session", cfg.session_id)?
-    let request4: http.ClientRequest = add_header(move request3, "x-opencode-client", "writ")?
-    let request5: http.ClientRequest = add_header(move request4, "User-Agent", "writ/0.1.0")?
-    let request6: http.ClientRequest = add_header(move request5, "Accept", "application/json")?
-    request6.with_timeout(http.ClientTimeout {
-        connect_ms: 3_000u64,
-        headers_ms: 5_000u64,
-        total_ms: MODELS_TIMEOUT_MS,
-        idle_ms: 5_000u64,
-    })
-}
-
-priv fn fetch_remote_models(cfg: OpenCodeConfig) -> Vec<writ.core.ModelChoice> needs { http.Client } {
-    let request_opt: Option<http.ClientRequest> = try {
-        Option.Some(build_models_request(cfg)?)
-    } catch {
-        writ.core.ModelError { .. } => Option.None,
-    }
-    let .Some(request) = request_opt else { return [] }
-    let response: http.ClientResponse = try {
-        http.Client.execute(request)?
-    } catch {
-        http.ClientError.Request { .. } => return [],
-        http.ClientError.Response { .. } => return [],
-    }
-    if response.status < 200u16 || response.status >= 300u16 { return [] }
-    let decoded: ApiModelsResponse = try {
-        response.json<ApiModelsResponse>()?
-    } catch {
-        http.ClientError.Request { .. } => return [],
-        http.ClientError.Response { .. } => return [],
-    }
+priv fn opencode_fallback_models() -> Vec<writ.core.ModelChoice> {
     let out: Vec<writ.core.ModelChoice> = []
-    for m in decoded.data {
-        let id: str = m.id.trim().clone()
-        if id.len() == 0u64 { continue }
-        if m.kind is .Some(k) {
-            if k != "chat" { continue }
-        }
-        let seen = false
-        for c in out { if c.model == id { seen = true } }
-        if seen { continue }
-        let name: str = match m.name { .Some(v) => v.trim().clone(), .None => "" }
-        let label: str = if name.len() > 0u64 && name != id { "${name}  (${id})" } else { id.clone() }
-        out.push(writ.core.ModelChoice { model: id, label })
-    }
+    out.push(writ.core.ModelChoice { model: "iceman-contributor-free", label: "iceman-contributor-free (free)" })
+    out.push(writ.core.ModelChoice { model: "deepseek-v4.1-flash", label: "deepseek-v4.1-flash" })
+    out.push(writ.core.ModelChoice { model: "beam-contributor", label: "beam-contributor (free)" })
     out
 }
 
-priv fn read_disk_models(cfg: OpenCodeConfig) -> (Vec<writ.core.ModelChoice>, u64) needs { std.sys.Fs } {
-    if cfg.cache_path.len() == 0u64 { return ([], 0u64) }
-    let text: str = try {
-        std.sys.Fs.read_text(cfg.cache_path)?
-    } catch {
-        std.sys.IoError { .. } => return ([], 0u64),
-        std.Malformed { .. } => return ([], 0u64),
+pub fn engine_config(cfg: OpenCodeConfig) -> writ.openai.OpenAiConfig {
+    writ.openai.OpenAiConfig {
+        api_key: cfg.api_key.clone(),
+        org_id: cfg.org_id.clone(),
+        base_url: cfg.base_url.clone(),
+        model: cfg.model.clone(),
+        effort: cfg.effort.clone(),
+        session_id: cfg.session_id.clone(),
+        max_tokens: cfg.max_tokens,
+        models: cfg.models.clone(),
+        cache_path: cfg.cache_path.clone(),
+        org_header: "x-opencode-org-id",
+        session_header: "x-opencode-session",
+        client_header: "x-opencode-client",
+        client_value: "writ",
+        user_agent: "writ/0.1.0",
+        model_kind: "chat",
+        model_require_tool_use: false,
+        fallback_models: opencode_fallback_models(),
     }
-    let file: ModelCacheFile = try {
-        std.json.decode<ModelCacheFile>(text)?
-    } catch {
-        std.json.Bad { .. } => return ([], 0u64),
-    }
-    let out: Vec<writ.core.ModelChoice> = []
-    for m in file.models {
-        if m.model.len() > 0u64 {
-            let label: str = if m.label.len() > 0u64 { m.label.clone() } else { m.model.clone() }
-            out.push(writ.core.ModelChoice { model: m.model.clone(), label })
-        }
-    }
-    (out, file.fetched_at_ns)
 }
 
-priv fn write_disk_models(cfg: OpenCodeConfig, choices: Vec<writ.core.ModelChoice>, fetched_at_ns: u64) needs { std.sys.Fs } {
-    if cfg.cache_path.len() == 0u64 { return }
-    let parent: str = std.path.parent(cfg.cache_path) ?? ""
-    if parent.len() > 0u64 {
-        let made: bool = try {
-            std.sys.Fs.make_dir_all(parent)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        let _ = made
-    }
-    let cached: Vec<CachedModelChoice> = []
-    for c in choices {
-        cached.push(CachedModelChoice { model: c.model.clone(), label: c.label.clone() })
-    }
-    let body: str = std.json.encode<ModelCacheFile>(ModelCacheFile { fetched_at_ns, models: cached })
-    let written: bool = try {
-        std.sys.Fs.write(cfg.cache_path, std.bytes.of_str(body))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    let _ = written
+priv fn engine_from_config(cfg: OpenCodeConfig) -> writ.openai.Engine {
+    let ready: writ.openai.OpenAiConfig = engine_config(cfg)
+    writ.openai.engine_new(move ready)
 }
 
-priv fn merge_model_choices(cfg: OpenCodeConfig, base: Vec<writ.core.ModelChoice>) -> Vec<writ.core.ModelChoice> {
-    let out: Vec<writ.core.ModelChoice> = []
-    if base.len() > 0u64 {
-        for c in base { out.push(c.clone()) }
-    } else {
-        out.push(writ.core.ModelChoice { model: "iceman-contributor-free", label: "iceman-contributor-free (free)" })
-        out.push(writ.core.ModelChoice { model: "deepseek-v4.1-flash", label: "deepseek-v4.1-flash" })
-        out.push(writ.core.ModelChoice { model: "beam-contributor", label: "beam-contributor (free)" })
-    }
-    for m in cfg.models {
-        let seen = false
-        for c in out { if c.model == m { seen = true } }
-        if !seen { out.push(writ.core.ModelChoice { model: m.clone(), label: m.clone() }) }
-    }
-    if cfg.model.len() > 0u64 {
-        let seen = false
-        for c in out { if c.model == cfg.model { seen = true } }
-        if !seen { out.push(writ.core.ModelChoice { model: cfg.model.clone(), label: cfg.model.clone() }) }
-    }
-    out
-}
-
-priv fn model_state(initial: OpenCodeConfig) -> std.sync.Shared<std.sync.Mutex<OpenCodeConfig>> {
-    std.sync.Shared.new_mutex<OpenCodeConfig>(initial.clone())
-}
-
-pub layer OpenCodeModel(move initial_config: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs } {
-    let state: std.sync.Shared<std.sync.Mutex<OpenCodeConfig>> = model_state(initial_config)
-    let remote_models: std.sync.Shared<std.sync.Mutex<Vec<writ.core.ModelChoice>>> = std.sync.Shared.new_mutex<Vec<writ.core.ModelChoice>>([])
-    let models_fetched_ns: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs } {
+    let engine: writ.openai.Engine = engine_from_config(cfg);
+    defer writ.openai.release_engine(move engine);
 
     fn complete(req: writ.core.ModelRequest) -> writ.core.ModelReply fails { writ.core.ModelError } {
-        let cfg: OpenCodeConfig = std.sync.Shared.with_mutex(state, { c => c.clone() })
-        if cfg.api_key.len() == 0 {
-            fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
-        }
-        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, false, req)
-        let body: str = std.json.encode<ApiRequest>(api_req)
-        let request: http.ClientRequest = build_http_request(cfg, body, false)?
-
-        let response: http.ClientResponse = try {
-            http.Client.execute(request)?
-        } catch {
-            err => fail writ.core.ModelError { message: "OpenCode request failed: ${client_error_text(err)}", kind: .Network, retryable: true },
-        }
-        let retry_after_ms: Option<u64> = parse_retry_after_ms(response.headers)
-        if response.status < 200u16 || response.status >= 300u16 {
-            let detail: str = try {
-                response.text()?
-            } catch {
-                err => client_error_text(err),
-            }
-            let clipped: str = if detail.len() > 400u64 { detail[0..400u64].clone() } else { detail.clone() }
-            let (ekind, eretry) = classify_http(response.status, detail)
-            fail writ.core.ModelError {
-                message: "OpenCode returned HTTP ${response.status}: ${clipped}",
-                kind: ekind,
-                retryable: eretry,
-                retry_after_ms,
-            }
-        }
-        let decoded: ApiResponse = try {
-            response.json<ApiResponse>()?
-        } catch {
-            err => fail writ.core.ModelError { message: "OpenCode returned invalid JSON: ${client_error_text(err)}" },
-        }
-        if decoded.error is .Some(e) {
-            let (ekind, eretry) = classify_error_text(e.message)
-            fail writ.core.ModelError { message: "OpenCode error: ${e.message}", kind: ekind, retryable: eretry }
-        }
-        if decoded.choices.len() == 0 {
-            fail writ.core.ModelError { message: "OpenCode returned no choices" }
-        }
-        let choice = decoded.choices[0]
-        let text: str = choice.message.content ?? ""
-        let reasoning: str = first_reasoning(choice.message.reasoning_content, choice.message.reasoning, choice.message.reasoning_text) ?? ""
-        let calls: Vec<writ.core.ToolCall> = []
-        for tc in choice.message.tool_calls {
-            calls.push(writ.core.ToolCall {
-                id: tc.id.clone(),
-                name: tc.func.name.clone(),
-                arguments: tc.func.arguments.clone(),
-            })
-        }
-        writ.core.ModelReply { text: text.clone(), tool_calls: calls, reasoning: reasoning.clone(), effort: cfg.effort.clone(), finish_reason: choice.finish_reason.clone() }
+        writ.openai.complete(engine, req)?
     }
+
     fn stream(
         req: writ.core.ModelRequest,
         on_event: |writ.core.ModelStreamEvent| -> (),
         cancelled: || -> bool,
     ) -> writ.core.ModelReply fails { writ.core.ModelError } {
-        if cancelled() {
-            fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
-        }
-        let cfg: OpenCodeConfig = std.sync.Shared.with_mutex(state, { c => c.clone() })
-        if cfg.api_key.len() == 0 {
-            fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
-        }
-        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, true, req)
-        let body: str = std.json.encode<ApiRequest>(api_req)
-        let request: http.ClientRequest = build_http_request(cfg, body, true)?
-
-        let opened: http.OpenedResponse = try {
-            http.Client.open(request)?
-        } catch {
-            err => fail writ.core.ModelError { message: "OpenCode stream request failed: ${client_error_text(err)}", kind: .Network, retryable: true },
-        }
-        let (status, headers, body_handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
-        defer http.BodyHandle.close_quiet(move body_handle)
-        let retry_after_ms: Option<u64> = parse_retry_after_ms(headers)
-        if status < 200u16 || status >= 300u16 {
-            let detail: str = ""
-            let total: u64 = 0u64
-            let reading_err = true
-            while reading_err && total < 1024u64 {
-                let got: Option<http.ClientBodyChunk> = try {
-                    Option.Some(http.Client.read_body(mut body_handle, 512u64)?)
-                } catch {
-                    http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
-                }
-                match got {
-                    .None => reading_err = false,
-                    .Some(chunk) => {
-                        if chunk.data.len() > 0u64 {
-                            detail.push(std.text.from_utf8_lossy(chunk.data.view_of()))
-                            total += chunk.data.len()
-                        }
-                        if chunk.done { reading_err = false }
-                    },
-                }
-            }
-            let clipped: str = if detail.len() > 400u64 { detail[0..400u64].clone() } else { detail.clone() }
-            let suffix: str = if clipped.trim().len() > 0u64 { ": ${clipped}" } else { "" }
-            let (ekind, eretry) = classify_http(status, detail)
-            fail writ.core.ModelError {
-                message: "OpenCode returned HTTP ${status}${suffix}",
-                kind: ekind,
-                retryable: eretry,
-                retry_after_ms,
-            }
-        }
-
-        let parser: http.SseParser = http.SseParser.new()
-        let full_text: str = ""
-        let full_reasoning: str = ""
-        let finish_reason: str = ""
-        let tool_calls: Vec<ApiToolCall> = []
-        let reading = true
-        while reading {
-            if cancelled() {
-                fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
-            }
-            let chunk: http.ClientBodyChunk = try {
-                http.Client.read_body(mut body_handle, 8192u64)?
-            } catch {
-                err => fail writ.core.ModelError { message: "OpenCode stream read failed: ${client_error_text(err)}", kind: .Network, retryable: true },
-            }
-            if chunk.data.len() > 0u64 {
-                let at = 0u64
-                let more = true
-                while more {
-                    if cancelled() {
-                        fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
-                    }
-                    let ev_opt: Option<http.SseEvent> = try {
-                        parser.step(chunk.data.view_of(), mut at)?
-                    } catch {
-                        http.BadReply { .. } => Option.None,
-                    }
-                    match ev_opt {
-                        .None => more = false,
-                        .Some(ev) => {
-                            let data: str = ev.data
-                            if data == "[DONE]" {
-                                more = false
-                            } else {
-                                let parsed: StreamChunk = try {
-                                    std.json.decode<StreamChunk>(data)?
-                                } catch {
-                                    std.json.Bad { .. } => StreamChunk {},
-                                }
-                                if parsed.error is .Some(err) {
-                                    let (ekind, eretry) = classify_error_text(err.message)
-                                    fail writ.core.ModelError {
-                                        message: "OpenCode stream error: ${err.message}",
-                                        kind: ekind,
-                                        retryable: eretry,
-                                    }
-                                }
-                                for choice in parsed.choices {
-                                    if choice.finish_reason is .Some(fr) {
-                                        if fr.len() > 0u64 { finish_reason = fr.clone() }
-                                    }
-                                    if first_reasoning(choice.delta.reasoning_content, choice.delta.reasoning, choice.delta.reasoning_text) is .Some(r) {
-                                        full_reasoning.push(r)
-                                        on_event(writ.core.ModelStreamEvent.Reasoning { delta: r })
-                                    }
-                                    if choice.delta.content is .Some(c) {
-                                        if c.len() > 0u64 {
-                                            full_text.push(c)
-                                            on_event(writ.core.ModelStreamEvent.Text { delta: c.clone() })
-                                        }
-                                    }
-                                    for tc in choice.delta.tool_calls {
-                                        let idx: u64 = tc.index
-                                        let need: u64 = idx + 1u64
-                                        if tool_calls.len() < need {
-                                            tool_calls.reserve(need - tool_calls.len())
-                                            while tool_calls.len() < need {
-                                                tool_calls.push(ApiToolCall {
-                                                    id: "",
-                                                    func: ApiFunction { name: "", arguments: "" },
-                                                })
-                                            }
-                                        }
-                                        if tc.id.len() > 0u64 {
-                                            tool_calls[idx].id = tc.id.clone()
-                                        }
-                                        if tc.func.name.len() > 0u64 {
-                                            tool_calls[idx].func.name = tc.func.name.clone()
-                                        }
-                                        if tc.func.arguments.len() > 0u64 {
-                                            tool_calls[idx].func.arguments.push(tc.func.arguments)
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                    }
-                }
-            }
-            if chunk.done {
-                reading = false
-            }
-        }
-        if cancelled() {
-            fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
-        }
-        let out_calls: Vec<writ.core.ToolCall> = []
-        for tc in tool_calls {
-            out_calls.push(writ.core.ToolCall {
-                id: tc.id.clone(),
-                name: tc.func.name.clone(),
-                arguments: tc.func.arguments.clone(),
-            })
-        }
-        writ.core.ModelReply { text: full_text.clone(), tool_calls: out_calls, reasoning: full_reasoning.clone(), effort: cfg.effort.clone(), finish_reason: finish_reason.clone() }
+        writ.openai.stream(engine, req, on_event, cancelled)?
     }
 
     fn current() -> str {
-        std.sync.Shared.with_mutex(state, { c => "${c.model} · ${c.effort}" })
+        writ.openai.current(engine)
     }
 
     fn current_model() -> str {
-        std.sync.Shared.with_mutex(state, { c => c.model.clone() })
+        writ.openai.current_model(engine)
     }
 
     fn select(spec: str) -> bool {
-        let trimmed: str = spec.trim().clone()
-        if trimmed.len() == 0u64 { return false }
-        let model: str = ""
-        let effort: str = ""
-        let count = 0u64
-        for part in trimmed.split(" ") {
-            if part.len() > 0u64 {
-                if count == 0u64 {
-                    model = part.clone()
-                } else if count == 1u64 {
-                    effort = part.clone()
-                }
-                count += 1u64
-            }
-        }
-        if count == 0u64 || count > 2u64 { return false }
-        if effort.len() > 0u64 && effort != "low" && effort != "medium" && effort != "high" && effort != "max" {
-            return false
-        }
-        std.sync.Shared.with_mutex(state, { mut c =>
-            c.model = model.clone()
-            if effort.len() > 0u64 {
-                c.effort = effort.clone()
-            }
-        })
-        true
+        writ.openai.select(engine, spec)
     }
 
     fn choices() -> Vec<writ.core.ModelChoice> {
-        let cfg: OpenCodeConfig = std.sync.Shared.with_mutex(state, { c => c.clone() })
-        let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(remote_models, { list => list.clone() })
-        if cached.len() > 0u64 { return merge_model_choices(cfg, cached) }
-        let (disk, disk_stamp) = read_disk_models(cfg.clone())
-        if disk.len() > 0u64 {
-            let _ = std.sync.Shared.with_mutex(remote_models, { mut list =>
-                list.clear()
-                for c in disk { list.push(c.clone()) }
-            })
-            let _ = std.sync.Shared.with_mutex(models_fetched_ns, { mut v => v = disk_stamp })
-            return merge_model_choices(cfg, disk)
-        }
-        let fetched: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg.clone())
-        if fetched.len() > 0u64 {
-            let now: u64 = std.perf.now_ns()
-            let _ = std.sync.Shared.with_mutex(remote_models, { mut list =>
-                list.clear()
-                for c in fetched { list.push(c.clone()) }
-            })
-            let _ = std.sync.Shared.with_mutex(models_fetched_ns, { mut v => v = now })
-            write_disk_models(cfg, fetched, now)
-            return merge_model_choices(cfg, fetched)
-        }
-        merge_model_choices(cfg, [])
+        writ.openai.choices(engine)
     }
 
     fn refresh_choices() -> Vec<writ.core.ModelChoice> {
-        let cfg: OpenCodeConfig = std.sync.Shared.with_mutex(state, { c => c.clone() })
-        let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(remote_models, { list => list.clone() })
-        let cached_stamp: u64 = std.sync.Shared.with_mutex(models_fetched_ns, { v => v })
-        let now: u64 = std.perf.now_ns()
-        if cached.len() > 0u64 && cached_stamp > 0u64 && (now < cached_stamp || now - cached_stamp < MODELS_CACHE_TTL_NS) {
-            return merge_model_choices(cfg, cached)
-        }
-        let fetched: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg.clone())
-        if fetched.len() > 0u64 {
-            let _ = std.sync.Shared.with_mutex(remote_models, { mut list =>
-                list.clear()
-                for c in fetched { list.push(c.clone()) }
-            })
-            let _ = std.sync.Shared.with_mutex(models_fetched_ns, { mut v => v = now })
-            write_disk_models(cfg, fetched, now)
-            return merge_model_choices(cfg, fetched)
-        }
-        if cached.len() > 0u64 { return merge_model_choices(cfg, cached) }
-        let (disk, _) = read_disk_models(cfg.clone())
-        merge_model_choices(cfg, disk)
+        writ.openai.refresh_choices(engine)
     }
 
     fn current_effort() -> str {
-        std.sync.Shared.with_mutex(state, { c => c.effort.clone() })
+        writ.openai.current_effort(engine)
     }
 
     fn select_model(model: str) -> bool {
-        let trimmed: str = model.trim().clone()
-        if trimmed.len() == 0u64 || trimmed.contains(" ") || trimmed.contains("\n") { return false }
-        std.sync.Shared.with_mutex(state, { mut c => c.model = trimmed.clone() })
-        true
+        writ.openai.select_model(engine, model)
     }
 
     fn select_effort(effort: str) -> bool {
-        let value: str = effort.trim().clone()
-        if value != "low" && value != "medium" && value != "high" && value != "max" { return false }
-        std.sync.Shared.with_mutex(state, { mut c => c.effort = value.clone() })
-        true
+        writ.openai.select_effort(engine, effort)
     }
 
     fn efforts() -> Vec<str> {
-        ["low", "medium", "high", "max"]
+        writ.openai.efforts(engine)
     }
-
 }

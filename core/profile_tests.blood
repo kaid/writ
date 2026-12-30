@@ -5,6 +5,7 @@ priv fn full_host() -> PluginHost fails { ManifestError } {
     host.register(core_manifest(), "core")?
     host.register(Manifest { id: "writ.session", name: "session", version: "0.1.0", kind: "session" }, "session")?
     host.register(Manifest { id: "writ.opencode", name: "opencode", version: "0.1.0", kind: "model" }, "opencode")?
+    host.register(Manifest { id: "writ.vercel", name: "vercel", version: "0.1.0", kind: "model" }, "vercel")?
     host.register(Manifest { id: "writ.tools", name: "tools", version: "0.1.0", kind: "tools" }, "tools")?
     host.register(Manifest { id: "writ.background", name: "background", version: "0.1.0", kind: "tools" }, "background")?
     host.register(Manifest { id: "writ.subagent", name: "subagent", version: "0.1.0", kind: "tools" }, "subagent")?
@@ -33,7 +34,7 @@ test "default profile validates against the full manifest host" {
 
 test "profile validation reports missing plugins and invalid layer choices" {
     let host = full_host()?
-    let missing = Profile { plugins: ["writ.core", "writ.session", "writ.opencode", "writ.tools", "writ.background", "writ.subagent", "writ.mcp", "writ.tui", "writ.nope"] }
+    let missing = Profile { plugins: ["writ.core", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.background", "writ.subagent", "writ.mcp", "writ.tui", "writ.nope"] }
     let missing_ok: bool = try {
         missing.validate(host)?
         false
@@ -61,6 +62,22 @@ test "profile validation reports missing plugins and invalid layer choices" {
     assert no_tools_ok
 }
 
+test "profile accepts vercel model only when writ.vercel is enabled" {
+    let host = full_host()?
+    let ok = Profile { plugins: ["writ.core", "writ.session", "writ.tools", "writ.vercel"], model: "vercel" }
+    ok.validate(host)?
+    let alias = Profile { plugins: ["writ.core", "writ.session", "writ.tools", "writ.vercel"], model: "vercel-ai-gateway" }
+    alias.validate(host)?
+    let missing = Profile { plugins: ["writ.core", "writ.session", "writ.tools"], model: "vercel" }
+    let refused: bool = try {
+        missing.validate(host)?
+        false
+    } catch {
+        ProfileError { message } => message.contains("requires writ.vercel"),
+    }
+    assert refused
+}
+
 test "profile defaults approval to off and rejects unknown policies" {
     let p = Profile.parse(r#"{"model":"echo"}"#)?
     assert p.approval == "off"
@@ -71,6 +88,23 @@ test "profile defaults approval to off and rejects unknown policies" {
         false
     } catch {
         ProfileError { message } => message.contains("profile approval"),
+    }
+    assert refused
+}
+
+
+test "profile defaults language to English and validates supported languages" {
+    let p = Profile.parse(r#"{"model":"echo"}"#)?
+    assert p.lang == "en"
+    let host = full_host()?
+    let zh = Profile { plugins: ["writ.core", "writ.session", "writ.tools"], model: "echo", lang: "zh" }
+    zh.validate(host)?
+    let bad = Profile { plugins: ["writ.core", "writ.session", "writ.tools"], model: "echo", lang: "klingon" }
+    let refused: bool = try {
+        bad.validate(host)?
+        false
+    } catch {
+        ProfileError { message } => message.contains("profile lang"),
     }
     assert refused
 }

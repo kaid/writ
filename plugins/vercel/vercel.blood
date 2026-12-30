@@ -1,0 +1,275 @@
+/// `writ.vercel`: Vercel AI Gateway credentials/config and the thin provider layer over the
+/// shared `writ.openai` OpenAI-compatible engine.
+namespace writ.vercel
+
+pub const DEFAULT_BASE_URL: str = "https://ai-gateway.vercel.sh/v1"
+pub const DEFAULT_MODEL: str = "deepseek/deepseek-v4.1-flash"
+pub const DEFAULT_EFFORT: str = "high"
+pub const DEFAULT_MAX_TOKENS: u64 = 16384u64
+
+pub struct VercelConfig {
+    pub api_key: str = "",
+    pub base_url: str = DEFAULT_BASE_URL,
+    pub model: str = DEFAULT_MODEL,
+    pub effort: str = DEFAULT_EFFORT,
+    pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+    pub models: Vec<str> = [],
+    pub cache_path: str = "",
+}
+
+@derive(std.Json)
+struct FileConfig {
+    pub model: Option<str> = .None,
+    pub effort: Option<str> = .None,
+    pub base_url: Option<str> = .None,
+    pub max_tokens: Option<u64> = .None,
+    pub models: Option<Vec<str>> = .None,
+}
+
+@derive(std.Json)
+struct AuthEntry {
+    pub key: str = "",
+    pub access: str = "",
+}
+
+@derive(std.Json)
+struct AuthFile {
+    @std.Json(rename: "vercel-ai-gateway") pub vercel: Option<AuthEntry> = .None,
+}
+
+priv fn env_or(primary: str, secondary: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) { return v.clone() }
+    if secondary.len() > 0u64 {
+        if std.sys.Env.var(secondary) is .Some(v) { return v.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Resolves the Vercel AI Gateway key: WRIT_VERCEL_API_KEY, AI_GATEWAY_API_KEY,
+/// VERCEL_OIDC_TOKEN, then pi's `~/.pi/agent/auth.json` `vercel-ai-gateway` entry.
+pub fn resolve_credential() -> str needs { std.sys.Env, std.sys.Fs } {
+    let direct: str = env_or("WRIT_VERCEL_API_KEY", "AI_GATEWAY_API_KEY", "")
+    if direct.len() > 0u64 { return direct }
+    let oidc: str = std.sys.Env.var("VERCEL_OIDC_TOKEN") ?? ""
+    if oidc.len() > 0u64 { return oidc }
+    let home: str = env_or("HOME", "USERPROFILE", "")
+    if home.len() == 0u64 { return "" }
+    let auth_path: str = std.path.join(home, ".pi/agent/auth.json")
+    if read_text_opt(auth_path) is .Some(text) {
+        let file: AuthFile = try {
+            std.json.decode<AuthFile>(text)?
+        } catch {
+            std.json.Bad { .. } => return "",
+        }
+        if file.vercel is .Some(e) {
+            if e.key.len() > 0u64 { return e.key.clone() }
+            if e.access.len() > 0u64 { return e.access.clone() }
+        }
+    }
+    ""
+}
+
+pub fn has_credential() -> bool needs { std.sys.Env, std.sys.Fs } {
+    resolve_credential().len() > 0u64
+}
+
+priv fn load_file_config() -> FileConfig needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let default_path: str = std.path.join(home, ".writ/vercel.json")
+    let path: str = std.sys.Env.var("WRIT_VERCEL_CONFIG") ?? default_path
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return FileConfig {},
+        std.Malformed { .. } => return FileConfig {},
+    }
+    try {
+        std.json.decode<FileConfig>(text)?
+    } catch {
+        std.json.Bad { .. } => FileConfig {},
+    }
+}
+
+priv fn choose(primary: str, secondary: str, from_file: Option<str>, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) { return v.clone() }
+    if secondary.len() > 0u64 {
+        if std.sys.Env.var(secondary) is .Some(v) { return v.clone() }
+    }
+    if from_file is .Some(v) { return v.clone() }
+    fallback.clone()
+}
+
+priv fn choose_u64(primary: str, secondary: str, from_file: Option<u64>, fallback: u64) -> u64 needs { std.sys.Env } {
+    if parse_positive_u64(std.sys.Env.var(primary)) is .Some(v) { return v }
+    if parse_positive_u64(std.sys.Env.var(secondary)) is .Some(v) { return v }
+    if from_file is .Some(v) {
+        if v >= 256u64 && v <= 131072u64 { return v }
+    }
+    fallback
+}
+
+priv fn parse_positive_u64(raw_opt: Option<str>) -> Option<u64> {
+    if raw_opt is .Some(raw) {
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64(raw)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        }
+        if parsed is .Some(v) {
+            if v >= 256u64 && v <= 131072u64 { return Option.Some(v) }
+        }
+    }
+    Option.None
+}
+
+priv fn split_models(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let m: str = part.trim().clone()
+        if m.len() > 0u64 && !out.contains(m) { out.push(m) }
+    }
+    out
+}
+
+priv fn configured_models(file: FileConfig) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("WRIT_VERCEL_MODELS") is .Some(raw) {
+        for m in split_models(raw) { out.push(m.clone()) }
+    } else if std.sys.Env.var("WRIT_MODELS") is .Some(raw) {
+        for m in split_models(raw) { out.push(m.clone()) }
+    }
+    if file.models is .Some(list) {
+        for raw in list {
+            let m: str = raw.trim().clone()
+            if m.len() > 0u64 && !out.contains(m) { out.push(m) }
+        }
+    }
+    out
+}
+
+priv fn default_cache_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("WRIT_VERCEL_MODELS_CACHE") is .Some(raw) {
+        if raw.trim().len() > 0u64 { return raw.trim().clone() }
+    }
+    if std.sys.Env.var("WRIT_MODELS_CACHE") is .Some(raw) {
+        if raw.trim().len() > 0u64 { return raw.trim().clone() }
+    }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0u64 { return "" }
+    let cache_home: str = std.sys.Env.var("XDG_CACHE_HOME") ?? std.path.join(home, ".cache")
+    std.path.join(cache_home, "writ/vercel-models.json")
+}
+
+/// Loads the Vercel AI Gateway key and model configuration.
+/// Precedence: WRIT_VERCEL_* then generic WRIT_* environment, then
+/// `~/.writ/vercel.json` (or `WRIT_VERCEL_CONFIG`), then built-in defaults.
+pub fn load_config() -> VercelConfig needs { std.sys.Env, std.sys.Fs } {
+    let file = load_file_config()
+    VercelConfig {
+        api_key: resolve_credential(),
+        base_url: choose("WRIT_VERCEL_BASE_URL", "WRIT_MODEL_BASE_URL", file.base_url, DEFAULT_BASE_URL),
+        model: choose("WRIT_VERCEL_MODEL", "WRIT_MODEL", file.model, DEFAULT_MODEL),
+        effort: choose("WRIT_VERCEL_EFFORT", "WRIT_EFFORT", file.effort, DEFAULT_EFFORT),
+        max_tokens: choose_u64("WRIT_VERCEL_MAX_TOKENS", "WRIT_MAX_TOKENS", file.max_tokens, DEFAULT_MAX_TOKENS),
+        models: configured_models(file),
+        cache_path: default_cache_path(),
+    }
+}
+
+priv fn fallback_models() -> Vec<writ.core.ModelChoice> {
+    let out: Vec<writ.core.ModelChoice> = []
+    out.push(writ.core.ModelChoice { model: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash (Vercel)" })
+    out.push(writ.core.ModelChoice { model: "deepseek/deepseek-v4-pro", label: "DeepSeek V4 Pro (Vercel)" })
+    out.push(writ.core.ModelChoice { model: "zai/glm-5.3", label: "GLM-5.3 (Vercel)" })
+    out
+}
+
+pub fn engine_config(cfg: VercelConfig) -> writ.openai.OpenAiConfig {
+    writ.openai.OpenAiConfig {
+        api_key: cfg.api_key.clone(),
+        org_id: "",
+        base_url: cfg.base_url.clone(),
+        model: cfg.model.clone(),
+        effort: cfg.effort.clone(),
+        session_id: "",
+        max_tokens: cfg.max_tokens,
+        models: cfg.models.clone(),
+        cache_path: cfg.cache_path.clone(),
+        org_header: "",
+        session_header: "",
+        client_header: "",
+        client_value: "",
+        user_agent: "writ/0.1.0",
+        model_kind: "language",
+        model_require_tool_use: true,
+        fallback_models: fallback_models(),
+    }
+}
+
+priv fn engine_from_config(cfg: VercelConfig) -> writ.openai.Engine {
+    let ready: writ.openai.OpenAiConfig = engine_config(cfg)
+    writ.openai.engine_new(move ready)
+}
+
+pub layer VercelModel(move cfg: VercelConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs } {
+    let engine: writ.openai.Engine = engine_from_config(cfg);
+    defer writ.openai.release_engine(move engine);
+
+    fn complete(req: writ.core.ModelRequest) -> writ.core.ModelReply fails { writ.core.ModelError } {
+        writ.openai.complete(engine, req)?
+    }
+
+    fn stream(
+        req: writ.core.ModelRequest,
+        on_event: |writ.core.ModelStreamEvent| -> (),
+        cancelled: || -> bool,
+    ) -> writ.core.ModelReply fails { writ.core.ModelError } {
+        writ.openai.stream(engine, req, on_event, cancelled)?
+    }
+
+    fn current() -> str {
+        writ.openai.current(engine)
+    }
+
+    fn current_model() -> str {
+        writ.openai.current_model(engine)
+    }
+
+    fn select(spec: str) -> bool {
+        writ.openai.select(engine, spec)
+    }
+
+    fn choices() -> Vec<writ.core.ModelChoice> {
+        writ.openai.choices(engine)
+    }
+
+    fn refresh_choices() -> Vec<writ.core.ModelChoice> {
+        writ.openai.refresh_choices(engine)
+    }
+
+    fn current_effort() -> str {
+        writ.openai.current_effort(engine)
+    }
+
+    fn select_model(model: str) -> bool {
+        writ.openai.select_model(engine, model)
+    }
+
+    fn select_effort(effort: str) -> bool {
+        writ.openai.select_effort(engine, effort)
+    }
+
+    fn efforts() -> Vec<str> {
+        writ.openai.efforts(engine)
+    }
+}

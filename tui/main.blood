@@ -45,6 +45,8 @@ pub enum UiMsg {
     Compacted { before_tokens: u64, after_tokens: u64, before_messages: u64, after_messages: u64 },
     SessionLoaded { id: str, messages: Vec<writ.core.Message> },
     Usage { tokens: u64, messages: u64 },
+    /// Provider-reported token usage for a finished model call (cache hit rate display).
+    ModelUsage { usage: writ.core.TokenUsage },
     JobsLoaded { jobs: Vec<writ.core.JobInfo> },
     SessionsLoaded { sessions: Vec<writ.core.SessionInfo> },
     ModelsLoaded { choices: Vec<writ.core.ModelChoice> },
@@ -99,6 +101,8 @@ pub struct State {
     pub cwd: str,
     /// Model label shown in the header (`iceman-contributor-free · low`, or `echo`).
     pub model: str = "echo",
+    /// UI language (`en` default, `zh` Simplified Chinese).
+    pub lang: str = "en",
     /// Comma-separated ids of the plugins registered in the manifest host.
     pub plugins: str = "writ.core",
     /// Current session id (persisted file name or generated id).
@@ -124,6 +128,10 @@ pub struct State {
     /// Rough context token estimate and message count, refreshed by the worker.
     pub tokens: u64 = 0u64,
     pub messages: u64 = 0u64,
+    /// Latest model call provider usage, used for the status-row cache hit rate.
+    pub prompt_tokens: u64 = 0u64,
+    pub cached_tokens: u64 = 0u64,
+    pub cache_hit_percent: Option<u64> = .None,
     /// Expand long tool output instead of showing its first 8 lines.
     pub expand_tools: bool = false,
     /// Active overlay panel and its selectable rows.
@@ -469,7 +477,7 @@ fn draw_assistant_text(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, table_w
     }
 }
 
-fn draw_tool_body(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, expanded: bool, entry_index: u64) {
+fn draw_tool_body(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, expanded: bool, lang: str, entry_index: u64) {
     let lines: Vec<str> = text.lines()
     let total: u64 = lines.len()
     let limit: u64 = if !expanded && total > 8u64 { 8u64 } else { total }
@@ -487,10 +495,11 @@ fn draw_tool_body(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, expanded: bo
     }
     if limit < total {
         let hidden: u64 = total - limit
-        v.text_untrusted("[... ${hidden} more lines — Ctrl+E or click to expand]", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+        let hidden_txt: str = "${hidden}"
+        v.text_untrusted(tf1(lang, "tool.more", hidden_txt), .{ width: .Fill, foreground: th.faint.foreground, dim: true })
         v.on_click(UiMsg.ToggleToolCard { index: entry_index })
     } else if expanded && total > 8u64 {
-        v.text_untrusted("[click or Ctrl+E to collapse]", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+        v.text_untrusted(tr(lang, "tool.collapse"), .{ width: .Fill, foreground: th.faint.foreground, dim: true })
         v.on_click(UiMsg.ToggleToolCard { index: entry_index })
     }
 }
@@ -587,7 +596,7 @@ priv fn build_transcript_lines(s: State, content_w: u64, method: ui.tokens.Width
             out.push("")
         } else if e.who == "tool" {
             let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
-            let state_word: str = if e.running { "running" } else if e.is_error { "failed" } else { "done" }
+            let state_word: str = if e.running { tr(s.lang, "tool.running") } else if e.is_error { tr(s.lang, "tool.failed") } else { tr(s.lang, "tool.done") }
             let head: str = "${running_marker} ${e.title}  [${state_word}]"
             out.push("")
             push_wrapped_prefixed(mut out, head, w, method)
@@ -602,14 +611,15 @@ priv fn build_transcript_lines(s: State, content_w: u64, method: ui.tokens.Width
             }
             if limit < total {
                 let hidden: u64 = total - limit
-                out.push("  ${fit_line("[... ${hidden} more lines — Ctrl+E or click to expand]", w, method)}")
+                let hidden_txt: str = "${hidden}"
+                out.push("  ${fit_line(tf1(s.lang, "tool.more", hidden_txt), w, method)}")
             } else if expanded && total > 8u64 {
-                out.push("  ${fit_line("[click or Ctrl+E to collapse]", w, method)}")
+                out.push("  ${fit_line(tr(s.lang, "tool.collapse"), w, method)}")
             }
             out.push("")
         } else if e.who == "error" {
             out.push("")
-            out.push("  ${fit_line("✗ error", w, method)}")
+            out.push("  ${fit_line(tr(s.lang, "error.label"), w, method)}")
             push_wrapped_prefixed(mut out, e.text, w, method)
             out.push("")
         } else if e.who == "info" {
@@ -618,13 +628,14 @@ priv fn build_transcript_lines(s: State, content_w: u64, method: ui.tokens.Width
             out.push("")
         } else {
             out.push("")
-            let label: str = if e.streaming { "● writ (writing)" } else { "● writ" }
+            let label: str = if e.streaming { tr(s.lang, "writ.writing") } else { "● writ" }
             out.push("  ${fit_line(label, w, method)}")
             if e.reasoning.len() > 0u64 {
+                let rlen: str = "${e.reasoning.len()}"
                 let tlabel: str = if e.show_reasoning {
-                    "▾ thinking (${e.reasoning.len()} chars) — click to hide"
+                    tf1(s.lang, "thinking.hide", rlen)
                 } else {
-                    "▸ thinking (${e.reasoning.len()} chars) — click to show"
+                    tf1(s.lang, "thinking.show", rlen)
                 }
                 out.push("  ${fit_line(tlabel, w, method)}")
                 if e.show_reasoning {
@@ -1013,9 +1024,9 @@ priv fn flush_pending_copy(mut s: State) needs { std.sys.Process, std.sys.Stdio 
     s.pending_copy = ""
     let n: u64 = text.len()
     if copy_to_clipboard(text) {
-        s.status = "copied ${n} chars"
+        s.status = tf1(s.lang, "status.copied", "${n}")
     } else {
-        s.status = "copy failed"
+        s.status = tr(s.lang, "status.copy_failed")
     }
 }
 
@@ -1102,8 +1113,8 @@ fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
         if s.entries.len() == 0u64 {
             v.col_keyed("empty", width: .Fill, padding: .xy(2, 2), gap: 1, background: th.base) { v =>
                 v.text("writ", foreground: cur_th.accent.foreground, attributes: cur_th.accent.attributes, bold: true)
-                v.text("A minimal replaceable harness: core + model + tools + TUI.", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
-                v.text("Type a message and press Enter. Shift+Enter adds a newline; /help lists commands.", .{ wrap: true, width: .Fill, foreground: th.faint.foreground, attributes: th.faint.attributes })
+                v.text(tr(s.lang, "empty.tagline"), foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+                v.text(tr(s.lang, "empty.hint"), .{ wrap: true, width: .Fill, foreground: th.faint.foreground, attributes: th.faint.attributes })
             }
         }
         for i in 0..s.entries.len() {
@@ -1116,17 +1127,17 @@ fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
             } else if e.who == "tool" {
                 let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
                 let marker_fg = if e.running { eth.accent.foreground } else if e.is_error { eth.danger.foreground } else { eth.ok.foreground }
-                let state_word: str = if e.running { "running" } else if e.is_error { "failed" } else { "done" }
+                let state_word: str = if e.running { tr(s.lang, "tool.running") } else if e.is_error { tr(s.lang, "tool.failed") } else { tr(s.lang, "tool.done") }
                 let head: str = "${running_marker} ${e.title}  [${state_word}]"
                 v.col_keyed("entry-$i", width: .Fill, background: eth.raised, padding: .xy(2, 1)) { v =>
                     v.text_untrusted(head, .{ width: .Fill, foreground: marker_fg, bold: true, wrap: true })
                     if e.text.len() > 0u64 {
-                        draw_tool_body(mut v, e.text, eth, entry_tools_expanded(s, e), i)
+                        draw_tool_body(mut v, e.text, eth, entry_tools_expanded(s, e), s.lang, i)
                     }
                 }
             } else if e.who == "error" {
                 v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
-                    v.text("✗ error", foreground: th.danger.foreground, attributes: th.danger.attributes, bold: true)
+                    v.text(tr(s.lang, "error.label"), foreground: th.danger.foreground, attributes: th.danger.attributes, bold: true)
                     v.text_untrusted(e.text, .{ wrap: true, width: .Fill, foreground: th.danger.foreground })
                 }
             } else if e.who == "info" {
@@ -1135,13 +1146,14 @@ fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
                 }
             } else {
                 v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
-                    let label: str = if e.streaming { "● writ (writing)" } else { "● writ" }
+                    let label: str = if e.streaming { tr(s.lang, "writ.writing") } else { "● writ" }
                     v.text(label, foreground: eth.accent.foreground, attributes: eth.accent.attributes, bold: true)
                     if e.reasoning.len() > 0u64 {
+                        let rlen: str = "${e.reasoning.len()}"
                         let tlabel: str = if e.show_reasoning {
-                            "▾ thinking (${e.reasoning.len()} chars) — click to hide"
+                            tf1(s.lang, "thinking.hide", rlen)
                         } else {
-                            "▸ thinking (${e.reasoning.len()} chars) — click to show"
+                            tf1(s.lang, "thinking.show", rlen)
                         }
                         v.text_untrusted(tlabel, .{ width: .Fill, foreground: eth.quiet.foreground, dim: true })
                         v.on_click(UiMsg.ToggleThinking { index: i })
@@ -1323,22 +1335,22 @@ fn approval_mode_next(mode: str) -> str {
     if mode == "off" { "dangerous" } else if mode == "dangerous" { "all" } else { "off" }
 }
 
-fn panel_title(kind: PanelKind) -> str {
+fn panel_title(kind: PanelKind, lang: str) -> str {
     match kind {
-        .Jobs => "jobs",
-        .Sessions => "sessions",
-        .Models => "models",
-        .Efforts => "effort",
+        .Jobs => tr(lang, "panel.title.jobs"),
+        .Sessions => tr(lang, "panel.title.sessions"),
+        .Models => tr(lang, "panel.title.models"),
+        .Efforts => tr(lang, "panel.title.efforts"),
         .None => "",
     }
 }
 
-fn panel_hint(kind: PanelKind) -> str {
+fn panel_hint(kind: PanelKind, lang: str) -> str {
     match kind {
-        .Jobs => "↑↓/jk select · Enter kill · Esc close",
-        .Sessions => "↑↓/jk select · Enter resume · n new · Esc close",
-        .Models => "↑↓/jk select · Enter switch model · Esc close",
-        .Efforts => "↑↓/jk select · Enter set effort · Esc close",
+        .Jobs => tr(lang, "panel.hint.jobs"),
+        .Sessions => tr(lang, "panel.hint.sessions"),
+        .Models => tr(lang, "panel.hint.models"),
+        .Efforts => tr(lang, "panel.hint.efforts"),
         .None => "",
     }
 }
@@ -1428,7 +1440,7 @@ fn draw_undo_confirm(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
     let preview: str = clip_line(preview_raw, 38u64)
     v.overlay("undo-confirm", tui.Overlay {
         anchor: .Center,
-        width: .fixed(46),
+        width: .fixed(54),
         height: .Hug,
         padding: .xy(2, 1),
         border: .Rounded,
@@ -1437,17 +1449,17 @@ fn draw_undo_confirm(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
         backdrop: true,
         backdrop_alpha: 120u8,
     }) { iv =>
-        iv.text("撤销这条消息及其之后的内容？", .{ foreground: th.text.foreground, bold: true })
+        iv.text(tr(s.lang, "undo.question"), .{ foreground: th.text.foreground, bold: true })
         iv.text_untrusted("› ${preview}", .{ width: .Fill, foreground: th.quiet.foreground })
         iv.row_keyed("undo-actions", width: .Fill, height: .fixed(1), gap: 1, align: .Center, justify: .End, background: th.overlay) { iv =>
-            iv.button("undo-yes", "是", UiMsg.UndoConfirm, tui.ButtonOptions {
+            iv.button("undo-yes", tr(s.lang, "btn.yes"), UiMsg.UndoConfirm, tui.ButtonOptions {
                 foreground: th.base,
                 background: th.accent.foreground,
                 padding: tui.Insets.x(1),
                 bold: true,
                 emphasis: .Primary,
             })
-            iv.button("undo-no", "否", UiMsg.UndoCancel, tui.ButtonOptions {
+            iv.button("undo-no", tr(s.lang, "btn.no"), UiMsg.UndoCancel, tui.ButtonOptions {
                 foreground: th.quiet.foreground,
                 background: th.raised,
                 padding: tui.Insets.x(1),
@@ -1460,7 +1472,8 @@ fn draw_jump_indicator(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
     if !s.transcript_scrollable || s.transcript_rows == 0u64 || s.transcript_w == 0u64 { return }
     let maxs: u64 = s.transcript_max_scroll
     if s.scroll.to_u64() >= maxs { return }
-    let label: str = " ↓ Jump to latest message · Ctrl+End "
+    let inner_jump: str = tr(s.lang, "jump.latest")
+    let label: str = " ${inner_jump} "
     let lw: u64 = ui.tokens.str_width_with(label, s.transcript_wm)
     let w: u64 = if lw > s.transcript_w { s.transcript_w } else { lw }
     if w == 0u64 { return }
@@ -1593,6 +1606,10 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
             }
             v.spacer(.Fill, .fixed(1))
             v.text_untrusted("~${s.tokens} tok · ${s.messages} msg", .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
+            if s.cache_hit_percent is .Some(pct) {
+                let pct_txt: str = "${pct}"
+                v.text_untrusted(tf1(s.lang, "status.cache_hit", pct_txt), .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
+            }
             v.text_untrusted(s.cwd, .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
         }
 
@@ -1600,7 +1617,7 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
         v.row_keyed("input-row", width: .Fill, height: .fixed(input_h), gap: 1, padding: .x(1), background: th.raised, align: .Center) { v =>
             v.text("›", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
             if s.input.is_empty() {
-                v.input_box("input", "Message writ...", tui.InputOptions {
+                v.input_box("input", tr(s.lang, "placeholder"), tui.InputOptions {
                     foreground: th.text.foreground,
                     background: th.raised,
                     placeholder_color: th.faint.foreground,
@@ -1632,14 +1649,14 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 })
             }
             if s.failed_prompt.len() > 0u64 {
-                v.button("retry-btn", "重试", UiMsg.Retry, tui.ButtonOptions {
+                v.button("retry-btn", tr(s.lang, "btn.retry"), UiMsg.Retry, tui.ButtonOptions {
                     foreground: th.base,
                     background: th.accent.foreground,
                     padding: tui.Insets.x(1),
                     bold: true,
                     emphasis: .Primary,
                 })
-                v.button("cancel-btn", "取消", UiMsg.CancelFailed, tui.ButtonOptions {
+                v.button("cancel-btn", tr(s.lang, "btn.cancel"), UiMsg.CancelFailed, tui.ButtonOptions {
                     foreground: th.quiet.foreground,
                     background: th.raised,
                     padding: tui.Insets.x(1),
@@ -1650,11 +1667,11 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
         if s.panel != .None {
             let ph: u16 = if p_rows > 65535u64 { 65535u16 } else { p_rows.to_u16() }
             v.col_keyed("panel", width: .Fill, height: .fixed(ph), padding: .x(1), background: th.raised) { v =>
-                v.text(panel_title(s.panel), foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+                v.text(panel_title(s.panel, s.lang), foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
                 if s.panel_loading {
-                    v.text("loading...", .{ width: .Fill, foreground: th.quiet.foreground })
+                    v.text(tr(s.lang, "panel.loading"), .{ width: .Fill, foreground: th.quiet.foreground })
                 } else if s.panel_items.len() == 0u64 {
-                    v.text("(empty)", .{ width: .Fill, foreground: th.quiet.foreground })
+                    v.text(tr(s.lang, "panel.empty"), .{ width: .Fill, foreground: th.quiet.foreground })
                 } else {
                     let total: u64 = s.panel_items.len()
                     let visible: u64 = std.num.min<u64>(total, 6u64)
@@ -1671,7 +1688,7 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                         }
                     }
                 }
-                v.text(panel_hint(s.panel), .{ width: .Fill, foreground: th.faint.foreground })
+                v.text(panel_hint(s.panel, s.lang), .{ width: .Fill, foreground: th.faint.foreground })
             }
         }
         if s.panel == .None && s.suggestions.len() > 0u64 && !s.hist_search_active {
@@ -1698,19 +1715,25 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
         v.row_keyed("hints", width: .Fill, height: .fixed(1), padding: .x(1), background: th.base) { v =>
             let key_st: tui.Style = .{ foreground: th.accent.foreground, bold: true }
             let txt_st: tui.Style = .{ foreground: th.faint.foreground }
+            let hint_send: str = " ${tr(s.lang, "hint.send")}  "
+            let hint_complete: str = " ${tr(s.lang, "hint.complete")}  "
+            let hint_newline: str = " ${tr(s.lang, "hint.newline")}  "
+            let hint_scroll: str = " ${tr(s.lang, "hint.scroll")}  "
+            let hint_effort: str = " ${tr(s.lang, "hint.effort")}  "
+            let hint_stop: str = " ${tr(s.lang, "hint.stop")}"
             v.rich { v =>
                 v.span("Enter", key_st)
-                v.span(" send  ", txt_st)
+                v.span(hint_send, txt_st)
                 v.span("Tab", key_st)
-                v.span(" complete  ", txt_st)
+                v.span(hint_complete, txt_st)
                 v.span("Shift+Enter", key_st)
-                v.span(" newline  ", txt_st)
+                v.span(hint_newline, txt_st)
                 v.span("↑↓/wheel", key_st)
-                v.span(" scroll/history  ", txt_st)
+                v.span(hint_scroll, txt_st)
                 v.span("Ctrl-T", key_st)
-                v.span(" effort  ", txt_st)
+                v.span(hint_effort, txt_st)
                 v.span("Ctrl-C", key_st)
-                v.span(" stop", txt_st)
+                v.span(hint_stop, txt_st)
             }
         }
 
@@ -2020,7 +2043,7 @@ priv fn rl_hist_search_scan(mut s: State, reverse: bool, restarted: bool) -> boo
 
 priv fn rl_hist_search_start(mut s: State, reverse: bool) {
     if s.history.len() == 0u64 {
-        s.status = "no history"
+        s.status = tr(s.lang, "status.no_history")
         return
     }
     rl_reset_kill(mut s)
@@ -2072,19 +2095,19 @@ priv fn rl_hist_search_cancel(mut s: State) {
     s.input.set_text(draft)
 }
 
-fn slash_command_table() -> Vec<PanelItem> {
+fn slash_command_table(lang: str) -> Vec<PanelItem> {
     [
-        PanelItem { label: "/help — list commands and keys", value: "/help" },
-        PanelItem { label: "/model — switch model", value: "/model" },
-        PanelItem { label: "/effort — set thinking effort", value: "/effort" },
-        PanelItem { label: "/approve — cycle approval policy", value: "/approve" },
-        PanelItem { label: "/sessions — list and resume sessions", value: "/sessions" },
-        PanelItem { label: "/resume <id> — resume a saved session", value: "/resume" },
-        PanelItem { label: "/new — start a fresh session", value: "/new" },
-        PanelItem { label: "/jobs — background jobs panel", value: "/jobs" },
-        PanelItem { label: "/compact — summarize older context", value: "/compact" },
-        PanelItem { label: "/clear — clear the current session", value: "/clear" },
-        PanelItem { label: "/quit — exit writ", value: "/quit" },
+        PanelItem { label: tr(lang, "slash.help"), value: "/help" },
+        PanelItem { label: tr(lang, "slash.model"), value: "/model" },
+        PanelItem { label: tr(lang, "slash.effort"), value: "/effort" },
+        PanelItem { label: tr(lang, "slash.approve"), value: "/approve" },
+        PanelItem { label: tr(lang, "slash.sessions"), value: "/sessions" },
+        PanelItem { label: tr(lang, "slash.resume"), value: "/resume" },
+        PanelItem { label: tr(lang, "slash.new"), value: "/new" },
+        PanelItem { label: tr(lang, "slash.jobs"), value: "/jobs" },
+        PanelItem { label: tr(lang, "slash.compact"), value: "/compact" },
+        PanelItem { label: tr(lang, "slash.clear"), value: "/clear" },
+        PanelItem { label: tr(lang, "slash.quit"), value: "/quit" },
     ]
 }
 
@@ -2095,7 +2118,7 @@ fn refresh_suggestions(mut s: State) {
     let text: str = s.input.text().trim().clone()
     if text.len() == 0u64 || !text.starts_with("/") { return }
     if text.contains(" ") || text.contains("\n") || text.contains("\t") { return }
-    for item in slash_command_table() {
+    for item in slash_command_table(s.lang) {
         if item.value.starts_with(text) {
             s.suggestions.push(item.clone())
         }
@@ -2124,7 +2147,8 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.follow_tail = true
         s.streaming = false
         s.busy = false
-        s.status = "ready"
+        s.cache_hit_percent = Option.None
+        s.status = tr(s.lang, "status.ready")
         let _ = sink.send(Job.Reset)
         return .Redraw
     }
@@ -2133,7 +2157,7 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.panel_items = []
         s.panel_cursor = 0u64
         s.panel_loading = true
-        s.status = "loading models..."
+        s.status = tr(s.lang, "status.loading_models")
         s.busy = true
         let _ = sink.send(Job.ListModels)
         return .Redraw
@@ -2141,10 +2165,10 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
     if text.starts_with("/model ") {
         let spec: str = text[7u64..text.len()].trim().clone()
         if spec.len() == 0u64 {
-            s.entries.push(Entry { who: "info", text: "usage: /model <id> [low|medium|high|max]" })
+            s.entries.push(Entry { who: "info", text: tr(s.lang, "slash.usage.model") })
             return .Redraw
         }
-        s.status = "switching model..."
+        s.status = tr(s.lang, "status.switching_model")
         s.busy = true
         let _ = sink.send(Job.SetModel { spec })
         return .Redraw
@@ -2154,7 +2178,7 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.panel_items = []
         s.panel_cursor = 0u64
         s.panel_loading = true
-        s.status = "loading sessions..."
+        s.status = tr(s.lang, "status.loading_sessions")
         s.busy = true
         let _ = sink.send(Job.ListSessions)
         return .Redraw
@@ -2164,34 +2188,34 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.panel_items = []
         s.panel_cursor = 0u64
         s.panel_loading = true
-        s.status = "loading jobs..."
+        s.status = tr(s.lang, "status.loading_jobs")
         s.busy = true
         let _ = sink.send(Job.ListJobs)
         return .Redraw
     }
     if text == "/resume" {
-        s.entries.push(Entry { who: "info", text: "usage: /resume <id>   (see /sessions for ids)" })
+        s.entries.push(Entry { who: "info", text: tr(s.lang, "slash.usage.resume.ids") })
         return .Redraw
     }
     if text.starts_with("/resume ") {
         let id: str = text[8u64..text.len()].trim().clone()
         if id.len() == 0u64 {
-            s.entries.push(Entry { who: "info", text: "usage: /resume <id>" })
+            s.entries.push(Entry { who: "info", text: tr(s.lang, "slash.usage.resume") })
             return .Redraw
         }
-        s.status = "loading session ${id}..."
+        s.status = tf1(s.lang, "status.loading_session", id)
         s.busy = true
         let _ = sink.send(Job.Resume { id })
         return .Redraw
     }
     if text == "/new" {
-        s.status = "creating session..."
+        s.status = tr(s.lang, "status.creating_session")
         s.busy = true
         let _ = sink.send(Job.NewSession)
         return .Redraw
     }
     if text == "/compact" {
-        s.status = "compacting context..."
+        s.status = tr(s.lang, "status.compacting_context")
         s.busy = true
         let _ = sink.send(Job.Compact)
         return .Redraw
@@ -2201,7 +2225,7 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.panel_items = []
         s.panel_cursor = 0u64
         s.panel_loading = true
-        s.status = "loading efforts..."
+        s.status = tr(s.lang, "status.loading_efforts")
         s.busy = true
         let _ = sink.send(Job.ListEfforts)
         return .Redraw
@@ -2210,49 +2234,49 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         let next: str = approval_mode_next(s.approval_mode)
         s.approval_mode = next.clone()
         let detail: str = if next == "dangerous" {
-            "only risky bash commands need y/n"
+            tr(s.lang, "approval.dangerous")
         } else if next == "all" {
-            "every bash/edit/write needs y/n"
+            tr(s.lang, "approval.all")
         } else {
-            "all tools run without approval (default)"
+            tr(s.lang, "approval.off")
         }
         let _ = sink.send(Job.SetApprovalMode { mode: next.clone() })
-        s.entries.push(Entry { who: "info", text: "approval mode: ${next} (${detail})" })
+        s.entries.push(Entry { who: "info", text: tf(s.lang, "approval.mode", [next, detail]) })
         return .Redraw
     }
     if text == "/help" {
-        s.entries.push(Entry { who: "info", text: "commands: /help  /model  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\nkeys: Enter send, Shift+Enter newline, Tab complete, Esc clear, PgUp/PgDn or wheel scroll, Ctrl-T effort, Ctrl-E tools, Ctrl-C stop/quit." })
+        s.entries.push(Entry { who: "info", text: tr(s.lang, "slash.help.text") })
         return .Redraw
     }
     .Redraw
 }
 
-fn failure_kind(kind: writ.core.ModelErrorKind) -> str {
+fn failure_kind(lang: str, kind: writ.core.ModelErrorKind) -> str {
     match kind {
-        .Auth => "authentication/forbidden",
-        .RateLimit => "rate limited",
-        .Quota => "quota/balance exhausted",
-        .Network => "network/service unreachable",
-        .Server => "provider server error",
-        .Cancelled => "cancelled",
+        .Auth => tr(lang, "failure.auth"),
+        .RateLimit => tr(lang, "failure.rate_limit"),
+        .Quota => tr(lang, "failure.quota"),
+        .Network => tr(lang, "failure.network"),
+        .Server => tr(lang, "failure.server"),
+        .Cancelled => tr(lang, "failure.cancelled"),
         .Unknown => "",
     }
 }
 
-fn failure_note(kind: writ.core.ModelErrorKind, restored: bool) -> str {
-    let label: str = failure_kind(kind)
+fn failure_note(lang: str, kind: writ.core.ModelErrorKind, restored: bool) -> str {
+    let label: str = failure_kind(lang, kind)
     if label.len() == 0u64 { return "" }
     let where: str = if restored {
-        "not added to conversation history; prompt restored to input for retry"
+        tr(lang, "failure.note.restored")
     } else {
-        "not added to conversation history; prompt kept in input history (Up/Ctrl+R)"
+        tr(lang, "failure.note.history")
     }
     return "\n[${label} — ${where}]"
 }
 
-fn failure_status(kind: writ.core.ModelErrorKind, restored: bool) -> str {
-    let label: str = failure_kind(kind)
-    let suffix: str = if restored { "prompt restored" } else { "see input history" }
+fn failure_status(lang: str, kind: writ.core.ModelErrorKind, restored: bool) -> str {
+    let label: str = failure_kind(lang, kind)
+    let suffix: str = if restored { tr(lang, "failure.prompt_restored") } else { tr(lang, "failure.see_history") }
     if label.len() > 0u64 {
         "error: ${label}; ${suffix}"
     } else if restored {
@@ -2267,11 +2291,12 @@ fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Action {
     if prompt.len() == 0u64 { return .Redraw }
     s.failed_prompt = ""
     s.inflight_prompt = ""
+    s.cache_hit_percent = Option.None
     s.turn_effort = s.current_effort.clone()
     add_history(mut s, prompt)
     s.entries.push(Entry { who: "you", text: prompt.clone(), effort: s.turn_effort.clone(), msg_index: s.messages.to_i64() })
     s.inflight_prompt = prompt.clone()
-    s.status = "thinking..."
+    s.status = tr(s.lang, "status.thinking")
     s.busy = true
     s.streaming = false
     s.follow_tail = true
@@ -2292,7 +2317,7 @@ fn flush_pending_rewind(mut s: State, sink: std.sync.Sink<Job>) {
     let idx: u64 = s.pending_rewind_index.to_u64()
     s.pending_rewind_index = -1i64
     s.busy = true
-    s.status = "rewinding history..."
+    s.status = tr(s.lang, "status.rewinding")
     let _ = sink.send(Job.Rewind { index: idx })
     refresh_suggestions(mut s)
 }
@@ -2342,7 +2367,7 @@ fn close_panel(mut s: State) {
     s.panel_items = []
     s.panel_cursor = 0u64
     s.panel_loading = false
-    s.status = "ready"
+    s.status = tr(s.lang, "status.ready")
     s.busy = false
 }
 
@@ -2373,7 +2398,7 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) 
             }
             if s.panel is .Sessions && (code == 'n' || code == 'N') {
                 close_panel(mut s)
-                s.status = "creating session..."
+                s.status = tr(s.lang, "status.creating_session")
                 s.busy = true
                 let _ = sink.send(Job.NewSession)
                 return .Redraw
@@ -2385,14 +2410,14 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) 
                 match s.panel {
                     .Jobs => {
                         let id: str = item.value.clone()
-                        s.status = "killing ${id}..."
+                        s.status = tf1(s.lang, "status.killing", id)
                         let _ = sink.send(Job.KillJob { id })
                         return .Redraw
                     },
                     .Sessions => {
                         let id: str = item.value.clone()
                         close_panel(mut s)
-                        s.status = "loading session ${id}..."
+                        s.status = tf1(s.lang, "status.loading_session", id)
                         s.busy = true
                         let _ = sink.send(Job.Resume { id })
                         return .Redraw
@@ -2400,7 +2425,7 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) 
                     .Models => {
                         let spec: str = item.value.clone()
                         close_panel(mut s)
-                        s.status = "switching model..."
+                        s.status = tr(s.lang, "status.switching_model")
                         s.busy = true
                         let _ = sink.send(Job.SetModel { spec })
                         return .Redraw
@@ -2408,7 +2433,7 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) 
                     .Efforts => {
                         let effort: str = item.value.clone()
                         close_panel(mut s)
-                        s.status = "setting effort ${effort}..."
+                        s.status = tf1(s.lang, "status.setting_effort", effort)
                         s.busy = true
                         let _ = sink.send(Job.SetEffort { effort })
                         return .Redraw
@@ -2515,7 +2540,7 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<
                 return .Redraw
             }
             if ctrl_only && rl_key_is_letter(code, 't') && s.input.is_empty() {
-                s.status = "cycling effort..."
+                s.status = tr(s.lang, "status.cycling_effort")
                 s.busy = true
                 let _ = sink.send(Job.CycleEffort)
                 return .Redraw
@@ -2844,7 +2869,7 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<
                         if text.len() > 0u64 && text.trim().len() > 0u64 {
                             let n: u64 = text.len()
                             s.pending_copy = text
-                            s.status = "copied ${n} chars"
+                            s.status = tf1(s.lang, "status.copied", "${n}")
                         } else {
                             s.sel_active = false
                             s.sel_valid = false
@@ -2896,14 +2921,14 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                 s.streaming = true
             }
             s.busy = true
-            s.status = "responding..."
+            s.status = tr(s.lang, "status.responding")
             .None
         },
         .ToolStart { id, name, arguments } => {
             let title: str = tool_title(name, arguments)
             s.entries.push(Entry { who: "tool", id, title, running: true, effort: s.turn_effort.clone() })
             s.busy = true
-            s.status = "running ${name}..."
+            s.status = tf1(s.lang, "status.running", name)
             .Redraw
         },
         .ToolEnd { id, content, is_error } => {
@@ -2921,7 +2946,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             if !found {
                 s.entries.push(Entry { who: "tool", id, title: "tool", text: body, running: false, is_error, effort: s.turn_effort.clone() })
             }
-            s.status = "thinking..."
+            s.status = tr(s.lang, "status.thinking")
             s.busy = true
             .Redraw
         },
@@ -2935,7 +2960,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             }
             s.streaming = false
             s.busy = true
-            s.status = "thinking..."
+            s.status = tr(s.lang, "status.thinking")
             .Redraw
         },
         .Done { text } => {
@@ -2953,7 +2978,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.turn_effort = ""
             s.run_result = "done"
             s.run_error = ""
-            s.status = "ready"
+            s.status = tr(s.lang, "status.ready")
             s.busy = false
             .Redraw
         },
@@ -2967,7 +2992,10 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.busy = true
             let wait_s: u64 = (delay_ms + 999u64) / 1000u64
             let wait_txt: str = if delay_ms < 1000u64 { "${delay_ms}ms" } else { "${wait_s}s" }
-            s.status = "retry ${attempt}/${max_retries} in ${wait_txt} — ${clip_line(message, 40u64)}"
+            let attempt_txt: str = "${attempt}"
+            let max_txt: str = "${max_retries}"
+            let msg_txt: str = clip_line(message, 40u64)
+            s.status = tf(s.lang, "status.retry", [attempt_txt, max_txt, wait_txt, msg_txt])
             .Redraw
         },
         .Failed { message, kind, retryable: _ } => {
@@ -2983,11 +3011,11 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.failed_prompt = prompt
             s.inflight_prompt = ""
             s.turn_effort = ""
-            let note: str = failure_note(kind, restored)
+            let note: str = failure_note(s.lang, kind, restored)
             s.entries.push(Entry { who: "error", text: "${message}${note}" })
             s.run_result = "error"
             s.run_error = clip_line(message, 180u64)
-            s.status = failure_status(kind, restored)
+            s.status = failure_status(s.lang, kind, restored)
             s.busy = false
             .Redraw
         },
@@ -3006,14 +3034,14 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.entries.push(Entry { who: "info", text: message })
             s.run_result = "idle"
             s.run_error = ""
-            s.status = "cancelled"
+            s.status = tr(s.lang, "status.cancelled")
             s.busy = false
             .Redraw
         },
         .ModelChanged { model, message } => {
             s.model = model
             s.entries.push(Entry { who: "info", text: message })
-            s.status = "ready"
+            s.status = tr(s.lang, "status.ready")
             s.busy = false
             .Redraw
         },
@@ -3026,22 +3054,28 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.approval_id = id
             s.approval_name = name.clone()
             if name == "edit" || name == "write" {
-                s.entries.push(Entry { who: "info", text: "review ${name} request:\n${clip_text(arguments, 1200u64)}" })
+                let review_args: str = clip_text(arguments, 1200u64)
+                s.entries.push(Entry { who: "info", text: tf(s.lang, "status.review", [name, review_args]) })
             }
-            s.status = "run ${s.approval_name}? y/n  ${clip_line(arguments, 48u64)}"
+            let brief: str = clip_line(arguments, 48u64)
+            s.status = tf(s.lang, "status.approval", [s.approval_name.clone(), brief])
             s.busy = true
             .Redraw
         },
         .Notice { text } => {
             s.entries.push(Entry { who: "info", text })
-            s.status = "ready"
+            s.status = tr(s.lang, "status.ready")
             s.busy = false
             .Redraw
         },
         .Compacted { before_tokens, after_tokens, before_messages, after_messages } => {
+            let bt: str = "${before_tokens}"
+            let at: str = "${after_tokens}"
+            let bm: str = "${before_messages}"
+            let am: str = "${after_messages}"
             s.entries.push(Entry {
                 who: "info",
-                text: "auto-compacted context: ~${before_tokens} -> ~${after_tokens} tok (${before_messages} -> ${after_messages} messages)",
+                text: tf(s.lang, "notice.auto_compacted", [bt, at, bm, am]),
             })
             .Redraw
         },
@@ -3053,7 +3087,8 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.streaming = false
             s.busy = false
             s.approval_id = ""
-            s.status = "ready"
+            s.cache_hit_percent = Option.None
+            s.status = tr(s.lang, "status.ready")
             s.scroll = 0u32
             s.follow_tail = true
             .Redraw
@@ -3063,11 +3098,17 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.messages = messages
             .Redraw
         },
+        .ModelUsage { usage } => {
+            s.prompt_tokens = usage.prompt_tokens
+            s.cached_tokens = usage.cached_tokens ?? 0u64
+            s.cache_hit_percent = writ.core.TokenUsage.cache_hit_percent(usage)
+            .Redraw
+        },
         .JobsLoaded { jobs } => {
             if s.panel is .Jobs {
                 let items: Vec<PanelItem> = []
                 for j in jobs {
-                    let state_word: str = if j.running { "running" } else { "exited" }
+                    let state_word: str = if j.running { tr(s.lang, "job.running") } else { tr(s.lang, "job.exited") }
                     let label: str = "${j.id}  ${state_word}  pid ${j.pid}  ${clip_line(j.command, 34u64)}"
                     items.push(PanelItem { label, value: j.id.clone(), detail: j.log.clone() })
                 }
@@ -3075,7 +3116,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                 s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
                 s.panel_loading = false
                 s.busy = false
-                s.status = if s.panel_items.len() == 0u64 { "no background jobs" } else { "jobs" }
+                s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_jobs") } else { tr(s.lang, "status.jobs") }
             }
             .Redraw
         },
@@ -3083,15 +3124,16 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             if s.panel is .Sessions {
                 let items: Vec<PanelItem> = []
                 for info in sessions {
-                    let mark: str = if info.current { "  (current)" } else { "" }
-                    let label: str = "${info.id}  ${info.messages} messages${mark}"
+                    let mark: str = if info.current { tr(s.lang, "panel.current") } else { "" }
+                    let unit: str = tr(s.lang, "panel.messages")
+                    let label: str = "${info.id}  ${info.messages} ${unit}${mark}"
                     items.push(PanelItem { label, value: info.id.clone(), detail: info.path.clone() })
                 }
                 s.panel_items = items
                 s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
                 s.panel_loading = false
                 s.busy = false
-                s.status = if s.panel_items.len() == 0u64 { "no saved sessions" } else { "sessions" }
+                s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_sessions") } else { tr(s.lang, "status.sessions") }
             }
             .Redraw
         },
@@ -3101,14 +3143,15 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                 for c in choices {
                     let base_label: str = if c.label.len() > 0u64 { c.label.clone() } else { c.model.clone() }
                     let is_current: bool = s.model.starts_with(c.model)
-                    let label: str = if is_current { "${base_label}  (current)" } else { base_label }
+                    let cur_mark: str = tr(s.lang, "panel.current")
+                    let label: str = if is_current { "${base_label}${cur_mark}" } else { base_label }
                     items.push(PanelItem { label, value: c.model.clone() })
                 }
                 s.panel_items = items
                 s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
                 s.panel_loading = false
                 s.busy = false
-                s.status = if s.panel_items.len() == 0u64 { "no switchable models" } else { "models" }
+                s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_models") } else { tr(s.lang, "status.models") }
             }
             .Redraw
         },
@@ -3116,7 +3159,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             if s.panel is .Efforts {
                 let items: Vec<PanelItem> = []
                 for effort in efforts {
-                    let mark: str = if effort == current { "  (current)" } else { "" }
+                    let mark: str = if effort == current { tr(s.lang, "panel.current") } else { "" }
                     items.push(PanelItem { label: "${effort}${mark}", value: effort.clone() })
                 }
                 s.current_effort = current
@@ -3124,7 +3167,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                 s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
                 s.panel_loading = false
                 s.busy = false
-                s.status = if s.panel_items.len() == 0u64 { "no selectable efforts" } else { "effort" }
+                s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_efforts") } else { tr(s.lang, "status.effort") }
             }
             .Redraw
         },
@@ -3132,13 +3175,14 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.current_effort = effort
             s.model = label
             s.entries.push(Entry { who: "info", text: message })
-            s.status = "ready"
+            s.status = tr(s.lang, "status.ready")
             s.busy = false
             .Redraw
         },
         .JobFinished { id, command } => {
-            s.entries.push(Entry { who: "info", text: "background job ${id} finished: ${clip_line(command, 60u64)}  (/jobs to inspect; log under ~/.writ/jobs or WRIT_JOBS_DIR)" })
-            if !s.busy { s.status = "ready" }
+            let cmd_brief: str = clip_line(command, 60u64)
+            s.entries.push(Entry { who: "info", text: tf(s.lang, "notice.job_finished", [id, cmd_brief]) })
+            if !s.busy { s.status = tr(s.lang, "status.ready") }
             .Redraw
         },
         .Reasoning { text } => {
@@ -3150,7 +3194,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                 s.streaming = true
             }
             s.busy = true
-            s.status = "thinking..."
+            s.status = tr(s.lang, "status.thinking")
             .None
         },
         .ToggleThinking { index } => {
@@ -3231,6 +3275,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
 
 pub struct Startup {
     pub config: writ.opencode.OpenCodeConfig,
+    pub vercel_config: writ.vercel.VercelConfig,
     pub cwd: str,
     pub session: writ.session.SessionConfig,
     pub profile: writ.core.Profile,
@@ -3286,6 +3331,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         host.register(writ.core.core_manifest(), "core")?
         host.register(writ.session.manifest(), "session")?
         host.register(writ.opencode.manifest(), "opencode")?
+        host.register(writ.vercel.manifest(), "vercel")?
         host.register(writ.tools.manifest(), "tools")?
         host.register(writ.background.manifest(), "background")?
         host.register(writ.subagent.manifest(), "subagent")?
@@ -3332,6 +3378,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let approval_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     let stop_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     let activity_enabled: bool = (std.sys.Env.var("WRIT_PROGRAM_STATUS") ?? "1") != "0"
+    // UI language: WRIT_LANG overrides the profile's `lang` field; English is the default.
+    let env_lang: Option<str> = std.sys.Env.var("WRIT_LANG")
+    let language: str = if env_lang is .Some(v) { normalize_lang(v) } else { normalize_lang(profile.lang) }
+    let worker_lang: str = language.clone()
     // Restore this session's last selected model/effort (per-session prefs sidecar), then the
     // visible transcript and rough context usage.
     let prefs: writ.core.ModelPrefs = writ.core.SessionPrefs.load()
@@ -3342,6 +3392,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let state = State {
         cwd: cwd.clone(),
         model: active_model,
+        lang: language.clone(),
+        status: tr(language, "status.ready"),
         plugins: std.text.join(profile.plugins, ", "),
         session: session_id.clone(),
         approval_mode: profile.approval.clone(),
@@ -3357,6 +3409,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let status = 0i32
     scope {
         let worker = fork {
+            let lang: str = worker_lang.clone()
             let worker_flag = cancel_flag.share()
             let worker_approval = approval_flag.share()
             let approval_mode: u64 = initial_approval
@@ -3382,10 +3435,12 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                 let msgs = writ.core.SessionStore.messages()
                                 let _ = ui_sink.send(UiMsg.SessionLoaded { id: id.clone(), messages: msgs })
                                 let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
-                                let _ = ui_sink.send(UiMsg.Notice { text: "rewound ${rep.removed} message(s); ${rep.remaining} remain (old session kept; now on ${id})" })
+                                let removed_txt: str = "${rep.removed}"
+                                let remain_txt: str = "${rep.remaining}"
+                                let _ = ui_sink.send(UiMsg.Notice { text: tf(lang, "notice.rewound", [removed_txt, remain_txt, id]) })
                             },
                             .Err(err) => {
-                                let _ = ui_sink.send(UiMsg.Notice { text: "rewind failed: ${err.message}" })
+                                let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.rewind_failed", err.message) })
                             },
                         }
                         let _ = waker.wake()
@@ -3407,7 +3462,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     },
                     .KillJob { id } => {
                         let ok: bool = writ.core.JobBoard.kill(id)
-                        let text: str = if ok { "kill requested for ${id}" } else { "could not kill ${id} (unknown or already stopped)" }
+                        let text: str = if ok { tf1(lang, "notice.kill_requested", id) } else { tf1(lang, "notice.kill_failed", id) }
                         let _ = ui_sink.send(UiMsg.Notice { text })
                         let board = writ.core.JobBoard.list()
                         let _ = ui_sink.send(UiMsg.JobsLoaded { jobs: board })
@@ -3433,9 +3488,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let label: str = writ.core.ModelSwitch.current()
                         let actual: str = writ.core.ModelSwitch.current_effort()
                         let message: str = if actual == effort {
-                            "effort set to ${actual}"
+                            tf1(lang, "notice.effort_set", actual)
                         } else {
-                            "unknown effort: ${effort}. Try low, medium, high or max."
+                            tf1(lang, "notice.effort_unknown", effort)
                         }
                         let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message })
                         let _ = waker.wake()
@@ -3444,7 +3499,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let efforts = writ.core.ModelSwitch.efforts()
                         if efforts.len() == 0u64 {
                             let label: str = writ.core.ModelSwitch.current()
-                            let _ = ui_sink.send(UiMsg.EffortChanged { effort: "", label, message: "this model has no selectable effort" })
+                            let _ = ui_sink.send(UiMsg.EffortChanged { effort: "", label, message: tr(lang, "notice.no_efforts") })
                         } else {
                             let current: str = writ.core.ModelSwitch.current_effort()
                             let idx = 0u64
@@ -3456,7 +3511,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                             let label: str = writ.core.ModelSwitch.current()
                             let actual: str = writ.core.ModelSwitch.current_effort()
-                            let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message: "effort set to ${actual}" })
+                            let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message: tf1(lang, "notice.effort_set", actual) })
                         }
                         let _ = waker.wake()
                     },
@@ -3471,7 +3526,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort() })
                             let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
                         } else {
-                            let _ = ui_sink.send(UiMsg.Notice { text: "session not found: ${id}. Try /sessions." })
+                            let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.session_not_found", id) })
                         }
                         let _ = waker.wake()
                     },
@@ -3491,15 +3546,19 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         }
                         match res {
                             .Ok(rep) => {
+                                let bm: str = "${rep.before_messages}"
+                                let bt: str = "${rep.before_tokens}"
+                                let am: str = "${rep.after_messages}"
+                                let at: str = "${rep.after_tokens}"
                                 let text: str = if rep.compacted {
-                                    "compacted: ${rep.before_messages} messages (~${rep.before_tokens} tok) -> ${rep.after_messages} messages (~${rep.after_tokens} tok)"
+                                    tf(lang, "notice.compacted", [bm, bt, am, at])
                                 } else {
-                                    "nothing to compact (~${rep.before_tokens} tok)"
+                                    tf1(lang, "notice.nothing_to_compact", bt)
                                 }
                                 let _ = ui_sink.send(UiMsg.Notice { text })
                             },
                             .Err(err) => {
-                                let _ = ui_sink.send(UiMsg.Notice { text: "compact failed: ${err.message}" })
+                                let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.compact_failed", err.message) })
                             },
                         }
                         let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
@@ -3510,9 +3569,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
                         let label: str = writ.core.ModelSwitch.current()
                         let msg: str = if ok {
-                            "model set to ${label}"
+                            tf1(lang, "notice.model_set", label)
                         } else {
-                            "unknown model or effort: ${spec}. Try /model <id> [low|medium|high|max]"
+                            tf1(lang, "notice.model_unknown", spec)
                         }
                         let _ = ui_sink.send(UiMsg.ModelChanged { model: label, message: msg })
                         let _ = waker.wake()
@@ -3527,6 +3586,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                         .Text { delta } => UiMsg.Delta { text: delta.clone() },
                                         .Reasoning { delta } => UiMsg.Reasoning { text: delta.clone() },
                                         .AssistantEnd { text } => UiMsg.AssistantEnd { text: text.clone() },
+                                        .ModelUsage { usage } => UiMsg.ModelUsage { usage },
                                         .Progress { tokens, messages } => UiMsg.Usage { tokens, messages },
                                         .Compacted { before_tokens, after_tokens, before_messages, after_messages } => UiMsg.Compacted {
                                             before_tokens,
@@ -3595,7 +3655,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             },
                             .Err(err) => {
                                 if err.cancelled {
-                                    let _ = ui_sink.send(UiMsg.Cancelled { message: "turn cancelled" })
+                                    let _ = ui_sink.send(UiMsg.Cancelled { message: tr(lang, "notice.turn_cancelled") })
                                 } else {
                                     let _ = ui_sink.send(UiMsg.Failed { message: err.message, kind: err.kind, retryable: err.retryable })
                                 }
@@ -3612,11 +3672,15 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                 match res {
                                     .Ok(rep) => {
                                         if rep.compacted {
-                                            let _ = ui_sink.send(UiMsg.Notice { text: "auto-compacted context: ~${rep.before_tokens} -> ~${rep.after_tokens} tok (${rep.before_messages} -> ${rep.after_messages} messages)" })
+                                            let bt: str = "${rep.before_tokens}"
+                                            let at: str = "${rep.after_tokens}"
+                                            let bm: str = "${rep.before_messages}"
+                                            let am: str = "${rep.after_messages}"
+                                            let _ = ui_sink.send(UiMsg.Notice { text: tf(lang, "notice.auto_compacted", [bt, at, bm, am]) })
                                         }
                                     },
                                     .Err(err) => {
-                                        let _ = ui_sink.send(UiMsg.Notice { text: "auto-compact failed: ${err.message}" })
+                                        let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.auto_compact_failed", err.message) })
                                     },
                                 }
                             }
@@ -3682,25 +3746,25 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                 let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 2u64 })
                                 let _ = std.sync.Shared.with_mutex(cancel_flag, { mut v => v = 1u64 })
                                 s.approval_id = ""
-                                s.status = "cancelling..."
+                                s.status = tr(s.lang, "status.cancelling")
                                 return .Redraw
                             }
                             if code == 'y' || code == 'Y' {
                                 let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 1u64 })
                                 s.approval_id = ""
-                                s.status = "thinking..."
+                                s.status = tr(s.lang, "status.thinking")
                                 return .Redraw
                             }
                             if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
                                 let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 2u64 })
                                 s.approval_id = ""
-                                s.status = "denied; thinking..."
+                                s.status = tr(s.lang, "status.denied_thinking")
                                 return .Redraw
                             }
                             if code == terminal.KEY_ENTER && s.input.text().trim().len() == 0u64 {
                                 let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 1u64 })
                                 s.approval_id = ""
-                                s.status = "thinking..."
+                                s.status = tr(s.lang, "status.thinking")
                                 return .Redraw
                             }
                             // Non-decision keys pass through so scrolling, history and typing
@@ -3712,7 +3776,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 }
                 if s.busy && is_interrupt_key(ev) {
                     let _ = std.sync.Shared.with_mutex(cancel_flag, { mut v => v = 1u64 })
-                    s.status = "cancelling..."
+                    s.status = tr(s.lang, "status.cancelling")
                     return .Redraw
                 }
                 on_event(mut s, ev, rx, job_sink)
@@ -3774,6 +3838,7 @@ pub fn main() -> u8 {
                 host.register(writ.core.core_manifest(), "core")?
                 host.register(writ.session.manifest(), "session")?
                 host.register(writ.opencode.manifest(), "opencode")?
+                host.register(writ.vercel.manifest(), "vercel")?
                 host.register(writ.tools.manifest(), "tools")?
                 host.register(writ.background.manifest(), "background")?
                 host.register(writ.subagent.manifest(), "subagent")?
@@ -3802,7 +3867,7 @@ pub fn main() -> u8 {
             return if ok { 0 } else { 1 }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_COMPACT_TOKENS, WRIT_MODEL_BASE_URL\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_COMPACT_TOKENS, WRIT_MODEL_BASE_URL,\n  AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true
@@ -3812,6 +3877,7 @@ pub fn main() -> u8 {
             return if ok { 0 } else { 1 }
         }
         let cfg = writ.opencode.load_config()
+        let vercel_cfg = writ.vercel.load_config()
         let cwd: str = std.sys.Env.var("PWD") ?? "."
         let session = writ.session.resolve_session()
         let profile = load_profile()
@@ -3822,6 +3888,10 @@ pub fn main() -> u8 {
         let mcp_path: str = std.sys.Env.var("WRIT_MCP_CONFIG") ?? default_mcp
         if profile.model == "opencode" && cfg.api_key.len() == 0 {
             std.sys.Stdio.eprintln("writ: profile model is opencode but no OpenCode credential is available")
+            return 2
+        }
+        if (profile.model == "vercel" || profile.model == "vercel-ai-gateway") && vercel_cfg.api_key.len() == 0 {
+            std.sys.Stdio.eprintln("writ: profile model is vercel but no Vercel AI Gateway credential is available (set AI_GATEWAY_API_KEY)")
             return 2
         }
         let default_compact: u64 = 60_000u64
@@ -3835,16 +3905,20 @@ pub fn main() -> u8 {
         } else {
             default_compact
         }
-        Startup { config: cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "" }
+        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "" }
     }
     let profile = startup.profile
     let cwd = startup.cwd
-    let model_label: str = if profile.model == "opencode" || (profile.model == "auto" && startup.config.api_key.len() > 0) {
+    let want_opencode: bool = profile.model == "opencode" || (profile.model == "auto" && startup.config.api_key.len() > 0)
+    let explicit_vercel: bool = profile.model == "vercel" || profile.model == "vercel-ai-gateway"
+    let want_vercel: bool = explicit_vercel || (profile.model == "auto" && !want_opencode && startup.vercel_config.api_key.len() > 0)
+    let model_label: str = if want_opencode {
         "${startup.config.model} · ${startup.config.effort}"
+    } else if want_vercel {
+        "${startup.vercel_config.model} · ${startup.vercel_config.effort}"
     } else {
         "echo (offline)"
     }
-    let want_opencode: bool = profile.model == "opencode" || (profile.model == "auto" && startup.config.api_key.len() > 0)
     let use_builtin: bool = profile.tools != "none"
     let session_path: str = if profile.session == "memory" { "" } else { startup.session.path.clone() }
     let session_cfg = writ.session.SessionConfig { path: session_path, id: startup.session.id.clone(), dir: startup.session.dir.clone() }
@@ -3894,6 +3968,53 @@ pub fn main() -> u8 {
             std.os.Libc,
             std.os.ExitCleanup,
             writ.opencode.OpenCodeModel(move opencode_config),
+            writ.core.NoTools,
+            writ.core.NoJobs,
+            writ.session.FileSession(session_cfg),
+            writ.core.MinimalPrompt,
+            writ.core.DefaultLoop,
+            writ.core.DefaultSessionHistory,
+        } {
+            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+        }
+    } else if want_vercel && use_builtin {
+        let vercel_config = startup.vercel_config
+        provide {
+            std.sys.Host,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
+            terminal.HostSys,
+            terminal.TermWakeCtlSys,
+            terminal.TermWakeSys,
+            std.os.Libc,
+            std.os.ExitCleanup,
+            writ.vercel.VercelModel(move vercel_config),
+            writ.tools.BuiltinTools(cwd.clone()),
+            writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
+            writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
+            writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
+            writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
+            writ.session.FileSession(session_cfg),
+            writ.core.MinimalPrompt,
+            writ.core.DefaultLoop,
+            writ.core.DefaultSessionHistory,
+        } {
+            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+        }
+    } else if want_vercel {
+        let vercel_config = startup.vercel_config
+        provide {
+            std.sys.Host,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
+            terminal.HostSys,
+            terminal.TermWakeCtlSys,
+            terminal.TermWakeSys,
+            std.os.Libc,
+            std.os.ExitCleanup,
+            writ.vercel.VercelModel(move vercel_config),
             writ.core.NoTools,
             writ.core.NoJobs,
             writ.session.FileSession(session_cfg),

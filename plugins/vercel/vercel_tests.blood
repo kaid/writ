@@ -1,0 +1,209 @@
+namespace writ.vercel
+
+test "vercel config loads defaults and pi auth credential" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.pi/agent")?
+        std.sys.Fs.write("/home/tester/.pi/agent/auth.json", std.bytes.of_str(r#"{"vercel-ai-gateway":{"type":"api_key","key":"vck-test"}}"#))?
+        let cfg = load_config()
+        assert cfg.api_key == "vck-test"
+        assert cfg.base_url == DEFAULT_BASE_URL
+        assert cfg.model == DEFAULT_MODEL
+        assert cfg.effort == "high"
+        assert cfg.max_tokens == 16384u64
+        assert cfg.cache_path.contains("vercel-models.json")
+        assert has_credential()
+    }
+}
+
+test "vercel config reads env and vercel.json with env precedence" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gateway-key")
+        std.sys.Fs.make_dir_all("/home/t/.writ")?
+        std.sys.Fs.write("/home/t/.writ/vercel.json", std.bytes.of_str(r#"{"model":"zai/glm-5.3","effort":"medium","base_url":"https://cfg.test/v1","max_tokens":4096,"models":["x/y"]}"#))?
+        let cfg = load_config()
+        assert cfg.api_key == "gateway-key"
+        assert cfg.model == "zai/glm-5.3"
+        assert cfg.effort == "medium"
+        assert cfg.base_url == "https://cfg.test/v1"
+        assert cfg.max_tokens == 4096u64
+        assert cfg.models == ["x/y"]
+        std.sys.Env.Test.set("WRIT_VERCEL_MODEL", "deepseek/deepseek-v4-pro")
+        std.sys.Env.Test.set("WRIT_VERCEL_EFFORT", "low")
+        let cfg2 = load_config()
+        assert cfg2.model == "deepseek/deepseek-v4-pro"
+        assert cfg2.effort == "low"
+    }
+}
+
+test "vercel complete request maps headers, model, reasoning and response" {
+    let cfg = VercelConfig { api_key: "vck-test", base_url: "https://ai-gateway.vercel.sh/v1", model: "deepseek/deepseek-v4.1-flash", effort: "high" }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"ok","reasoning":"because"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":8,"total_tokens":128,"prompt_tokens_details":{"cached_tokens":90}}}"#)
+        let reply = writ.core.Model.complete(writ.core.ModelRequest {
+            system: "You are writ.",
+            messages: [writ.core.Message { role: .User, content: "hello" }],
+            tools: [writ.core.ToolSpec { name: "echo", description: "Echo", parameters: r#"{"type":"object","properties":{"text":{"type":"string"}}}"# }],
+        })?
+        assert reply.text == "ok"
+        assert reply.reasoning == "because"
+        assert reply.finish_reason == "stop"
+        assert reply.effort == "high"
+        let usage: writ.core.TokenUsage = match reply.usage {
+            .Some(u) => u,
+            .None => writ.core.TokenUsage {},
+        }
+        assert usage.prompt_tokens == 120u64
+        assert usage.completion_tokens == 8u64
+        assert usage.total_tokens == 128u64
+        assert usage.cached_tokens == Option<u64>.Some(90u64)
+        assert writ.core.TokenUsage.cache_hit_percent(usage) == Option<u64>.Some(75u64)
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].url == "https://ai-gateway.vercel.sh/v1/chat/completions"
+        assert seen[0].headers.get("Authorization") == Option<str>.Some("Bearer vck-test")
+        assert seen[0].headers.get("User-Agent") == Option<str>.Some("writ/0.1.0")
+        assert seen[0].headers.get("x-opencode-client") is .None
+        let body = request_body(seen[0])
+        assert body.contains("\"model\":\"deepseek/deepseek-v4.1-flash\"")
+        assert body.contains("\"reasoning_effort\":\"high\"")
+        assert body.contains("\"max_tokens\":16384")
+        assert body.contains("\"tools\":[")
+    }
+}
+
+test "vercel stream parses reasoning and content deltas" {
+    let cfg = VercelConfig { api_key: "vck-test", base_url: "https://ai-gateway.vercel.sh/v1", model: "deepseek/deepseek-v4.1-flash", effort: "high" }
+    let stub_cfg = http.ClientStubConfig.empty().with_chunk_size(9u64)
+    provide { std.sys.MemFs, http.Client.Stub(stub_cfg), VercelModel(move cfg) } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"o\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"k\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"total_tokens\":105,\"prompt_cache_hit_tokens\":80}}\n\ndata: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, sse)
+        let reasoning: Vec<str> = []
+        let texts: Vec<str> = []
+        let reply = writ.core.Model.stream(
+            writ.core.ModelRequest { system: "s", messages: [writ.core.Message { role: .User, content: "q" }], tools: [] },
+            { ev => match ev {
+                .Text { delta } => texts.push(delta.clone()),
+                .Reasoning { delta } => reasoning.push(delta.clone()),
+            } },
+            { => false },
+        )?
+        assert reply.text == "ok"
+        assert reply.reasoning == "think "
+        assert reasoning == ["think "]
+        assert texts == ["o", "k"]
+        let usage: writ.core.TokenUsage = match reply.usage {
+            .Some(u) => u,
+            .None => writ.core.TokenUsage {},
+        }
+        assert usage.prompt_tokens == 100u64
+        assert usage.cached_tokens == Option<u64>.Some(80u64)
+        assert writ.core.TokenUsage.cache_hit_percent(usage) == Option<u64>.Some(80u64)
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1u64
+        assert request_body(seen[0]).contains("\"stream_options\":{\"include_usage\":true}")
+    }
+}
+
+test "vercel fetches tool-use language models and caches them on disk" {
+    provide { std.sys.MemFs } {
+        let cfg = VercelConfig {
+            api_key: "vck-test",
+            base_url: "https://ai-gateway.vercel.sh/v1",
+            model: "deepseek/deepseek-v4.1-flash",
+            effort: "high",
+            cache_path: "/cache/vercel-models.json",
+        }
+        provide { http.Client.Stub(.empty()), VercelModel(move cfg) } {
+            let payload = r#"{"object":"list","data":[{"id":"deepseek/deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","type":"language","tags":["tool-use","reasoning"]},{"id":"zai/glm-5.3","name":"GLM-5.3","type":"language","tags":["tool-use"]},{"id":"alibaba/happywan","name":"HappyWan","type":"video","tags":[]},{"id":"x/no-tool","name":"NoTool","type":"language","tags":["reasoning"]},{"id":"embed-1","name":"Embed","type":"embedding","tags":[]}]}"#
+            http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
+            let choices = writ.core.ModelSwitch.choices()
+            assert choices.len() == 2u64
+            let has_ds = false
+            let has_glm = false
+            for c in choices {
+                if c.model == "deepseek/deepseek-v4.1-flash" { has_ds = true }
+                if c.model == "zai/glm-5.3" { has_glm = true }
+                assert c.model != "alibaba/happywan"
+                assert c.model != "x/no-tool"
+                assert c.model != "embed-1"
+            }
+            assert has_ds && has_glm
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+        let raw = std.sys.Fs.read_text("/cache/vercel-models.json")?
+        assert raw.contains("deepseek/deepseek-v4.1-flash")
+        let cfg2 = VercelConfig {
+            api_key: "vck-test",
+            base_url: "https://ai-gateway.vercel.sh/v1",
+            model: "deepseek/deepseek-v4.1-flash",
+            effort: "high",
+            cache_path: "/cache/vercel-models.json",
+        }
+        provide { http.Client.Stub(.empty()), VercelModel(move cfg2) } {
+            let cached = writ.core.ModelSwitch.choices()
+            assert cached.len() == 2u64
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+    }
+}
+
+test "vercel model list falls back to built-in choices on failure" {
+    let cfg = VercelConfig {
+        api_key: "vck-test",
+        base_url: "https://ai-gateway.vercel.sh/v1",
+        model: "deepseek/deepseek-v4.1-flash",
+        effort: "high",
+        cache_path: "",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+        http.ClientStubCtrl.on_get("/v1/models", 500u16, "down")
+        let choices = writ.core.ModelSwitch.choices()
+        let has_ds = false
+        for c in choices { if c.model == "deepseek/deepseek-v4.1-flash" { has_ds = true } }
+        assert has_ds
+        assert choices.len() >= 3u64
+    }
+}
+
+priv fn request_body(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Text { data } => data.clone(),
+        _ => "",
+    }
+}
+
+
+test "shared engine normalizes provider usage aliases" {
+    let deepseek = writ.openai.ApiUsage {
+        prompt_cache_hit_tokens: .Some(80u64),
+        prompt_cache_miss_tokens: .Some(20u64),
+        completion_tokens: .Some(5u64),
+    }
+    let ds: writ.core.TokenUsage = match writ.openai.normalize_usage(deepseek) {
+        .Some(u) => u,
+        .None => writ.core.TokenUsage {},
+    }
+    assert ds.prompt_tokens == 100u64
+    assert ds.cached_tokens == Option<u64>.Some(80u64)
+    assert writ.core.TokenUsage.cache_hit_percent(ds) == Option<u64>.Some(80u64)
+
+    let anthropic = writ.openai.ApiUsage {
+        input_tokens: .Some(10u64),
+        cache_read_input_tokens: .Some(80u64),
+        cache_creation_input_tokens: .Some(10u64),
+        output_tokens: .Some(3u64),
+    }
+    let an: writ.core.TokenUsage = match writ.openai.normalize_usage(anthropic) {
+        .Some(u) => u,
+        .None => writ.core.TokenUsage {},
+    }
+    assert an.prompt_tokens == 100u64
+    assert an.cached_tokens == Option<u64>.Some(80u64)
+    assert writ.core.TokenUsage.cache_hit_percent(an) == Option<u64>.Some(80u64)
+
+    let unknown = writ.openai.normalize_usage(writ.openai.ApiUsage {})
+    assert unknown is .None
+}

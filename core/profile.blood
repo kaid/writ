@@ -5,7 +5,7 @@ namespace writ.core
 pub struct Profile {
     /// Plugin ids this profile expects to be present in the manifest host.
     pub plugins: Vec<str> = [],
-    /// `auto` (OpenCode when credentials exist, else echo), `opencode`, or `echo`.
+    /// `auto` (OpenCode when credentials exist, then Vercel, else echo), `opencode`, `vercel`, or `echo`.
     pub model: str = "auto",
     /// `builtin` (bash/read/edit/write) or `none`.
     pub tools: str = "builtin",
@@ -15,6 +15,8 @@ pub struct Profile {
     pub session: str = "file",
     /// Tool approval policy: `off` (default, pi-like), `dangerous` (only risky bash), or `all`.
     pub approval: str = "off",
+    /// UI language: `en` (default) or `zh` (Simplified Chinese). Overridden by WRIT_LANG.
+    pub lang: str = "en",
 }
 
 @derive(std.Show, std.Eq)
@@ -24,7 +26,7 @@ pub struct ProfileError {
 
 pub fn default_profile() -> Profile {
     Profile {
-        plugins: ["writ.core", "writ.session", "writ.opencode", "writ.tools", "writ.codemode", "writ.tui"],
+        plugins: ["writ.core", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.codemode", "writ.tui"],
         model: "auto",
         tools: "builtin",
         prompt: "minimal",
@@ -49,8 +51,8 @@ pub fn Profile.validate(p: Profile, host: PluginHost) -> () fails { ProfileError
             fail ProfileError { message: "profile requires plugin ${id}, which is not compiled into this binary" }
         }
     }
-    if p.model != "auto" && p.model != "opencode" && p.model != "echo" {
-        fail ProfileError { message: "profile model must be auto, opencode or echo (got ${p.model})" }
+    if p.model != "auto" && p.model != "opencode" && p.model != "vercel" && p.model != "vercel-ai-gateway" && p.model != "echo" {
+        fail ProfileError { message: "profile model must be auto, opencode, vercel or echo (got ${p.model})" }
     }
     if p.tools != "builtin" && p.tools != "none" {
         fail ProfileError { message: "profile tools must be builtin or none (got ${p.tools})" }
@@ -64,8 +66,14 @@ pub fn Profile.validate(p: Profile, host: PluginHost) -> () fails { ProfileError
     if p.approval != "dangerous" && p.approval != "all" && p.approval != "off" {
         fail ProfileError { message: "profile approval must be dangerous, all or off (got ${p.approval})" }
     }
+    if p.lang != "en" && p.lang != "zh" {
+        fail ProfileError { message: "profile lang must be en or zh (got ${p.lang})" }
+    }
     if p.model == "opencode" && !p.has_plugin("writ.opencode") {
         fail ProfileError { message: "profile model opencode requires writ.opencode in plugins" }
+    }
+    if (p.model == "vercel" || p.model == "vercel-ai-gateway") && !p.has_plugin("writ.vercel") {
+        fail ProfileError { message: "profile model vercel requires writ.vercel in plugins" }
     }
     if p.model == "echo" && !p.has_plugin("writ.core") {
         fail ProfileError { message: "profile model echo requires writ.core in plugins" }

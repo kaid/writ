@@ -1,0 +1,39 @@
+/// Manifest of the Vercel AI Gateway model plugin. Mirrors `writ.plugin.json`.
+namespace writ.vercel
+
+pub const MANIFEST_JSON: str = r#"{
+  "id": "writ.vercel",
+  "name": "Vercel AI Gateway model provider",
+  "version": "0.1.0",
+  "kind": "model",
+  "entry": "",
+  "description": "OpenAI-compatible model layer for Vercel AI Gateway using AI_GATEWAY_API_KEY or pi auth.json.",
+  "provides": ["model.vercel"],
+  "requires": ["writ.core"],
+  "capabilities": ["env", "fs", "net"],
+  "trusted": true
+}"#
+
+pub fn manifest() -> writ.core.Manifest {
+    try {
+        writ.core.Manifest.parse(MANIFEST_JSON)?
+    } catch {
+        std.json.Bad { .. } => fallback_manifest(),
+        writ.core.ManifestError { .. } => fallback_manifest(),
+    }
+}
+
+priv fn fallback_manifest() -> writ.core.Manifest {
+    writ.core.Manifest {
+        id: "writ.vercel",
+        name: "Vercel AI Gateway model provider",
+        version: "0.1.0",
+        kind: "model",
+        entry: "",
+        description: "OpenAI-compatible model layer for Vercel AI Gateway using AI_GATEWAY_API_KEY or pi auth.json.",
+        provides: ["model.vercel"],
+        needs_plugins: ["writ.core"],
+        capabilities: ["env", "fs", "net"],
+        trusted: true,
+    }
+}

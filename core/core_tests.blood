@@ -173,6 +173,28 @@ layer ScriptedToolModel: Model {
     }
 }
 
+/// Model with provider usage reporting for cache-hit-rate tests.
+layer UsageModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "ok" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "ok" })
+        ModelReply {
+            text: "ok",
+            usage: .Some(TokenUsage {
+                prompt_tokens: 100u64,
+                completion_tokens: 4u64,
+                total_tokens: 104u64,
+                cached_tokens: .Some(75u64),
+            }),
+        }
+    }
+}
+
 layer EchoToolOnly: Tools {
     fn specs() -> Vec<ToolSpec> {
         [ToolSpec { name: "echo", description: "Echo the arguments back." }]
@@ -254,6 +276,7 @@ test "default loop streams text and tool events" {
                 .Text { delta } => texts.push(delta.clone()),
                 .Reasoning { .. } => (),
                 .AssistantEnd { text } => assistant_ends.push(text.clone()),
+                .ModelUsage { .. } => (),
                 .Retrying { .. } => (),
                 .Progress { .. } => (),
                 .Compacted { .. } => (),
@@ -299,6 +322,7 @@ test "default loop reports a denied tool without executing it" {
                 .Text { .. } => (),
                 .Reasoning { .. } => (),
                 .AssistantEnd { .. } => (),
+                .ModelUsage { .. } => (),
                 .Retrying { .. } => (),
                 .Progress { .. } => (),
                 .Compacted { .. } => (),
@@ -772,5 +796,39 @@ test "loop emits progress after user, assistant and tool session appends" {
         assert counts[2] == 3u64
         assert counts[3] == 4u64
         assert last_tokens > 0u64
+    }
+}
+
+
+test "loop emits provider token usage and computes cache hit rate" {
+    provide { MemorySession, NoTools, MinimalPrompt, UsageModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let seen_usage: Vec<u64> = []
+        let seen_cached: Vec<u64> = []
+        let report = AgentLoop.run_turn_stream(
+            "hi",
+            "/work",
+            { ev => match ev {
+                .ModelUsage { usage } => {
+                    seen_usage.push(usage.prompt_tokens)
+                    seen_cached.push(usage.cached_tokens ?? 0u64)
+                },
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "ok"
+        assert seen_usage == [100u64]
+        assert seen_cached == [75u64]
+        let usage = TokenUsage { prompt_tokens: 200u64, cached_tokens: .Some(150u64) }
+        assert TokenUsage.cache_hit_percent(usage) == Option.Some(75u64)
+        let rounded = TokenUsage { prompt_tokens: 3u64, cached_tokens: .Some(2u64) }
+        assert TokenUsage.cache_hit_percent(rounded) == Option.Some(67u64)
+        let clamped = TokenUsage { prompt_tokens: 10u64, cached_tokens: .Some(99u64) }
+        assert TokenUsage.cache_hit_percent(clamped) == Option.Some(100u64)
+        let unknown = TokenUsage { prompt_tokens: 100u64 }
+        assert TokenUsage.cache_hit_percent(unknown) is .None
+        let empty_prompt = TokenUsage { prompt_tokens: 0u64, cached_tokens: .Some(5u64) }
+        assert TokenUsage.cache_hit_percent(empty_prompt) is .None
     }
 }

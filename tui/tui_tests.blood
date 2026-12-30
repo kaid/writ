@@ -11,11 +11,12 @@ test "tui manifest parses, validates and declares its core requirement" {
     assert m.needs_plugins[0] == "writ.core"
     assert m.needs_plugins[1] == "writ.session"
     assert m.needs_plugins[2] == "writ.opencode"
-    assert m.needs_plugins[3] == "writ.tools"
-    assert m.needs_plugins[4] == "writ.background"
-    assert m.needs_plugins[5] == "writ.subagent"
-    assert m.needs_plugins[6] == "writ.mcp"
-    assert m.needs_plugins[7] == "writ.codemode"
+    assert m.needs_plugins[3] == "writ.vercel"
+    assert m.needs_plugins[4] == "writ.tools"
+    assert m.needs_plugins[5] == "writ.background"
+    assert m.needs_plugins[6] == "writ.subagent"
+    assert m.needs_plugins[7] == "writ.mcp"
+    assert m.needs_plugins[8] == "writ.codemode"
     let from_const = writ.core.Manifest.parse(MANIFEST_JSON)?
     assert from_const.id == m.id
     assert from_const.description == m.description
@@ -26,23 +27,25 @@ test "plugin host composes core, session, provider, tools and the tui plugin" {
     host.register(writ.core.core_manifest(), "core")?
     host.register(writ.session.manifest(), "session")?
     host.register(writ.opencode.manifest(), "opencode")?
+    host.register(writ.vercel.manifest(), "vercel")?
     host.register(writ.tools.manifest(), "tools")?
     host.register(writ.background.manifest(), "background")?
     host.register(writ.subagent.manifest(), "subagent")?
     host.register(writ.mcp.manifest(), "mcp")?
     host.register(writ.codemode.manifest(), "codemode")?
     host.register(manifest(), "tui")?
-    assert host.len() == 9u64
+    assert host.len() == 10u64
     let ids = host.ids()
     assert ids[0] == "writ.core"
     assert ids[1] == "writ.session"
     assert ids[2] == "writ.opencode"
-    assert ids[3] == "writ.tools"
-    assert ids[4] == "writ.background"
-    assert ids[5] == "writ.subagent"
-    assert ids[6] == "writ.mcp"
-    assert ids[7] == "writ.codemode"
-    assert ids[8] == "writ.tui"
+    assert ids[3] == "writ.vercel"
+    assert ids[4] == "writ.tools"
+    assert ids[5] == "writ.background"
+    assert ids[6] == "writ.subagent"
+    assert ids[7] == "writ.mcp"
+    assert ids[8] == "writ.codemode"
+    assert ids[9] == "writ.tui"
     assert host.find("writ.core") is .Some(_)
 }
 
@@ -237,6 +240,7 @@ test "worker task runs the core loop and reports through the ui channel" {
             .Compacted { .. } => false,
             .SessionLoaded { .. } => false,
             .Usage { .. } => false,
+            .ModelUsage { .. } => false,
             .JobsLoaded { .. } => false,
             .SessionsLoaded { .. } => false,
             .ModelsLoaded { .. } => false,
@@ -1254,15 +1258,15 @@ test "retry and cancel controls appear on failure and disappear on action or new
     assert state.failed_prompt == "retry me"
     let app = tui.TestApp.new<UiMsg>(80u16, 18u16)
     app.draw { mut v => draw(mut state, mut v) }
-    assert app.contains("重试")
-    assert app.contains("取消")
+    assert app.contains("Retry")
+    assert app.contains("Cancel")
     // Retry queues the failed prompt again and hides the controls.
     assert on_ui(mut state, UiMsg.Retry) is .Redraw
     assert state.failed_prompt == ""
     assert state.pending_submit
     assert state.input.text() == "retry me"
     app.draw { mut v => draw(mut state, mut v) }
-    assert !app.contains("重试")
+    assert !app.contains("Retry")
     flush_pending_submit(mut state, sink)
     assert state.entries[state.entries.len() - 1u64].who == "you"
     assert state.entries[state.entries.len() - 1u64].text == "retry me"
@@ -1406,9 +1410,9 @@ test "user message undo asks for confirmation and queues a rewind job" {
     assert state.undo_confirm_index == 2i64
     assert state.undo_confirm_text == "newer question"
     app.draw { mut v => draw(mut state, mut v) }
-    assert app.contains("撤销这条消息及其之后的内容？")
-    assert app.contains("是")
-    assert app.contains("否")
+    assert app.contains("Undo this message and everything after it?")
+    assert app.contains("Yes")
+    assert app.contains("No")
     // Cancel closes the modal without queueing anything.
     assert on_ui(mut state, UiMsg.UndoCancel) is .Redraw
     assert state.undo_confirm_index == -1i64
@@ -1678,4 +1682,84 @@ test "ModelRestored updates header model and effort without adding an entry" {
     assert state.model == "deepseek-v4.1-flash · medium"
     assert state.current_effort == "medium"
     assert state.entries.len() == 0u64
+}
+
+
+test "UI strings default to English and switch to Chinese" {
+    assert normalize_lang("en") == "en"
+    assert normalize_lang("zh-CN") == "zh"
+    assert normalize_lang("fr") == "en"
+    assert tr("en", "placeholder") == "Message writ..."
+    assert tr("zh", "placeholder") == "给 writ 发消息..."
+    assert tf("zh", "status.approval", ["bash", "ls"]) == "运行 bash？y/n  ls"
+    assert tf1("en", "thinking.show", "9") == "▸ thinking (9 chars) — click to show"
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", lang: "zh", status: tr("zh", "status.ready"), input: tui.TextInputState.multiline() }
+    let app = tui.TestApp.new<UiMsg>(80u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("给 writ 发消息...")
+    assert app.contains("就绪")
+    assert app.contains("发送")
+    state.input.set_text("失败")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert on_ui(mut state, UiMsg.Failed { message: "HTTP 429", kind: .RateLimit }) is .Redraw
+    assert state.status.contains("触发限流")
+    assert state.entries[1].text.contains("已恢复到输入框")
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("重试")
+    assert app.contains("取消")
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "Chinese undo confirmation renders localized buttons and question" {
+    let state = State { cwd: "/work", lang: "zh", input: tui.TextInputState.multiline(), undo_confirm_index: 2i64, undo_confirm_text: "消息" }
+    let app = tui.TestApp.new<UiMsg>(80u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("撤销这条消息及其之后的内容？")
+    assert app.contains("是")
+    assert app.contains("否")
+}
+
+
+test "model usage shows cache hit rate in the status row" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let usage = writ.core.TokenUsage {
+        prompt_tokens: 200u64,
+        completion_tokens: 10u64,
+        total_tokens: 210u64,
+        cached_tokens: .Some(150u64),
+    }
+    assert on_ui(mut state, UiMsg.ModelUsage { usage }) is .Redraw
+    let pct: u64 = match state.cache_hit_percent {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    assert pct == 75u64
+    assert state.prompt_tokens == 200u64
+    assert state.cached_tokens == 150u64
+    let app = tui.TestApp.new<UiMsg>(80u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("cache 75%")
+    // Providers that do not report cached tokens hide the indicator instead of showing 0%.
+    let uncached = writ.core.TokenUsage { prompt_tokens: 100u64, completion_tokens: 5u64, total_tokens: 105u64 }
+    assert on_ui(mut state, UiMsg.ModelUsage { usage: uncached }) is .Redraw
+    assert state.cache_hit_percent is .None
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("cache ")
+    // Chinese localization.
+    state.lang = "zh"
+    let zh_usage = writ.core.TokenUsage { prompt_tokens: 4u64, cached_tokens: .Some(1u64) }
+    assert on_ui(mut state, UiMsg.ModelUsage { usage: zh_usage }) is .Redraw
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("缓存 25%")
+    // Starting a new turn clears stale usage until the next model call reports it.
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    state.input.set_text("next")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.cache_hit_percent is .None
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
 }

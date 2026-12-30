@@ -7,6 +7,7 @@ Package {
     caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
+        Dep { name: "writ.openai", caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

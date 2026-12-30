@@ -1,0 +1,156 @@
+/// Minimal UI localization for the TUI: English (default) and Simplified Chinese.
+namespace writ.tui
+
+pub const LANG_EN: str = "en"
+pub const LANG_ZH: str = "zh"
+
+pub fn normalize_lang(raw: str) -> str {
+    let v: str = std.text.lower(raw.trim())
+    if v == "zh" || v == "zh-cn" || v == "zh_cn" || v == "cn" || v == "chinese" {
+        return LANG_ZH.clone()
+    }
+    LANG_EN.clone()
+}
+
+priv fn pick(zh: bool, en: str, chinese: str) -> str {
+    if zh { chinese.clone() } else { en.clone() }
+}
+
+/// Looks up a UI string by key; unknown keys fall back to the key itself.
+pub fn tr(lang: str, key: str) -> str {
+    let zh: bool = lang == LANG_ZH
+    if key == "placeholder" { return pick(zh, "Message writ...", "给 writ 发消息...") }
+    if key == "empty.tagline" { return pick(zh, "A minimal replaceable harness: core + model + tools + TUI.", "极简可替换 harness：core + 模型 + 工具 + TUI。") }
+    if key == "empty.hint" { return pick(zh, "Type a message and press Enter. Shift+Enter adds a newline; /help lists commands.", "输入消息并按 Enter 发送；Shift+Enter 换行；/help 查看命令。") }
+    if key == "writ.writing" { return pick(zh, "● writ (writing)", "● writ（输出中）") }
+    if key == "error.label" { return pick(zh, "✗ error", "✗ 错误") }
+    if key == "thinking.show" { return pick(zh, "▸ thinking ({1} chars) — click to show", "▸ 思考（{1} 字符）— 点击展开") }
+    if key == "thinking.hide" { return pick(zh, "▾ thinking ({1} chars) — click to hide", "▾ 思考（{1} 字符）— 点击收起") }
+    if key == "tool.running" { return pick(zh, "running", "运行中") }
+    if key == "tool.done" { return pick(zh, "done", "完成") }
+    if key == "tool.failed" { return pick(zh, "failed", "失败") }
+    if key == "tool.more" { return pick(zh, "[... {1} more lines — Ctrl+E or click to expand]", "[... 还有 {1} 行 — Ctrl+E 或点击展开]") }
+    if key == "tool.collapse" { return pick(zh, "[click or Ctrl+E to collapse]", "[点击或 Ctrl+E 收起]") }
+    if key == "status.ready" { return pick(zh, "ready", "就绪") }
+    if key == "status.thinking" { return pick(zh, "thinking...", "思考中...") }
+    if key == "status.responding" { return pick(zh, "responding...", "回答中...") }
+    if key == "status.cancelling" { return pick(zh, "cancelling...", "正在取消...") }
+    if key == "status.cancelled" { return pick(zh, "cancelled", "已取消") }
+    if key == "status.denied_thinking" { return pick(zh, "denied; thinking...", "已拒绝；思考中...") }
+    if key == "status.no_history" { return pick(zh, "no history", "没有历史记录") }
+    if key == "status.running" { return pick(zh, "running {1}...", "正在运行 {1}...") }
+    if key == "status.retry" { return pick(zh, "retry {1}/{2} in {3} — {4}", "重试 {1}/{2}，{3} 后 — {4}") }
+    if key == "status.cache_hit" { return pick(zh, "cache {1}%", "缓存 {1}%") }
+    if key == "status.copied" { return pick(zh, "copied {1} chars", "已复制 {1} 字符") }
+    if key == "status.copy_failed" { return pick(zh, "copy failed", "复制失败") }
+    if key == "status.approval" { return pick(zh, "run {1}? y/n  {2}", "运行 {1}？y/n  {2}") }
+    if key == "status.review" { return pick(zh, "review {1} request:\n{2}", "检查 {1} 请求：\n{2}") }
+    if key == "status.loading_models" { return pick(zh, "loading models...", "正在加载模型...") }
+    if key == "status.switching_model" { return pick(zh, "switching model...", "正在切换模型...") }
+    if key == "status.loading_sessions" { return pick(zh, "loading sessions...", "正在加载会话...") }
+    if key == "status.loading_jobs" { return pick(zh, "loading jobs...", "正在加载任务...") }
+    if key == "status.loading_session" { return pick(zh, "loading session {1}...", "正在加载会话 {1}...") }
+    if key == "status.creating_session" { return pick(zh, "creating session...", "正在创建会话...") }
+    if key == "status.compacting_context" { return pick(zh, "compacting context...", "正在压缩上下文...") }
+    if key == "status.loading_efforts" { return pick(zh, "loading efforts...", "正在加载 effort...") }
+    if key == "status.rewinding" { return pick(zh, "rewinding history...", "正在回退历史...") }
+    if key == "status.killing" { return pick(zh, "killing {1}...", "正在终止 {1}...") }
+    if key == "status.setting_effort" { return pick(zh, "setting effort {1}...", "正在设置 effort {1}...") }
+    if key == "status.cycling_effort" { return pick(zh, "cycling effort...", "正在切换 effort...") }
+    if key == "status.jobs" { return pick(zh, "jobs", "任务") }
+    if key == "status.sessions" { return pick(zh, "sessions", "会话") }
+    if key == "status.models" { return pick(zh, "models", "模型") }
+    if key == "status.effort" { return pick(zh, "effort", "effort") }
+    if key == "status.no_jobs" { return pick(zh, "no background jobs", "没有后台任务") }
+    if key == "status.no_sessions" { return pick(zh, "no saved sessions", "没有已保存的会话") }
+    if key == "status.no_models" { return pick(zh, "no switchable models", "没有可切换的模型") }
+    if key == "status.no_efforts" { return pick(zh, "no selectable efforts", "没有可选的 effort") }
+    if key == "panel.title.jobs" { return pick(zh, "jobs", "后台任务") }
+    if key == "panel.title.sessions" { return pick(zh, "sessions", "会话") }
+    if key == "panel.title.models" { return pick(zh, "models", "模型") }
+    if key == "panel.title.efforts" { return pick(zh, "effort", "effort") }
+    if key == "panel.hint.jobs" { return pick(zh, "↑↓/jk select · Enter kill · Esc close", "↑↓/jk 选择 · Enter 终止 · Esc 关闭") }
+    if key == "panel.hint.sessions" { return pick(zh, "↑↓/jk select · Enter resume · n new · Esc close", "↑↓/jk 选择 · Enter 恢复 · n 新建 · Esc 关闭") }
+    if key == "panel.hint.models" { return pick(zh, "↑↓/jk select · Enter switch model · Esc close", "↑↓/jk 选择 · Enter 切换模型 · Esc 关闭") }
+    if key == "panel.hint.efforts" { return pick(zh, "↑↓/jk select · Enter set effort · Esc close", "↑↓/jk 选择 · Enter 设置 effort · Esc 关闭") }
+    if key == "panel.loading" { return pick(zh, "loading...", "加载中...") }
+    if key == "panel.empty" { return pick(zh, "(empty)", "（空）") }
+    if key == "panel.current" { return pick(zh, "  (current)", "  （当前）") }
+    if key == "panel.messages" { return pick(zh, "messages", "条消息") }
+    if key == "job.running" { return pick(zh, "running", "运行中") }
+    if key == "job.exited" { return pick(zh, "exited", "已退出") }
+    if key == "undo.question" { return pick(zh, "Undo this message and everything after it?", "撤销这条消息及其之后的内容？") }
+    if key == "btn.yes" { return pick(zh, "Yes", "是") }
+    if key == "btn.no" { return pick(zh, "No", "否") }
+    if key == "btn.retry" { return pick(zh, "Retry", "重试") }
+    if key == "btn.cancel" { return pick(zh, "Cancel", "取消") }
+    if key == "jump.latest" { return pick(zh, "↓ Jump to latest message · Ctrl+End", "↓ 跳到最新消息 · Ctrl+End") }
+    if key == "hint.send" { return pick(zh, "send", "发送") }
+    if key == "hint.complete" { return pick(zh, "complete", "补全") }
+    if key == "hint.newline" { return pick(zh, "newline", "换行") }
+    if key == "hint.scroll" { return pick(zh, "scroll/history", "滚动/历史") }
+    if key == "hint.effort" { return pick(zh, "effort", "effort") }
+    if key == "hint.stop" { return pick(zh, "stop", "停止") }
+    if key == "slash.help" { return pick(zh, "/help — list commands and keys", "/help — 查看命令和快捷键") }
+    if key == "slash.model" { return pick(zh, "/model — switch model", "/model — 切换模型") }
+    if key == "slash.effort" { return pick(zh, "/effort — set thinking effort", "/effort — 设置 thinking effort") }
+    if key == "slash.approve" { return pick(zh, "/approve — cycle approval policy", "/approve — 切换审批策略") }
+    if key == "slash.sessions" { return pick(zh, "/sessions — list and resume sessions", "/sessions — 列出并恢复会话") }
+    if key == "slash.resume" { return pick(zh, "/resume <id> — resume a saved session", "/resume <id> — 恢复已保存的会话") }
+    if key == "slash.new" { return pick(zh, "/new — start a fresh session", "/new — 新建会话") }
+    if key == "slash.jobs" { return pick(zh, "/jobs — background jobs panel", "/jobs — 后台任务面板") }
+    if key == "slash.compact" { return pick(zh, "/compact — summarize older context", "/compact — 压缩较早的上下文") }
+    if key == "slash.clear" { return pick(zh, "/clear — clear the current session", "/clear — 清空当前会话") }
+    if key == "slash.quit" { return pick(zh, "/quit — exit writ", "/quit — 退出 writ") }
+    if key == "slash.help.text" { return pick(zh, "commands: /help  /model  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\nkeys: Enter send, Shift+Enter newline, Tab complete, Esc clear, PgUp/PgDn or wheel scroll, Ctrl-T effort, Ctrl-E tools, Ctrl-C stop/quit.", "命令：/help  /model  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\n快捷键：Enter 发送，Shift+Enter 换行，Tab 补全，Esc 清空，PgUp/PgDn 或滚轮滚动，Ctrl-T effort，Ctrl-E 工具，Ctrl-C 停止/退出。") }
+    if key == "slash.usage.model" { return pick(zh, "usage: /model <id> [low|medium|high|max]", "用法：/model <id> [low|medium|high|max]") }
+    if key == "slash.usage.resume.ids" { return pick(zh, "usage: /resume <id>   (see /sessions for ids)", "用法：/resume <id>   （用 /sessions 查看 id）") }
+    if key == "slash.usage.resume" { return pick(zh, "usage: /resume <id>", "用法：/resume <id>") }
+    if key == "approval.dangerous" { return pick(zh, "only risky bash commands need y/n", "只有危险的 bash 命令需要 y/n") }
+    if key == "approval.all" { return pick(zh, "every bash/edit/write needs y/n", "每次 bash/edit/write 都需要 y/n") }
+    if key == "approval.off" { return pick(zh, "all tools run without approval (default)", "所有工具直接运行，无需审批（默认）") }
+    if key == "approval.mode" { return pick(zh, "approval mode: {1} ({2})", "审批模式：{1}（{2}）") }
+    if key == "notice.session_not_found" { return pick(zh, "session not found: {1}. Try /sessions.", "找不到会话：{1}。试试 /sessions。") }
+    if key == "notice.rewound" { return pick(zh, "rewound {1} message(s); {2} remain (old session kept; now on {3})", "已回退 {1} 条消息；保留 {2} 条（旧会话已保留，当前为 {3}）") }
+    if key == "notice.rewind_failed" { return pick(zh, "rewind failed: {1}", "回退失败：{1}") }
+    if key == "notice.compacted" { return pick(zh, "compacted: {1} messages (~{2} tok) -> {3} messages (~{4} tok)", "已压缩：{1} 条消息（~{2} tok）-> {3} 条消息（~{4} tok）") }
+    if key == "notice.nothing_to_compact" { return pick(zh, "nothing to compact (~{1} tok)", "没有可压缩的内容（~{1} tok）") }
+    if key == "notice.compact_failed" { return pick(zh, "compact failed: {1}", "压缩失败：{1}") }
+    if key == "notice.auto_compacted" { return pick(zh, "auto-compacted context: ~{1} -> ~{2} tok ({3} -> {4} messages)", "自动压缩上下文：~{1} -> ~{2} tok（{3} -> {4} 条消息）") }
+    if key == "notice.auto_compact_failed" { return pick(zh, "auto-compact failed: {1}", "自动压缩失败：{1}") }
+    if key == "notice.kill_requested" { return pick(zh, "kill requested for {1}", "已请求终止 {1}") }
+    if key == "notice.kill_failed" { return pick(zh, "could not kill {1} (unknown or already stopped)", "无法终止 {1}（未知或已停止）") }
+    if key == "notice.turn_cancelled" { return pick(zh, "turn cancelled", "本轮已取消") }
+    if key == "notice.job_finished" { return pick(zh, "background job {1} finished: {2}  (/jobs to inspect; log under ~/.writ/jobs or WRIT_JOBS_DIR)", "后台任务 {1} 已结束：{2}（/jobs 查看；日志在 ~/.writ/jobs 或 WRIT_JOBS_DIR）") }
+    if key == "notice.model_set" { return pick(zh, "model set to {1}", "模型已设置为 {1}") }
+    if key == "notice.model_unknown" { return pick(zh, "unknown model or effort: {1}. Try /model <id> [low|medium|high|max]", "未知模型或 effort：{1}。试试 /model <id> [low|medium|high|max]") }
+    if key == "notice.effort_set" { return pick(zh, "effort set to {1}", "effort 已设置为 {1}") }
+    if key == "notice.effort_unknown" { return pick(zh, "unknown effort: {1}. Try low, medium, high or max.", "未知 effort：{1}。可选 low、medium、high 或 max。") }
+    if key == "notice.no_efforts" { return pick(zh, "this model has no selectable effort", "这个模型没有可选的 effort") }
+    if key == "failure.auth" { return pick(zh, "authentication/forbidden", "认证/权限失败") }
+    if key == "failure.rate_limit" { return pick(zh, "rate limited", "触发限流") }
+    if key == "failure.quota" { return pick(zh, "quota/balance exhausted", "额度/余额耗尽") }
+    if key == "failure.network" { return pick(zh, "network/service unreachable", "网络/服务不可达") }
+    if key == "failure.server" { return pick(zh, "provider server error", "服务商内部错误") }
+    if key == "failure.cancelled" { return pick(zh, "cancelled", "已取消") }
+    if key == "failure.prompt_restored" { return pick(zh, "prompt restored", "已恢复输入") }
+    if key == "failure.see_history" { return pick(zh, "see input history", "可在输入历史中查看") }
+    if key == "failure.note.restored" { return pick(zh, "not added to conversation history; prompt restored to input for retry", "未加入会话历史；已恢复到输入框以便重试") }
+    if key == "failure.note.history" { return pick(zh, "not added to conversation history; prompt kept in input history (Up/Ctrl+R)", "未加入会话历史；原提示保留在输入历史中（Up/Ctrl+R）") }
+    key.clone()
+}
+
+pub fn tf1(lang: str, key: str, a: str) -> str {
+    tr(lang, key).replace("{1}", a)
+}
+
+/// Formats a template with positional arguments (`{1}`, `{2}`, ...).
+pub fn tf(lang: str, key: str, args: Vec<str>) -> str {
+    let out: str = tr(lang, key)
+    let i = 1u64
+    for arg in args {
+        out = out.replace("{${i}}", arg)
+        i += 1u64
+    }
+    out
+}

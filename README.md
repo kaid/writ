@@ -15,7 +15,9 @@ avoid using it; consider yourself warned (and honestly, so are we).
 
 ```
 core/                 writ.core     seams + minimal defaults + manifest host + profile contract
+plugins/openai/       writ.openai   shared OpenAI-compatible provider engine (requests, SSE, errors, model cache)
 plugins/opencode/     writ.opencode OpenAI-compatible model provider (OpenCode Go/Zen)
+plugins/vercel/       writ.vercel   Vercel AI Gateway model provider (AI_GATEWAY_API_KEY)
 plugins/tools/        writ.tools    bash, read, edit, write tools
 plugins/session/      writ.session  JSONL session persistence + --resume resolution + session control
 plugins/background/   writ.background detached background jobs (bg_start/bg_status/bg_kill) + JobBoard
@@ -33,16 +35,18 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 
 | Seam | Default / current layer | Purpose |
 |---|---|---|
-| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel` | complete/stream and switch models at runtime |
+| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel` (both over `writ.openai`) | complete/stream and switch models at runtime |
 | `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls |
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
 | `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | keep/persist the conversation log |
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
 | `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
 
-TUI startup picks the OpenCode model layer when a credential is reachable; otherwise it falls
-back to `EchoModel` so the TUI still runs offline. Tools are always the built-in layer in the
-current composition.
+TUI startup picks the OpenCode model layer when its credential is reachable, then the Vercel AI
+Gateway layer when `AI_GATEWAY_API_KEY` / `WRIT_VERCEL_*` / pi auth is available, and otherwise
+falls back to `EchoModel` so the TUI still runs offline. `profile.model` can force `opencode`,
+`vercel` (alias `vercel-ai-gateway`) or `echo`. Tools are always the built-in layer in the current
+composition.
 
 Today's wiring is static (Blood compiles trusted plugins into the binary). The manifest host is
 the contract for composition and validation; a future CLI/profile loader can use it to select
@@ -80,14 +84,17 @@ Shipped manifests:
 |---|---|---|---|---|
 | `core/` | `writ.core` | `core` | core defaults | — |
 | `plugins/opencode/` | `writ.opencode` | `model` | `model.opencode` | `writ.core` |
+| `plugins/vercel/` | `writ.vercel` | `model` | `model.vercel` | `writ.core` |
 | `plugins/tools/` | `writ.tools` | `tools` | `tools.builtin` | `writ.core` |
 | `plugins/mcp/` | `writ.mcp` | `tools` | `tools.mcp` | `writ.core` |
 | `plugins/codemode/` | `writ.codemode` | `tools` | `tools.codemode` | `writ.core` |
-| `tui/` | `writ.tui` | `frontend` | `frontend.tui` | `writ.core`, `writ.opencode`, `writ.tools`, `writ.codemode` |
+| `tui/` | `writ.tui` | `frontend` | `frontend.tui` | `writ.core`, `writ.opencode`, `writ.vercel`, `writ.tools`, `writ.codemode` |
 
 `writ.core.Manifest.parse`, `Manifest.validate` and `writ.core.PluginHost` implement the format in
-`core/manifest.blood`. The compiled TUI registers `writ.core`, `writ.opencode`, `writ.tools` and
-`writ.tui` at startup and shows their ids in the title bar.
+`core/manifest.blood`. The compiled TUI registers `writ.core`, `writ.opencode`, `writ.vercel`,
+`writ.tools` and `writ.tui` at startup and shows their ids in the title bar. `plugins/openai/` is a
+shared library package (`writ.openai`), not a separate plugin manifest: both provider plugins wrap
+it with their own credentials, headers and model filters.
 
 ## OpenCode model provider
 
@@ -132,6 +139,7 @@ Configuration (environment, read once at startup by `writ.opencode.load_config`)
 | `WRIT_COMPACT_TOKENS` | `60000` | auto-compaction token threshold, checked between model steps during a turn and after a turn; `0` disables auto-compaction |
 | `WRIT_CODEMODE_ALLOW` | empty (allow all) | comma-separated inner-call allowlist for `codemode` (`echo,mcp__server__*`); unlisted calls return a script error |
 | `WRIT_PROGRAM_STATUS` | `1` | terminal activity integration: OSC 7501 program status + OSC 9;4 progress + title (`0` disables) |
+| `WRIT_LANG` | `en` | UI language: `en` (default) or `zh` (Simplified Chinese); overrides profile `lang` |
 
 Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens`, `models` (all
 optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
@@ -153,6 +161,30 @@ WRIT_MODEL=deepseek-v4.1-flash WRIT_EFFORT=high ./writ    # DeepSeek V4.1 Flash 
 The TUI composes `http.Client.Reactor` with `allow_http` + `allow_private_ips` enabled because a
 personal machine may use Clash fake-IP DNS (`198.18.0.0/15`), local proxies or loopback model
 servers; keep that in mind if you later expose writ to untrusted prompts.
+
+## Vercel AI Gateway provider
+
+`plugins/vercel` (`writ.vercel`) is a thin provider over the shared `writ.openai` engine. It
+targets `https://ai-gateway.vercel.sh/v1` by default (OpenAI-compatible chat completions + SSE),
+filters `/models` discovery to `type == "language"` models tagged `tool-use`, and defaults to
+`deepseek/deepseek-v4.1-flash` with effort `high`.
+
+Credentials are resolved in order:
+
+1. `WRIT_VERCEL_API_KEY`
+2. `AI_GATEWAY_API_KEY`
+3. `VERCEL_OIDC_TOKEN`
+4. `~/.pi/agent/auth.json` entry `vercel-ai-gateway` (`key` or `access`)
+
+Configuration (`~/.writ/vercel.json` or `WRIT_VERCEL_CONFIG`; environment overrides config):
+`WRIT_VERCEL_BASE_URL` / `WRIT_MODEL_BASE_URL`, `WRIT_VERCEL_MODEL` / `WRIT_MODEL`,
+`WRIT_VERCEL_EFFORT` / `WRIT_EFFORT`, `WRIT_VERCEL_MAX_TOKENS` / `WRIT_MAX_TOKENS`, and
+`WRIT_VERCEL_MODELS` / `WRIT_MODELS` (comma-separated extras) plus config `models`. The model
+catalog is cached at `~/.cache/writ/vercel-models.json` (`WRIT_VERCEL_MODELS_CACHE` /
+`WRIT_MODELS_CACHE`), with the same 5-minute memory/disk cache behavior as OpenCode. If `/models`
+discovery fails, it falls back to built-in DeepSeek/GLM choices. Use `WRIT_VERCEL_*` to avoid
+sharing OpenCode's `WRIT_MODEL_BASE_URL`/`WRIT_MODELS` overrides when both providers are
+configured.
 
 ## Built-in tools
 
@@ -206,28 +238,33 @@ transcript and the core session store (the JSONL file is rewritten empty). A pro
 
 ```json
 {
-  "plugins": ["writ.core", "writ.session", "writ.opencode", "writ.tools", "writ.codemode", "writ.tui"],
+  "plugins": ["writ.core", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.codemode", "writ.tui"],
   "model": "auto",
   "tools": "builtin",
   "prompt": "minimal",
   "session": "file",
-  "approval": "off"
+  "approval": "off",
+  "lang": "en"
 }
 ```
 
 - `plugins` must name plugins compiled into the binary (unknown ids fail startup). The default
-  profile enables core, session, opencode, tools, Code Mode and TUI. Optional tool plugins
+  profile enables core, session, opencode, vercel, tools, Code Mode and TUI. Optional tool plugins
   (`writ.background`, `writ.subagent`, `writ.mcp`) are **opt-in**: add their id to `plugins` to
   make their tools callable. When `writ.codemode` is enabled, MCP tools are hidden from the
   provider-facing tool list (no 133-schema dump) and become discoverable/callable inside a
   `codemode` script; direct tools are `bash`, `read`, `edit`, `write`, `codemode`.
-- `model`: `auto` (OpenCode when a credential exists, else echo), `opencode`, or `echo`.
+- `model`: `auto` (OpenCode when a credential exists, then Vercel AI Gateway, else echo),
+  `opencode`, `vercel` (alias `vercel-ai-gateway`), or `echo`.
 - `tools`: `builtin` (the four OPPI-style tools: bash/read/edit/write, plus `codemode` when the
   plugin is enabled) or `none`.
 - `prompt`: `minimal` (compact OPPI-style prompt).
 - `session`: `file` (JSONL persistence) or `memory`.
 - `approval`: `off` (default, pi-like: no approval prompts), `dangerous` (only risky bash
   commands need y/n), or `all` (every bash/edit/write needs y/n). `/approve` cycles the policy.
+- `lang`: `en` (default) or `zh` (Simplified Chinese) for TUI UI strings; `WRIT_LANG` overrides
+  the profile at runtime. English is the source/default language; translations live in
+  `tui/i18n.blood`.
 
 Invalid profiles print `writ: ...` and exit 2; `Profile` lives in `core/profile.blood`.
 
@@ -319,11 +356,22 @@ channel, so model and tool calls do not block rendering.
   errors are not auto-retried. After the retry budget/final failure, the error row classifies the
   failure (`rate limited`, `quota/balance exhausted`, `authentication/forbidden`,
   `network/service unreachable`, `provider server error`), restores the failed prompt into an
-  empty input, and shows **重试 / 取消** controls beside the input row. Retry resends the failed
-  prompt (or the current draft), Cancel clears the restored prompt and dismisses the failure, and
+  empty input, and shows **Retry / Cancel** controls beside the input row (Chinese: `重试` /
+  `取消`). Retry resends the failed prompt (or the current draft), Cancel clears the restored
+  prompt and dismisses the failure, and
   submitting any new message clears the controls. Prompt history still keeps the failed prompt
   for `Up` / `Ctrl+R` recall (local only, never replayed to the model unless resubmitted);
   auto-compaction is skipped on failed turns.
+- **Token usage & cache hit rate**: provider-reported `usage` from chat-completion responses
+  and the final SSE chunk (requested with `stream_options.include_usage`) is normalized by the
+  shared `writ.openai` engine into `writ.core.TokenUsage` (`prompt_tokens`, `completion_tokens`,
+  `cached_tokens: Option<u64>`, `reasoning_tokens`), returned on `ModelReply.usage`, and emitted
+  per model step as `LoopEvent.ModelUsage` -> `UiMsg.ModelUsage`. The status row shows the latest
+  model call's cache hit rate (`cache 75%`, Chinese `缓存 75%`) computed as
+  `cached / prompt` and rounded to a percent. OpenAI `prompt_tokens_details.cached_tokens`,
+  DeepSeek `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`, and Anthropic-style
+  `cache_read_input_tokens` are recognized; when a provider reports no cache accounting (or
+  before the first reply of a new turn) the indicator is hidden rather than shown as 0%.
 - **Jump to latest**: scrolling up shows a clickable pill over the bottom row of the transcript
   (`↓ Jump to latest message · Ctrl+End`, tinted with the active effort accent). Click it or press
   `Ctrl+End` to jump back to the newest message and resume tail-follow; `Ctrl+Home` jumps to the
@@ -337,8 +385,8 @@ channel, so model and tool calls do not block rendering.
   the effort they were produced with; switching effort only restyles the chrome/non-message UI and
   new messages.
 - **Undo history (rewind)**: each persisted user message shows a small `↶` control at the right
-  edge of its block. Clicking it opens a centered yes/no confirmation (`是` / `否`, also `y`/`n`,
-  `Enter`/`Esc`) with the message preview; confirming branches at that user message into a new
+  edge of its block. Clicking it opens a centered yes/no confirmation (`Yes` / `No`, also `y`/`n`,
+  `Enter`/`Esc`; Chinese: `是` / `否`) with the message preview; confirming branches at that user message into a new
   session file (`SessionControl.branch_to`) and switches to it, leaving the original session
   intact and resumable via `/sessions`. Tool-call pairing is preserved, and the prompt-prefix
   cache stays reusable up to the cut point. The core `SessionHistory` seam still exposes
@@ -408,7 +456,10 @@ channel, so model and tool calls do not block rendering.
 
 Pi-style layout: raised header with brand/model/plugin ids, tinted user blocks (`› ...`),
 accent assistant markers (`● writ`), red error blocks, a status row with spinner + cwd, a visible
-prompt row, and a key-hint footer.
+prompt row, and a key-hint footer. UI text is localized (English default, Chinese via
+`WRIT_LANG=zh` or profile `"lang": "zh"`): placeholders, statuses, panels, slash-command labels
+and help, buttons, undo confirmation, failure notes, compact/reconnect notices, and tool/thinking
+hints all switch together; reasoning content and model/tool output stay verbatim.
 
 ## Background jobs
 

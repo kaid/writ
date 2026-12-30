@@ -3,6 +3,7 @@
     "writ.core",
     "writ.session",
     "writ.opencode",
+    "writ.vercel",
     "writ.tools",
     "writ.codemode",
     "writ.tui"
@@ -11,5 +12,6 @@
   "tools": "builtin",
   "prompt": "minimal",
   "session": "file",
-  "approval": "off"
+  "approval": "off",
+  "lang": "en"
 }

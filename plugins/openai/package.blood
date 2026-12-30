@@ -1,0 +1,13 @@
+/// `writ.openai`: shared OpenAI-compatible provider engine (chat completions, SSE streaming,
+/// reasoning aliases, structured errors/retry hints, model discovery and caching). Provider
+/// plugins such as writ.opencode and writ.vercel own credentials/config and wrap this engine.
+Package {
+    name: "writ.openai"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

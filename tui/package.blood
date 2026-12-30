@@ -10,6 +10,7 @@ Package {
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
         Dep { name: "writ.opencode", caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "writ.vercel", caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "writ.tools", caps: [.Clock, .Fs, .Process] }
         Dep { name: "writ.session", caps: [.Env, .Fs, .Clock] }
         Dep { name: "writ.background", caps: [.Clock, .Fs, .Process] }

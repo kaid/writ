@@ -23,6 +23,28 @@ pub struct ModelError {
     pub retry_after_ms: Option<u64> = .None,
 }
 
+/// Provider-reported token usage for one model call. `cached_tokens` is `.None` when the
+/// provider does not expose prompt-cache accounting (never assume a 0% hit rate).
+@derive(Copy, std.Eq, std.Show)
+pub struct TokenUsage {
+    pub prompt_tokens: u64 = 0u64,
+    pub completion_tokens: u64 = 0u64,
+    pub total_tokens: u64 = 0u64,
+    pub cached_tokens: Option<u64> = .None,
+    pub reasoning_tokens: Option<u64> = .None,
+}
+
+/// Rounded prompt-cache hit percentage (0..100), or `.None` when the provider did not report
+/// cached tokens or the prompt size is unknown.
+pub fn TokenUsage.cache_hit_percent(usage: TokenUsage) -> Option<u64> {
+    if usage.prompt_tokens == 0u64 { return Option.None }
+    if usage.cached_tokens is .Some(cached) {
+        let hit: u64 = std.num.min<u64>(cached, usage.prompt_tokens)
+        return Option.Some((hit * 100u64 + usage.prompt_tokens / 2u64) / usage.prompt_tokens)
+    }
+    Option.None
+}
+
 @derive(std.Show, std.Eq)
 pub enum ModelStreamEvent {
     Text { delta: str },
@@ -44,6 +66,8 @@ pub struct ModelReply {
     pub effort: str = "",
     /// Provider finish reason (stop/length/tool_calls/...), used to detect empty/truncated replies.
     pub finish_reason: str = "",
+    /// Provider-reported prompt/completion/cache token usage, when available.
+    pub usage: Option<TokenUsage> = .None,
 }
 
 @derive(std.Show, std.Eq)

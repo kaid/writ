@@ -51,6 +51,8 @@ pub enum LoopEvent {
     Reasoning { delta: str },
     /// One model reply finished (before any tool calls from that reply run); closes the streamed block.
     AssistantEnd { text: str },
+    /// Provider-reported token usage for the model reply that just finished.
+    ModelUsage { usage: TokenUsage },
     /// A retryable model call failed and will be attempted again after `delay_ms`.
     Retrying { attempt: u64, max_retries: u64, delay_ms: u64, message: str },
     /// Session message count / rough token estimate changed during the turn.
@@ -408,6 +410,9 @@ priv fn run_loop_inner(
         })
         on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
         on_event(LoopEvent.AssistantEnd { text: reply.text.clone() })
+        if reply.usage is .Some(usage) {
+            on_event(LoopEvent.ModelUsage { usage })
+        }
         if reply.tool_calls.len() == 0 {
             final_text = reply.text.clone()
             finished = true

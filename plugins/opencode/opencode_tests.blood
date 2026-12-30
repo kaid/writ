@@ -276,7 +276,9 @@ test "opencode stream parses SSE text deltas and tool calls across chunks" {
         assert reply.tool_calls[0].arguments == "{\"text\":\"hi\"}"
         let seen = http.ClientStubCtrl.requests()
         assert seen.len() == 1u64
-        assert request_body_text(seen[0]).contains("\"stream\":true")
+        let body = request_body_text(seen[0])
+        assert body.contains("\"stream\":true")
+        assert body.contains("\"stream_options\":{\"include_usage\":true}")
         assert seen[0].headers.get("Accept") == Option<str>.Some("text/event-stream")
     }
 }
@@ -418,13 +420,13 @@ test "opencode reads alternate reasoning field names in complete and stream" {
 test "opencode parses Retry-After hints and classifies stream/API errors" {
     let h = http.ClientHeaders.new()
     h.set("Retry-After", "3")?
-    assert parse_retry_after_ms(h) == Option.Some(3000u64)
+    assert writ.openai.parse_retry_after_ms(h) == Option.Some(3000u64)
     let h2 = http.ClientHeaders.new()
     h2.set("retry-after-ms", "1500")?
-    assert parse_retry_after_ms(h2) == Option.Some(1500u64)
+    assert writ.openai.parse_retry_after_ms(h2) == Option.Some(1500u64)
     let h3 = http.ClientHeaders.new()
     h3.set("Retry-After", "nonsense")?
-    assert parse_retry_after_ms(h3) is .None
+    assert writ.openai.parse_retry_after_ms(h3) is .None
 
     let cfg = OpenCodeConfig {
         api_key: "test-key",
