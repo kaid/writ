@@ -3439,6 +3439,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     if compact_limit is .Some(limit) {
         writ.core.AgentLoop.set_compact_limit(limit)
     }
+    let summarizer_mode: str = std.text.lower(std.sys.Env.var("WRIT_COMPACT_SUMMARIZER") ?? "pi")
+    let replay_prefix: bool = summarizer_mode == "replay" || summarizer_mode == "prefix" || summarizer_mode == "dsh"
+    writ.core.AgentLoop.set_summarizer_mode(replay_prefix)
     let default_max_steps: u64 = 0u64
     let env_max_steps: u64 = if std.sys.Env.var("WRIT_MAX_STEPS") is .Some(v) {
         try {

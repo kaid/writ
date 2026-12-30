@@ -431,3 +431,52 @@ test "replay prefix summarizer reuses the original system, tools and message pre
         assert res.text == "REPLAY SUMMARY"
     }
 }
+
+
+test "pi summarizer switches to prefix replay when the executor requests it" {
+    provide { ReplayCheckModel, PiSummarizer } {
+        let res = Summarizer.summarize(SummaryRequest {
+            older_messages: [
+                Message { role: .User, content: "u1" },
+                Message { role: .Assistant, content: "a1" },
+            ],
+            prefix_messages: [
+                Message { role: .User, content: "u1" },
+                Message { role: .Assistant, content: "a1" },
+            ],
+            system: "MAIN SYSTEM",
+            tools: [ToolSpec { name: "bash", description: "Run a command." }],
+            previous_summary: "",
+            read_files: ["/a.txt"],
+            modified_files: [],
+            prefer_prefix_replay: true,
+            strategy: "pi-default",
+        })?
+        assert res.text == "REPLAY SUMMARY"
+    }
+}
+
+layer FlagCheckSummarizer: Summarizer {
+    fn summarize(req: SummaryRequest) -> SummaryResult fails { CompactionError } {
+        if !req.prefer_prefix_replay {
+            fail CompactionError { message: "prefix replay flag was not set by the executor" }
+        }
+        SummaryResult { text: "FLAG" }
+    }
+}
+
+test "executor forwards the configured summarizer mode to the summarizer" {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, FlagCheckSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_summarizer_mode(true)
+        SessionStore.append(Message { role: Role.User, content: "first message with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "first answer with enough words" })
+        SessionStore.append(Message { role: Role.User, content: "second message with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "second answer with enough words" })
+        SessionStore.append(Message { role: Role.User, content: "third message with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "third answer with enough words" })
+        let report = AgentLoop.compact()?
+        assert report.compacted
+        let msgs = SessionStore.messages()
+        assert msgs[0].content.contains("FLAG")
+    }
+}

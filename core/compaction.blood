@@ -92,6 +92,8 @@ pub struct SummaryRequest {
     /// Cumulative file operations (previous checkpoint + newly shadowed messages).
     pub read_files: Vec<str> = [],
     pub modified_files: Vec<str> = [],
+    /// Executor-selected optimization: prefer prefix replay for KV-cache reuse.
+    pub prefer_prefix_replay: bool = false,
     pub strategy: str = "",
 }
 
@@ -491,37 +493,70 @@ pub fn compaction_transcript(msgs: Vec<Message>) -> str {
 
 pub const PI_SUMMARY_SYSTEM: str = "Produce a compact structured summary of the earlier conversation so work can continue. Use short sections: Goal; User instructions/constraints; Decisions; Files/paths (exact); Commands/results; Errors/fixes; Open tasks. Preserve exact paths, identifiers, command lines and user promises; do not invent facts or drop unresolved tasks. If a previous summary is provided, carry forward its still-relevant details and cumulative files/paths instead of starting over.";
 
+priv fn independent_summary_request(req: SummaryRequest) -> ModelRequest {
+    let body: str = ""
+    if req.previous_summary.len() > 0u64 {
+        body.push("Previous summary (carry forward still-relevant details, files and open tasks):\n")
+        body.push(req.previous_summary)
+        body.push("\n\nNewer messages to incorporate:\n")
+    }
+    let ops_text: str = file_ops_context(req.read_files, req.modified_files)
+    if ops_text.len() > 0u64 {
+        body.push("Cumulative file operations (preserve exact paths):\n")
+        body.push(ops_text)
+        body.push("\nNewer messages to incorporate:\n")
+    }
+    body.push(compaction_transcript(req.older_messages))
+    ModelRequest {
+        system: PI_SUMMARY_SYSTEM,
+        messages: [Message { role: .User, content: body }],
+        tools: [],
+    }
+}
+
+priv fn replay_prefix_summary_request(req: SummaryRequest) -> ModelRequest {
+    let messages: Vec<Message> = []
+    for m in req.prefix_messages {
+        messages.push(m.clone())
+    }
+    let instruction: str = "Do not continue the task or call tools. Produce a compact structured summary of the conversation above so work can continue. Use short sections: Goal; User instructions/constraints; Decisions; Files/paths (exact); Commands/results; Errors/fixes; Open tasks. Carry forward still-relevant details from any previous summary and preserve exact paths, identifiers, command lines and user promises; do not invent facts or drop unresolved tasks."
+    let ops_text: str = file_ops_context(req.read_files, req.modified_files)
+    if ops_text.len() > 0u64 {
+        instruction.push("\n\nCumulative file operations to preserve:\n")
+        instruction.push(ops_text)
+    }
+    messages.push(Message { role: .User, content: instruction })
+    ModelRequest {
+        system: req.system.clone(),
+        messages,
+        tools: req.tools.clone(),
+    }
+}
+
+priv fn complete_summary(req: SummaryRequest, replay_prefix: bool) -> SummaryResult needs { Model } fails { CompactionError } {
+    let request: ModelRequest = if replay_prefix {
+        replay_prefix_summary_request(req)
+    } else {
+        independent_summary_request(req)
+    }
+    let reply: ModelReply = try {
+        Model.complete(request)?
+    } catch {
+        ModelError { message, kind, retryable, .. } => fail CompactionError {
+            message,
+            kind,
+            retryable,
+        },
+    }
+    SummaryResult { text: reply.text }
+}
+
 /// Default summarizer: an independent summary request (Pi-style) over the shadowed messages,
-/// chained with the previous summary when recompacting.
+/// chained with the previous summary when recompacting. When the executor sets
+/// `prefer_prefix_replay` it switches to the cache-friendly prefix replay execution mode.
 pub layer PiSummarizer: Summarizer needs { Model } {
     fn summarize(req: SummaryRequest) -> SummaryResult fails { CompactionError } {
-        let body: str = ""
-        if req.previous_summary.len() > 0u64 {
-            body.push("Previous summary (carry forward still-relevant details, files and open tasks):\n")
-            body.push(req.previous_summary)
-            body.push("\n\nNewer messages to incorporate:\n")
-        }
-        let ops_text: str = file_ops_context(req.read_files, req.modified_files)
-        if ops_text.len() > 0u64 {
-            body.push("Cumulative file operations (preserve exact paths):\n")
-            body.push(ops_text)
-            body.push("\nNewer messages to incorporate:\n")
-        }
-        body.push(compaction_transcript(req.older_messages))
-        let reply: ModelReply = try {
-            Model.complete(ModelRequest {
-                system: PI_SUMMARY_SYSTEM,
-                messages: [Message { role: .User, content: body }],
-                tools: [],
-            })?
-        } catch {
-            ModelError { message, kind, retryable, .. } => fail CompactionError {
-                message,
-                kind,
-                retryable,
-            },
-        }
-        SummaryResult { text: reply.text }
+        complete_summary(req, req.prefer_prefix_replay)?
     }
 }
 
@@ -530,30 +565,6 @@ pub layer PiSummarizer: Summarizer needs { Model } {
 /// so providers with prefix KV caching can reuse the main conversation prefix.
 pub layer ReplayPrefixSummarizer: Summarizer needs { Model } {
     fn summarize(req: SummaryRequest) -> SummaryResult fails { CompactionError } {
-        let messages: Vec<Message> = []
-        for m in req.prefix_messages {
-            messages.push(m.clone())
-        }
-        let instruction: str = "Do not continue the task or call tools. Produce a compact structured summary of the conversation above so work can continue. Use short sections: Goal; User instructions/constraints; Decisions; Files/paths (exact); Commands/results; Errors/fixes; Open tasks. Carry forward still-relevant details from any previous summary and preserve exact paths, identifiers, command lines and user promises; do not invent facts or drop unresolved tasks."
-        let ops_text: str = file_ops_context(req.read_files, req.modified_files)
-        if ops_text.len() > 0u64 {
-            instruction.push("\n\nCumulative file operations to preserve:\n")
-            instruction.push(ops_text)
-        }
-        messages.push(Message { role: .User, content: instruction })
-        let reply: ModelReply = try {
-            Model.complete(ModelRequest {
-                system: req.system.clone(),
-                messages,
-                tools: req.tools.clone(),
-            })?
-        } catch {
-            ModelError { message, kind, retryable, .. } => fail CompactionError {
-                message,
-                kind,
-                retryable,
-            },
-        }
-        SummaryResult { text: reply.text }
+        complete_summary(req, true)?
     }
 }

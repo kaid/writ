@@ -140,6 +140,7 @@ Configuration (environment, read once at startup by `writ.opencode.load_config`)
 | `WRIT_MAX_TOKENS` | `16384` | max output tokens per model reply (also config file `max_tokens`); 4096 was too low for reasoning models and could return reasoning-only/empty replies |
 | `WRIT_COMPACT_TOKENS` | unset (model-window policy) | explicit auto-compaction threshold override in tokens; `0` disables auto-compaction; unset computes `window - reserve` from the active provider context window |
 | `WRIT_CONTEXT_WINDOW` / `WRIT_VERCEL_CONTEXT_WINDOW` | `128000` | model context window used for compaction budgeting (also config file `context_window`) |
+| `WRIT_COMPACT_SUMMARIZER` | `pi` | summarization execution mode: `pi` (independent summary request) or `replay`/`prefix`/`dsh` (replay the main request prefix + append instruction for KV-cache reuse) |
 | `WRIT_CODEMODE_ALLOW` | empty (allow all) | comma-separated inner-call allowlist for `codemode` (`echo,mcp__server__*`); unlisted calls return a script error |
 | `WRIT_PROGRAM_STATUS` | `1` | terminal activity integration: OSC 7501 program status + OSC 9;4 progress + title (`0` disables) |
 | `WRIT_LANG` | `en` | UI language: `en` (default) or `zh` (Simplified Chinese); overrides profile `lang` |
@@ -397,11 +398,13 @@ The session architecture is intentionally split into three layers:
      summary and cumulative file operation list forward when recompacting; the executor also
      appends deterministic `<read-files>` / `<modified-files>` path lists to the checkpoint
      summary and stores them on the checkpoint.
-   - Optional `ReplayPrefixSummarizer`: replays the exact main request prefix (same system
-     prompt, tool schemas and projected messages up to the cut) and appends only a short summary
+   - Optional prefix replay mode (`WRIT_COMPACT_SUMMARIZER=replay` or the drop-in
+     `ReplayPrefixSummarizer` layer): replays the exact main request prefix (same system prompt,
+     tool schemas and projected messages up to the cut) and appends only a short summary
      instruction, so providers with prefix KV caching can reuse the main conversation prefix;
-     replace either summarizer layer in `provide { ... }` while keeping the immutable log and
-     executor invariants.
+     `PiSummarizer` honors the executor's `prefer_prefix_replay` mode request, and custom
+     summarizer layers can replace either behavior while keeping the immutable log and executor
+     invariants.
    - Budgets are model-window aware: providers expose `ModelSwitch.context_window()` /
      `output_reserve()` (config/env, default 128000/16384). `reserve = max(output reserve,
      min(16384, window/4))`, `keepRecent = min(20000, floor(window * 16%))`, and auto threshold =

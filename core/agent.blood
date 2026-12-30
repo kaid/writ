@@ -99,6 +99,8 @@ pub service AgentLoop {
     fn set_output_reserve(tokens: u64)
     /// Optional recent-tail token budget override (0 uses the window-scaled Pi default).
     fn set_keep_recent_tokens(tokens: u64)
+    /// Selects the cache-friendly prefix-replay summarization execution mode.
+    fn set_summarizer_mode(replay_prefix: bool)
     /// Drop cached provider-usage budget snapshots (e.g. after session switch/rewind).
     fn reset_usage()
 }
@@ -111,6 +113,7 @@ struct CompactionConfig {
     pub output_reserve: u64 = 0u64,
     pub keep_recent_tokens: u64 = 0u64,
     pub compact_limit: Option<u64> = .None,
+    pub prefer_prefix_replay: bool = false,
 }
 
 priv fn build_compaction_view(cwd: str) -> CompactionView needs { Tools, Prompt, SessionStore } {
@@ -173,6 +176,7 @@ priv fn compact_loop_with(
     trigger: CompactionTrigger,
     view: CompactionView,
     budget: CompactionBudget,
+    prefer_prefix_replay: bool,
 ) -> CompactionReport needs { CompactionStrategy, Summarizer, SessionStore } fails { LoopError } {
     let msgs: Vec<Message> = []
     for e in view.entries {
@@ -234,6 +238,7 @@ priv fn compact_loop_with(
             previous_summary: plan.previous_summary.clone(),
             read_files: ops.read_files.clone(),
             modified_files: ops.modified_files.clone(),
+            prefer_prefix_replay,
             strategy: strategy_name.clone(),
         })?
     } catch {
@@ -378,7 +383,7 @@ priv fn run_loop_inner(
         }
         let budget: CompactionBudget = build_budget_for_view(config, view, actual_prompt, tail)
         let compact_res: Result<CompactionReport, LoopError> = try {
-            Result.Ok(compact_loop_with(CompactionTrigger.Auto, view, budget)?)
+            Result.Ok(compact_loop_with(CompactionTrigger.Auto, view, budget, config.prefer_prefix_replay)?)
         } catch {
             LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
                 message,
@@ -547,7 +552,7 @@ priv fn run_loop_inner(
     }
     let final_budget: CompactionBudget = build_budget_for_view(config, final_view, actual_prompt, final_tail)
     let post_res: Result<CompactionReport, LoopError> = try {
-        Result.Ok(compact_loop_with(CompactionTrigger.Auto, final_view, final_budget)?)
+        Result.Ok(compact_loop_with(CompactionTrigger.Auto, final_view, final_budget, config.prefer_prefix_replay)?)
     } catch {
         LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
             message,
@@ -641,6 +646,7 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
     let keep_recent_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     let last_prompt_state: std.sync.Shared<std.sync.Mutex<Option<u64>>> = std.sync.Shared.new_mutex<Option<u64>>(Option.None)
     let last_cut_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let summarizer_replay_state: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
 
     fn run_turn(user: str, cwd: str) -> TurnReport fails { LoopError } {
         let policy: RetryPolicy = std.sync.Shared.with_mutex(retry_policy_state, { p => p })
@@ -650,6 +656,7 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
             output_reserve: std.sync.Shared.with_mutex(output_reserve_state, { v => v }),
             keep_recent_tokens: std.sync.Shared.with_mutex(keep_recent_state, { v => v }),
             compact_limit: std.sync.Shared.with_mutex(compact_limit_state, { v => v }),
+            prefer_prefix_replay: std.sync.Shared.with_mutex(summarizer_replay_state, { v => v }),
         }
         let init_prompt: Option<u64> = std.sync.Shared.with_mutex(last_prompt_state, { v => v })
         let init_cut: u64 = std.sync.Shared.with_mutex(last_cut_state, { v => v })
@@ -686,6 +693,7 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
             output_reserve: std.sync.Shared.with_mutex(output_reserve_state, { v => v }),
             keep_recent_tokens: std.sync.Shared.with_mutex(keep_recent_state, { v => v }),
             compact_limit: std.sync.Shared.with_mutex(compact_limit_state, { v => v }),
+            prefer_prefix_replay: std.sync.Shared.with_mutex(summarizer_replay_state, { v => v }),
         }
         let init_prompt: Option<u64> = std.sync.Shared.with_mutex(last_prompt_state, { v => v })
         let init_cut: u64 = std.sync.Shared.with_mutex(last_cut_state, { v => v })
@@ -740,6 +748,10 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
         std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
     }
 
+    fn set_summarizer_mode(replay_prefix: bool) {
+        std.sync.Shared.with_mutex(summarizer_replay_state, { mut v => v = replay_prefix })
+    }
+
     fn reset() {
         SessionStore.clear()
         std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
@@ -761,10 +773,11 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
             output_reserve: std.sync.Shared.with_mutex(output_reserve_state, { v => v }),
             keep_recent_tokens: std.sync.Shared.with_mutex(keep_recent_state, { v => v }),
             compact_limit: std.sync.Shared.with_mutex(compact_limit_state, { v => v }),
+            prefer_prefix_replay: std.sync.Shared.with_mutex(summarizer_replay_state, { v => v }),
         }
         let view: CompactionView = build_compaction_view(".")
         let budget: CompactionBudget = build_budget_for_view(config, view, Option.None, 0u64)
-        let rep: CompactionReport = compact_loop_with(CompactionTrigger.Manual, view, budget)?
+        let rep: CompactionReport = compact_loop_with(CompactionTrigger.Manual, view, budget, config.prefer_prefix_replay)?
         if rep.compacted {
             std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
             std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
