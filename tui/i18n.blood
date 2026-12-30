@@ -123,9 +123,9 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "notice.turn_cancelled" { return pick(zh, "turn cancelled", "本轮已取消") }
     if key == "notice.job_finished" { return pick(zh, "background job {1} finished: {2}  (/jobs to inspect; log under ~/.writ/jobs or WRIT_JOBS_DIR)", "后台任务 {1} 已结束：{2}（/jobs 查看；日志在 ~/.writ/jobs 或 WRIT_JOBS_DIR）") }
     if key == "notice.model_set" { return pick(zh, "model set to {1}", "模型已设置为 {1}") }
-    if key == "notice.model_unknown" { return pick(zh, "unknown model or effort: {1}. Try /model <id> [low|medium|high|max]", "未知模型或 effort：{1}。试试 /model <id> [low|medium|high|max]") }
+    if key == "notice.model_unknown" { return pick(zh, "unknown model or effort: {1}. Try /model <id> [off|minimal|low|medium|high|xhigh|max]", "未知模型或 effort：{1}。试试 /model <id> [off|minimal|low|medium|high|xhigh|max]") }
     if key == "notice.effort_set" { return pick(zh, "effort set to {1}", "effort 已设置为 {1}") }
-    if key == "notice.effort_unknown" { return pick(zh, "unknown effort: {1}. Try low, medium, high or max.", "未知 effort：{1}。可选 low、medium、high 或 max。") }
+    if key == "notice.effort_unknown" { return pick(zh, "unknown effort: {1}. Try off, minimal, low, medium, high, xhigh or max.", "未知 effort：{1}。可选 off、minimal、low、medium、high、xhigh 或 max。") }
     if key == "notice.no_efforts" { return pick(zh, "this model has no selectable effort", "这个模型没有可选的 effort") }
     if key == "failure.auth" { return pick(zh, "authentication/forbidden", "认证/权限失败") }
     if key == "failure.rate_limit" { return pick(zh, "rate limited", "触发限流") }

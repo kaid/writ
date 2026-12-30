@@ -48,6 +48,8 @@ pub struct OpenCodeConfig {
     pub models: Vec<str> = [],
     /// Persistent disk cache for the provider `/models` catalog (empty disables disk caching).
     pub cache_path: str = "",
+    /// Optional per-model effort capability overrides from the config file `efforts` map.
+    pub effort_rules: Vec<writ.openai.EffortRule> = [],
 }
 
 @derive(std.Json)
@@ -58,6 +60,7 @@ struct FileConfig {
     pub session_id: Option<str> = .None,
     pub max_tokens: Option<u64> = .None,
     pub models: Option<Vec<str>> = .None,
+    pub efforts: Option<std.Map<str, Vec<str>>> = .None,
 }
 
 priv fn load_file_config() -> FileConfig needs { std.sys.Env, std.sys.Fs } {
@@ -153,6 +156,7 @@ pub fn load_config() -> OpenCodeConfig needs { std.sys.Env, std.sys.Fs } {
         max_tokens: choose_u64("WRIT_MAX_TOKENS", file.max_tokens, DEFAULT_MAX_TOKENS),
         models: configured_models(file),
         cache_path: default_models_cache_path(),
+        effort_rules: if file.efforts is .Some(map) { writ.openai.rules_from_map(map) } else { [] },
     }
 }
 
@@ -282,6 +286,7 @@ pub fn engine_config(cfg: OpenCodeConfig) -> writ.openai.OpenAiConfig {
         model_kind: "chat",
         model_require_tool_use: false,
         fallback_models: opencode_fallback_models(),
+        effort_rules: cfg.effort_rules.clone(),
     }
 }
 

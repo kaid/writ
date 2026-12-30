@@ -15,6 +15,8 @@ pub struct VercelConfig {
     pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
     pub models: Vec<str> = [],
     pub cache_path: str = "",
+    /// Optional per-model effort capability overrides from the config file `efforts` map.
+    pub effort_rules: Vec<writ.openai.EffortRule> = [],
 }
 
 @derive(std.Json)
@@ -24,6 +26,7 @@ struct FileConfig {
     pub base_url: Option<str> = .None,
     pub max_tokens: Option<u64> = .None,
     pub models: Option<Vec<str>> = .None,
+    pub efforts: Option<std.Map<str, Vec<str>>> = .None,
 }
 
 @derive(std.Json)
@@ -183,6 +186,7 @@ pub fn load_config() -> VercelConfig needs { std.sys.Env, std.sys.Fs } {
         max_tokens: choose_u64("WRIT_VERCEL_MAX_TOKENS", "WRIT_MAX_TOKENS", file.max_tokens, DEFAULT_MAX_TOKENS),
         models: configured_models(file),
         cache_path: default_cache_path(),
+        effort_rules: if file.efforts is .Some(map) { writ.openai.rules_from_map(map) } else { [] },
     }
 }
 
@@ -213,6 +217,7 @@ pub fn engine_config(cfg: VercelConfig) -> writ.openai.OpenAiConfig {
         model_kind: "language",
         model_require_tool_use: true,
         fallback_models: fallback_models(),
+        effort_rules: cfg.effort_rules.clone(),
     }
 }
 

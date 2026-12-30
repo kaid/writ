@@ -1376,6 +1376,19 @@ fn effort_accent(effort: str) -> ui.tokens.PackedColor {
     ui.tokens.PackedColor.default()
 }
 
+/// Extract the effort suffix from a `model · effort` header label (empty if absent).
+fn effort_from_label(label: str) -> str {
+    let marker: str = " · "
+    let pos: u64 = try {
+        label.find(marker)?
+    } catch {
+        std.NotFound { .. } => return "",
+    }
+    let start: u64 = pos + marker.len()
+    if start >= label.len() { return "" }
+    label[start..label.len()].trim().clone()
+}
+
 /// Recolors the semantic theme for the active effort: accent inks plus subtly tinted raised and
 /// selected surfaces, so effort is visible across header, input, status, assistant and tool cards.
 fn effort_theme(base: tui.Theme, effort: str) -> tui.Theme {
@@ -3039,6 +3052,8 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             .Redraw
         },
         .ModelChanged { model, message } => {
+            let parsed_effort: str = effort_from_label(model)
+            if parsed_effort.len() > 0u64 { s.current_effort = parsed_effort }
             s.model = model
             s.entries.push(Entry { who: "info", text: message })
             s.status = tr(s.lang, "status.ready")
@@ -3936,6 +3951,8 @@ pub fn main() -> u8 {
             std.sys.Host,
             std.tasks.Tasks = std.tasks.PoolTasks,
             http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
             http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
             terminal.HostSys,
             terminal.TermWakeCtlSys,
@@ -3961,6 +3978,8 @@ pub fn main() -> u8 {
             std.sys.Host,
             std.tasks.Tasks = std.tasks.PoolTasks,
             http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
             http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
             terminal.HostSys,
             terminal.TermWakeCtlSys,
@@ -3983,6 +4002,8 @@ pub fn main() -> u8 {
             std.sys.Host,
             std.tasks.Tasks = std.tasks.PoolTasks,
             http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
             http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
             terminal.HostSys,
             terminal.TermWakeCtlSys,
@@ -4008,6 +4029,8 @@ pub fn main() -> u8 {
             std.sys.Host,
             std.tasks.Tasks = std.tasks.PoolTasks,
             http.DnsLookup,
+            tls.awslc.Sys,
+            tls.awslc.Live,
             http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
             terminal.HostSys,
             terminal.TermWakeCtlSys,

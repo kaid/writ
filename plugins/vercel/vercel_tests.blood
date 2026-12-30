@@ -37,6 +37,45 @@ test "vercel config reads env and vercel.json with env precedence" {
     }
 }
 
+test "vercel config efforts map overrides model effort profiles" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Fs.make_dir_all("/home/t/.writ")?
+        std.sys.Fs.write("/home/t/.writ/vercel.json", std.bytes.of_str(r#"{"model":"deepseek/deepseek-v4.1-flash","effort":"xhigh","efforts":{"deepseek/*":["off","low","high"],"gpt-5*":["low","xhigh"]}}"#))?
+        let cfg = load_config()
+        assert cfg.effort == "xhigh"
+        assert cfg.effort_rules.len() == 2u64
+        provide { std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+            assert writ.core.ModelSwitch.efforts() == ["off", "low", "high"]
+            assert writ.core.ModelSwitch.current_effort() == "high"
+            assert writ.core.ModelSwitch.select_model("gpt-5.2")
+            assert writ.core.ModelSwitch.efforts() == ["low", "xhigh"]
+            assert writ.core.ModelSwitch.current_effort() == "xhigh"
+            assert !writ.core.ModelSwitch.select_effort("minimal")
+            assert writ.core.ModelSwitch.current_effort() == "xhigh"
+            assert writ.core.ModelSwitch.select_effort("low")
+            assert writ.core.ModelSwitch.current_effort() == "low"
+            assert !writ.core.ModelSwitch.select_effort("off")
+            assert writ.core.ModelSwitch.current_effort() == "low"
+        }
+    }
+}
+
+test "vercel config without efforts map uses built-in model effort profiles" {
+    let cfg = VercelConfig {
+        api_key: "vck-test",
+        base_url: "https://ai-gateway.vercel.sh/v1",
+        model: "claude-sonnet-4",
+        effort: "minimal",
+    }
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+        assert writ.core.ModelSwitch.efforts() == ["off", "low", "medium", "high", "max"]
+        assert writ.core.ModelSwitch.current_effort() == "low"
+        assert !writ.core.ModelSwitch.select_effort("minimal")
+        assert writ.core.ModelSwitch.select_effort("off")
+    }
+}
+
 test "vercel complete request maps headers, model, reasoning and response" {
     let cfg = VercelConfig { api_key: "vck-test", base_url: "https://ai-gateway.vercel.sh/v1", model: "deepseek/deepseek-v4.1-flash", effort: "high" }
     provide { std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {

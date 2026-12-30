@@ -1,0 +1,472 @@
+namespace writ.openai
+
+test "model id refinement trims and rejects whitespace or control bytes" {
+    let parsed: Option<ModelId> = parse_model_id("  zai/glm-5.3  ")
+    assert parsed is .Some(_)
+    let valid: ModelId = match parsed {
+        .Some(value) => value,
+        .None => ModelId(""),
+    }
+    assert valid == "zai/glm-5.3"
+    assert model_id_valid("zai/glm-5.3")
+    assert !model_id_valid("")
+    assert !model_id_valid("a b")
+    assert !model_id_valid("a\tb")
+    assert !model_id_valid("a\nb")
+    assert !model_id_valid("a\x7fb")
+    assert parse_model_id("   ") is .None
+    assert parse_model_id("two words") is .None
+}
+
+test "effort refinement accepts every canonical value" {
+    for raw in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        let parsed: Effort = match parse_effort(raw) {
+            .Some(value) => value,
+            .None => Effort(""),
+        }
+        assert parsed == raw
+    }
+    assert parse_effort("high") is .Some(_)
+    match parse_effort("  high  ") {
+        .Some(value) => assert value == "high",
+        .None => assert false,
+    }
+    assert parse_effort("HIGH") is .None
+    assert parse_effort("") is .None
+    assert parse_effort("none") is .None
+    assert parse_effort("extreme") is .None
+    assert parse_effort("low high") is .None
+}
+
+test "select parses model and optional effort atomically" {
+    let engine: Engine = engine_new(OpenAiConfig { model: "initial", effort: "high" })
+    assert select(engine, "  zai/glm-5.3\tmedium  ")
+    assert current_model(engine) == "zai/glm-5.3"
+    assert current_effort(engine) == "medium"
+    assert select(engine, "  deepseek/deepseek-v4.1-flash  ")
+    assert current_model(engine) == "deepseek/deepseek-v4.1-flash"
+    assert current_effort(engine) == "medium"
+    assert !select(engine, "next-model extreme")
+    assert !select(engine, "next-model\x7fhigh")
+    assert !select(engine, "next-model high extra")
+    assert !select(engine, "   ")
+    assert current_model(engine) == "deepseek/deepseek-v4.1-flash"
+    assert current_effort(engine) == "medium"
+    release_engine(move engine)
+}
+
+test "select_model and select_effort validate before mutating shared state" {
+    let engine: Engine = engine_new(OpenAiConfig { model: "initial", effort: "high" })
+    assert select_model(engine, "  zai/glm-5.3  ")
+    assert current_model(engine) == "zai/glm-5.3"
+    assert !select_model(engine, "org/model name")
+    assert !select_model(engine, "")
+    assert !select_model(engine, "   ")
+    assert !select_model(engine, "bad\nname")
+    assert !select_model(engine, "bad\tname")
+    assert !select_model(engine, "bad\x7fname")
+    assert current_model(engine) == "zai/glm-5.3"
+    assert select_effort(engine, " low ")
+    assert current_effort(engine) == "low"
+    assert !select_effort(engine, "minimal")
+    assert !select_effort(engine, "")
+    assert current_effort(engine) == "low"
+    assert !select_effort(engine, "xhigh")
+    assert select_effort(engine, "off")
+    assert current_effort(engine) == "off"
+    assert !select_effort(engine, "max")
+    assert current_effort(engine) == "off"
+    release_engine(move engine)
+}
+
+test "built-in effort profiles, custom rules and clamping are model specific" {
+    assert canonical_efforts() == ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    assert efforts_for_model("deepseek/deepseek-v4.1-flash", []) == ["off", "low", "medium", "high", "max"]
+    assert efforts_for_model("gpt-5.2", []) == ["off", "minimal", "low", "medium", "high", "xhigh"]
+    assert efforts_for_model("claude-sonnet-4", []) == ["off", "low", "medium", "high", "max"]
+    assert efforts_for_model("zai/glm-5.3", []) == ["off", "low", "medium", "high"]
+    assert efforts_for_model("unknown/model", []) == canonical_efforts()
+    let rules: Vec<EffortRule> = [
+        EffortRule { pattern: "deepseek/*", efforts: ["off", "low", "high", "bogus"] },
+        EffortRule { pattern: "deepseek/deepseek-v4.1-flash", efforts: ["medium"] },
+        EffortRule { pattern: "gpt-5*", efforts: ["low", "xhigh"] },
+        EffortRule { pattern: "*", efforts: ["high"] },
+    ]
+    assert efforts_for_model("deepseek/deepseek-v4.1-flash", rules) == ["medium"]
+    assert efforts_for_model("DeepSeek/DeepSeek-V4.1-Flash", rules) == ["medium"]
+    assert efforts_for_model("deepseek/other", rules) == ["off", "low", "high"]
+    assert normalize_efforts(["max", "bogus", "off", "max", "high"]) == ["off", "high", "max"]
+    assert efforts_for_model("gpt-5.2", rules) == ["low", "xhigh"]
+    assert efforts_for_model("unknown/model", rules) == ["high"]
+    assert clamp_effort("deepseek/deepseek-v4.1-flash", "xhigh", []) == "max"
+    assert clamp_effort("deepseek/deepseek-v4.1-flash", "minimal", []) == "low"
+    assert clamp_effort("gpt-5.2", "max", []) == "xhigh"
+    assert clamp_effort("zai/glm-5.3", "xhigh", []) == "high"
+    assert clamp_effort("unknown/model", "bogus", []) == "high"
+    assert clamp_effort("unknown/model", "bogus", [EffortRule { pattern: "*", efforts: [] }]) == ""
+    let engine: Engine = engine_new(OpenAiConfig { model: "deepseek/deepseek-v4.1-flash", effort: "xhigh" })
+    assert current_effort(engine) == "max"
+    assert !select_effort(engine, "xhigh")
+    assert current_effort(engine) == "max"
+    assert select_model(engine, "gpt-5.2")
+    assert current_effort(engine) == "xhigh"
+    assert !select(engine, "zai/glm-5.3 max")
+    assert current_model(engine) == "gpt-5.2"
+    assert current_effort(engine) == "xhigh"
+    assert select(engine, "zai/glm-5.3")
+    assert current_effort(engine) == "high"
+    assert select_model(engine, "unknown/model")
+    assert current_effort(engine) == "high"
+    release_engine(move engine)
+}
+
+test "off omits reasoning_effort from the wire request" {
+    let request = writ.core.ModelRequest { system: "s", messages: [], tools: [] }
+    let off_body = std.json.encode(build_api_request("unknown/model", "off", 1024u64, false, request))
+    assert off_body.contains("\"model\":\"unknown/model\"")
+    assert !off_body.contains("reasoning_effort")
+    let high_body = std.json.encode(build_api_request("unknown/model", "high", 1024u64, false, request))
+    assert high_body.contains("\"reasoning_effort\":\"high\"")
+}
+
+// --- property tests over scanner, parsers and atomic selection ----------------------------
+
+priv fn token_pool() -> [u8] {
+    [65u8, 97u8, 98u8, 108u8, 112u8, 104u8, 48u8, 47u8, 45u8, 46u8,
+     0u8, 9u8, 10u8, 11u8, 12u8, 13u8, 31u8, 32u8, 32u8, 33u8, 126u8, 127u8]
+}
+
+priv fn draw_token(mut t: std.Tape, len_max: u64, pool: [u8]) -> str {
+    let n: u64 = t.uint_span(0u64, len_max)
+    let last: u64 = pool.len() - 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i: u64 in 0u64..n {
+        let idx: u64 = t.uint_span(0u64, last)
+        out.push_byte(pool[idx])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn draw_select_spec(mut t: std.Tape) -> str {
+    let kind: u64 = t.pick(4u64)
+    if kind == 0u64 {
+        // Arbitrary ASCII token soup, including control bytes and separators.
+        draw_token(mut t, 20u64, token_pool())
+    } else {
+        let models: [str] = ["alpha", "beta", " beta ", "alpha\t", "\talpha", ""]
+        let efforts: [str] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", " low ", "high\t", "extreme", ""]
+        let seps: [str] = [" ", "  ", "\t", "\n", "\r", "\x0c", "\x0b", " \t"]
+        let mi: u64 = t.uint_span(0u64, models.len() - 1u64)
+        let ei: u64 = t.uint_span(0u64, efforts.len() - 1u64)
+        let si: u64 = t.uint_span(0u64, seps.len() - 1u64)
+        let lead: u64 = t.pick(3u64)
+        let trail: u64 = t.pick(3u64)
+        let out: str = ""
+        if lead == 0u64 { out.push(" ") }
+        out.push(models[mi])
+        if kind != 1u64 {
+            out.push(seps[si])
+            out.push(efforts[ei])
+        }
+        if trail == 0u64 { out.push(" ") }
+        out
+    }
+}
+
+test "property: model and effort parsers agree with trim and refinement laws" {
+    verify.property(name: "openai_refinement_parsers", seed: 0x6f70_656e_6169_0001u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let raw: str = draw_token(mut t, 16u64, token_pool())
+        let trimmed: str = raw.trim()
+        let model_ok: bool = match parse_model_id(raw) {
+            .Some(value) => model_id_valid(trimmed) && value == trimmed,
+            .None => !model_id_valid(trimmed),
+        }
+        let effort_ok: bool = match parse_effort(raw) {
+            .Some(value) => effort_valid(trimmed) && value == trimmed,
+            .None => !effort_valid(trimmed),
+        }
+        model_ok && effort_ok
+    }
+}
+
+test "property: select validates the whole spec and updates state atomically" {
+    let engine: Engine = engine_new(OpenAiConfig { model: "alpha", effort: "medium" })
+    verify.property(name: "openai_select_atomic", seed: 0x6f70_656e_6169_0002u64, trials: 256u64, shrink_replays: 64u64) { mut t =>
+        let raw: str = draw_select_spec(mut t)
+        let parts: Vec<str> = raw.trim().split_whitespace()
+        let before_model: str = current_model(engine)
+        let before_effort: str = current_effort(engine)
+        let valid: bool = parts.len() == 1u64 || parts.len() == 2u64
+        let want_model: str = if valid { parts[0].clone() } else { "" }
+        let want_effort: str = if valid && parts.len() == 2u64 { parts[1].clone() } else { "" }
+        if valid && !model_id_valid(want_model) { valid = false }
+        if valid && parts.len() == 2u64 && !effort_valid(want_effort) { valid = false }
+        if valid && parts.len() == 2u64 && !efforts_for_model(want_model.clone(), []).contains(want_effort.clone()) { valid = false }
+        let accepted: bool = select(engine, raw)
+        let after_model: str = current_model(engine)
+        let after_effort: str = current_effort(engine)
+        if !valid {
+            !accepted && after_model == before_model && after_effort == before_effort
+        } else {
+            let expect_effort: str = if parts.len() == 2u64 { want_effort.clone() } else { clamp_effort(want_model.clone(), before_effort.clone(), []) }
+            accepted && after_model == want_model && after_effort == expect_effort && select(engine, raw) && current_model(engine) == want_model && current_effort(engine) == expect_effort
+        }
+    }
+    release_engine(move engine)
+}
+
+// --- exhaustive model-based conformance for selection ------------------------------------
+
+@derive(Copy, Eq, Hash)
+pub enum ModelSlot { Alpha, Beta, Other }
+
+@derive(Copy, Eq, Hash)
+pub enum EffortSlot { Off, Minimal, Low, Medium, High, XHigh, Max, Other }
+
+@derive(Copy, Eq, Hash)
+pub struct SelState {
+    pub model: ModelSlot,
+    pub effort: EffortSlot,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SelAction {
+    PickModel(u8),
+    PickEffort(u8),
+    SelectSpec(u8),
+}
+
+// Fixed concrete inputs for each abstract action. Model.step below independently says which
+// inputs are legal and where they land; the Sut runs the actual engine on these same strings.
+priv fn pick_model_text(id: u8) -> str {
+    match id {
+        0u8 => "alpha",
+        1u8 => "beta",
+        2u8 => " alpha ",
+        3u8 => "",
+        4u8 => "   ",
+        5u8 => "a b",
+        6u8 => "a\tb",
+        7u8 => "a\nb",
+        8u8 => "a\rb",
+        9u8 => "a\x0cb",
+        10u8 => "a\x0bb",
+        _ => "a\x7fb",
+    }
+}
+
+priv fn pick_effort_text(id: u8) -> str {
+    match id {
+        0u8 => "off",
+        1u8 => "minimal",
+        2u8 => "low",
+        3u8 => "medium",
+        4u8 => "high",
+        5u8 => "xhigh",
+        6u8 => "max",
+        7u8 => " low ",
+        8u8 => "  high\t",
+        9u8 => "extreme",
+        10u8 => "",
+        11u8 => "   ",
+        12u8 => "HIGH",
+        13u8 => "lo w",
+        _ => "medium\n",
+    }
+}
+
+priv fn select_spec_text(id: u8) -> str {
+    match id {
+        0u8 => "alpha",
+        1u8 => "alpha low",
+        2u8 => "beta high",
+        3u8 => "beta max",
+        4u8 => " beta   medium ",
+        5u8 => "alpha\tmedium",
+        6u8 => "alpha\nhigh",
+        7u8 => "alpha\rhigh",
+        8u8 => "alpha\x0cmax",
+        9u8 => "alpha\x0blow",
+        10u8 => "alpha low extra",
+        11u8 => "alpha extreme",
+        12u8 => "",
+        13u8 => "   ",
+        14u8 => "alpha  ",
+        15u8 => "  beta\t\tlow  ",
+        16u8 => "\t",
+        17u8 => "beta low ",
+        18u8 => "alpha  low",
+        19u8 => " alpha ",
+        _ => "alpha \x7f",
+    }
+}
+
+priv fn pick_model_model(id: u8) -> Option<ModelSlot> {
+    if id == 0u8 || id == 2u8 {
+        Option.Some(ModelSlot.Alpha)
+    } else if id == 1u8 {
+        Option.Some(ModelSlot.Beta)
+    } else {
+        Option.None
+    }
+}
+
+priv fn pick_effort_model(id: u8) -> Option<EffortSlot> {
+    if id == 0u8 {
+        Option.Some(EffortSlot.Off)
+    } else if id == 1u8 {
+        Option.Some(EffortSlot.Minimal)
+    } else if id == 2u8 || id == 7u8 {
+        Option.Some(EffortSlot.Low)
+    } else if id == 3u8 || id == 14u8 {
+        Option.Some(EffortSlot.Medium)
+    } else if id == 4u8 || id == 8u8 {
+        Option.Some(EffortSlot.High)
+    } else if id == 5u8 {
+        Option.Some(EffortSlot.XHigh)
+    } else if id == 6u8 {
+        Option.Some(EffortSlot.Max)
+    } else {
+        Option.None
+    }
+}
+
+priv fn select_spec_model(id: u8) -> Option<(ModelSlot, Option<EffortSlot>)> {
+    match id {
+        0u8 => Option.Some((ModelSlot.Alpha, Option.None)),
+        1u8 => Option.Some((ModelSlot.Alpha, Option.Some(EffortSlot.Low))),
+        2u8 => Option.Some((ModelSlot.Beta, Option.Some(EffortSlot.High))),
+        3u8 => Option.Some((ModelSlot.Beta, Option.Some(EffortSlot.Max))),
+        4u8 => Option.Some((ModelSlot.Beta, Option.Some(EffortSlot.Medium))),
+        5u8 => Option.Some((ModelSlot.Alpha, Option.Some(EffortSlot.Medium))),
+        6u8 => Option.Some((ModelSlot.Alpha, Option.Some(EffortSlot.High))),
+        7u8 => Option.Some((ModelSlot.Alpha, Option.Some(EffortSlot.High))),
+        8u8 => Option.Some((ModelSlot.Alpha, Option.Some(EffortSlot.Max))),
+        14u8 => Option.Some((ModelSlot.Alpha, Option.None)),
+        15u8 => Option.Some((ModelSlot.Beta, Option.Some(EffortSlot.Low))),
+        17u8 => Option.Some((ModelSlot.Beta, Option.Some(EffortSlot.Low))),
+        18u8 => Option.Some((ModelSlot.Alpha, Option.Some(EffortSlot.Low))),
+        19u8 => Option.Some((ModelSlot.Alpha, Option.None)),
+        _ => Option.None,
+    }
+}
+
+@derive(Copy)
+pub struct SelectionModel {}
+
+impl verify.Model<SelState, SelAction> for SelectionModel {
+    fn init(_m: Self, mut out: Vec<SelState>) {
+        out.push(SelState { model: ModelSlot.Alpha, effort: EffortSlot.Low })
+    }
+
+    fn actions(_m: Self, _s: SelState, mut out: Vec<SelAction>) {
+        for id: u64 in 0u64..12u64 { out.push(SelAction.PickModel(id.to_u8())) }
+        for id: u64 in 0u64..15u64 { out.push(SelAction.PickEffort(id.to_u8())) }
+        for id: u64 in 0u64..21u64 { out.push(SelAction.SelectSpec(id.to_u8())) }
+    }
+
+    fn step(_m: Self, s: SelState, a: SelAction) -> Option<SelState> {
+        match a {
+            SelAction.PickModel(id) => match pick_model_model(id) {
+                .Some(model) => .Some(SelState { model, effort: s.effort }),
+                .None => .None,
+            },
+            SelAction.PickEffort(id) => match pick_effort_model(id) {
+                .Some(effort) => .Some(SelState { model: s.model, effort }),
+                .None => .None,
+            },
+            SelAction.SelectSpec(id) => match select_spec_model(id) {
+                .Some(pair) => {
+                    let model: ModelSlot = pair.0
+                    let next_effort: EffortSlot = match pair.1 {
+                        .Some(effort) => effort,
+                        .None => s.effort,
+                    }
+                    .Some(SelState { model, effort: next_effort })
+                },
+                .None => .None,
+            },
+        }
+    }
+}
+
+impl verify.Named<SelAction> for SelectionModel {
+    fn action_name(_m: Self, a: SelAction) -> str {
+        match a {
+            SelAction.PickModel(id) => "pick_model_${id}",
+            SelAction.PickEffort(id) => "pick_effort_${id}",
+            SelAction.SelectSpec(id) => "select_spec_${id}",
+        }
+    }
+}
+
+// Engine owns three linear Shared handles, and verify 0.0.28 requires a Sut type to be
+// `Discard`, so the SUT keeps only concrete scalar state and builds a temporary Engine around
+// every action. Each edge still drives the real parser and selection functions, then reads the
+// resulting model/effort back before releasing the engine.
+pub struct SelectionSut { pub model: str = "alpha", pub effort: str = "low" }
+
+impl verify.Sut<SelState, SelAction> for SelectionSut {
+    fn reset(mut sut: Self) {
+        sut.model = "alpha"
+        sut.effort = "low"
+    }
+
+    fn observe(sut: Self) -> SelState {
+        let model: ModelSlot = if sut.model == "alpha" {
+            ModelSlot.Alpha
+        } else if sut.model == "beta" {
+            ModelSlot.Beta
+        } else {
+            ModelSlot.Other
+        }
+        let effort: EffortSlot = if sut.effort == "off" {
+            EffortSlot.Off
+        } else if sut.effort == "minimal" {
+            EffortSlot.Minimal
+        } else if sut.effort == "low" {
+            EffortSlot.Low
+        } else if sut.effort == "medium" {
+            EffortSlot.Medium
+        } else if sut.effort == "high" {
+            EffortSlot.High
+        } else if sut.effort == "xhigh" {
+            EffortSlot.XHigh
+        } else if sut.effort == "max" {
+            EffortSlot.Max
+        } else {
+            EffortSlot.Other
+        }
+        SelState { model, effort }
+    }
+
+    fn apply(mut sut: Self, a: SelAction) fails { verify.Refused } {
+        let engine: Engine = engine_new(OpenAiConfig { model: sut.model.clone(), effort: sut.effort.clone() })
+        let ok: bool = match a {
+            SelAction.PickModel(id) => select_model(engine, pick_model_text(id)),
+            SelAction.PickEffort(id) => select_effort(engine, pick_effort_text(id)),
+            SelAction.SelectSpec(id) => select(engine, select_spec_text(id)),
+        }
+        let next_model: str = current_model(engine)
+        let next_effort: str = current_effort(engine)
+        release_engine(move engine)
+        if !ok { fail verify.Refused {} }
+        sut.model = next_model
+        sut.effort = next_effort
+    }
+}
+
+test "model conformance proves every reachable selection edge" {
+    let spec = verify.spec<SelectionModel, SelState, SelAction>(SelectionModel {})
+    let explored = spec.try_explore(.{ name: "openai-selection-explore" })
+    assert explored.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states: 14u64, .. } }
+    let sut: SelectionSut = SelectionSut { model: "alpha", effort: "low" }
+    let proof: verify.Proof<SelAction> = spec.try_conform(explored.space, mut sut, .{ name: "openai-selection-conform" })
+    match proof {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => {
+            assert states == 14u64
+            assert edges > 0u64
+        },
+        _ => assert false,
+    }
+}

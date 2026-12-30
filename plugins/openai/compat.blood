@@ -7,6 +7,209 @@ pub const DEFAULT_EFFORT: str = "high"
 pub const DEFAULT_MAX_TOKENS: u64 = 16384u64
 pub const REQUEST_TIMEOUT_MS: u64 = 180_000u64
 
+/// A canonical reasoning effort accepted by the provider engine.
+pub type Effort = str where effort_valid(self);
+
+/// Refinement law behind [[Effort]].
+pub fn effort_valid(s: str) -> bool {
+    s == "off" || s == "minimal" || s == "low" || s == "medium" || s == "high" || s == "xhigh" || s == "max"
+}
+
+/// Position of a canonical effort in ascending effort order.
+pub fn effort_rank(s: str) -> Option<u64> {
+    if s == "off" { return .Some(0u64) }
+    if s == "minimal" { return .Some(1u64) }
+    if s == "low" { return .Some(2u64) }
+    if s == "medium" { return .Some(3u64) }
+    if s == "high" { return .Some(4u64) }
+    if s == "xhigh" { return .Some(5u64) }
+    if s == "max" { return .Some(6u64) }
+    .None
+}
+
+/// A model-scoped effort capability rule. `pattern` is an exact model id or a `*`/`?` glob.
+pub struct EffortRule {
+    pub pattern: str = "*",
+    pub efforts: Vec<str> = [],
+}
+
+/// Convert the JSON-friendly `{ "model-or-glob": ["low", ...] }` map into effort rules.
+pub fn rules_from_map(map: std.Map<str, Vec<str>>) -> Vec<EffortRule> {
+    let out: Vec<EffortRule> = []
+    for pair in std.Map.entries(map) {
+        out.push(EffortRule { pattern: pair.0.trim().clone(), efforts: pair.1.clone() })
+    }
+    out
+}
+
+/// Canonical effort levels, from no reasoning to the largest budget.
+pub fn canonical_efforts() -> Vec<str> {
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+}
+
+/// Keep only valid canonical levels, in canonical order, without duplicates.
+pub fn normalize_efforts(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for level in canonical_efforts() {
+        for candidate in raw {
+            if candidate.trim() == level && !out.contains(level) {
+                out.push(level.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn glob_match(pattern: str, text: str) -> bool {
+    let p: [u8] = pattern
+    let t: [u8] = text
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let mark: u64 = 0u64
+    let star: Option<u64> = .None
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == t[ti] || p[pi] == 63u8) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < p.len() && p[pi] == 42u8 {
+            star = .Some(pi)
+            pi += 1u64
+            mark = ti
+        } else if star is .Some(sp) {
+            pi = sp + 1u64
+            mark += 1u64
+            ti = mark
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == 42u8 { pi += 1u64 }
+    pi == p.len()
+}
+
+priv fn pattern_specificity(pattern: str) -> u64 {
+    let bytes: [u8] = pattern
+    let n: u64 = 0u64
+    for i: u64 in 0u64..bytes.len() {
+        if bytes[i] != 42u8 && bytes[i] != 63u8 { n += 1u64 }
+    }
+    n
+}
+
+priv fn builtin_efforts(model: str) -> Vec<str> {
+    let lower: str = std.text.lower(model.trim())
+    if lower.contains("deepseek") {
+        // DeepSeek's reasoning levels: no minimal or xhigh; `off` always disables reasoning.
+        return normalize_efforts(["off", "low", "medium", "high", "max"])
+    }
+    if lower.contains("gpt-5") || lower.contains("gpt5") || lower.contains("codex") ||
+       lower.contains("o1") || lower.contains("o3") || lower.contains("o4") {
+        // GPT-5 / o-series accepts minimal and xhigh but not max.
+        return normalize_efforts(["off", "minimal", "low", "medium", "high", "xhigh"])
+    }
+    if lower.contains("claude") {
+        return normalize_efforts(["off", "low", "medium", "high", "max"])
+    }
+    if lower.contains("gemini") || lower.contains("glm") || lower.contains("grok") {
+        return normalize_efforts(["off", "low", "medium", "high"])
+    }
+    canonical_efforts()
+}
+
+/// Supported effort levels for one model: exact config rule, then most-specific glob rule,
+/// then built-in family profile, then all canonical levels.
+pub fn efforts_for_model(model: str, rules: Vec<EffortRule>) -> Vec<str> {
+    let lower_model: str = std.text.lower(model.trim())
+    let best: Vec<str> = []
+    let best_score: u64 = 0u64
+    let matched: bool = false
+    for rule in rules {
+        let pattern: str = std.text.lower(rule.pattern.trim())
+        if pattern.len() == 0u64 { continue }
+        if pattern == lower_model {
+            return normalize_efforts(rule.efforts.clone())
+        }
+        if pattern.contains("*") || pattern.contains("?") {
+            if glob_match(pattern, lower_model) {
+                let score: u64 = pattern_specificity(pattern)
+                if !matched || score > best_score {
+                    matched = true
+                    best_score = score
+                    best = normalize_efforts(rule.efforts.clone())
+                }
+            }
+        }
+    }
+    if matched { return best }
+    builtin_efforts(lower_model)
+}
+
+/// Clamp a desired level to one the model supports. Invalid input falls back to `high`;
+/// unsupported levels snap to the nearest canonical level (ties prefer the higher level).
+pub fn clamp_effort(model: str, desired: str, rules: Vec<EffortRule>) -> str {
+    let allowed: Vec<str> = efforts_for_model(model, rules)
+    if allowed.len() == 0u64 { return "" }
+    let raw: str = desired.trim()
+    let want: str = if effort_valid(raw) { raw.clone() } else { DEFAULT_EFFORT.clone() }
+    if allowed.contains(want) { return want }
+    let want_rank: u64 = match effort_rank(want) {
+        .Some(rank) => rank,
+        .None => 4u64,
+    }
+    let best: str = allowed[0].clone()
+    let best_dist: u64 = 999u64
+    let best_rank: u64 = 0u64
+    for candidate in allowed {
+        let rank: u64 = match effort_rank(candidate) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let dist: u64 = if rank >= want_rank { rank - want_rank } else { want_rank - rank }
+        if dist < best_dist || (dist == best_dist && rank > best_rank) {
+            best = candidate.clone()
+            best_dist = dist
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// A non-empty printable model id: no ASCII whitespace or control bytes.
+pub type ModelId = str where model_id_valid(self);
+
+/// Refinement law behind [[ModelId]]: non-empty and free of ASCII whitespace/control bytes.
+/// Keeping the loop counted makes the law total so it can also guard construction.
+pub fn model_id_valid(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0u64 { return false }
+    for i: u64 in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Parse a model id by trimming surrounding ASCII whitespace and validating the result.
+pub fn parse_model_id(raw: str) -> Option<ModelId> {
+    let trimmed: str = raw.trim()
+    if model_id_valid(trimmed) {
+        .Some(ModelId(trimmed))
+    } else {
+        .None
+    }
+}
+
+/// Parse a reasoning effort by trimming surrounding ASCII whitespace and validating the result.
+pub fn parse_effort(raw: str) -> Option<Effort> {
+    let trimmed: str = raw.trim()
+    if effort_valid(trimmed) {
+        .Some(Effort(trimmed))
+    } else {
+        .None
+    }
+}
+
 @derive(std.Json)
 pub struct ApiFunction {
     pub name: str = "",
@@ -203,6 +406,8 @@ pub struct OpenAiConfig {
     pub model_require_tool_use: bool = false,
     /// Fallback choices when discovery fails and no cache exists.
     pub fallback_models: Vec<writ.core.ModelChoice> = [],
+    /// Optional per-model effort capability rules (exact id or glob, first exact / most specific glob).
+    pub effort_rules: Vec<EffortRule> = [],
 }
 
 pub struct Engine {
@@ -212,8 +417,10 @@ pub struct Engine {
 }
 
 pub fn engine_new(move initial: OpenAiConfig) -> Engine {
+    let ready = initial
+    ready.effort = clamp_effort(ready.model.clone(), ready.effort.clone(), ready.effort_rules.clone())
     Engine {
-        state: std.sync.Shared.new_mutex<OpenAiConfig>(move initial),
+        state: std.sync.Shared.new_mutex<OpenAiConfig>(move ready),
         remote_models: std.sync.Shared.new_mutex<Vec<writ.core.ModelChoice>>([]),
         models_fetched_ns: std.sync.Shared.new_mutex<u64>(0u64),
     }
@@ -272,7 +479,7 @@ priv fn build_api_request(
             },
         })
     }
-    let effort_opt: Option<str> = if effort.len() > 0 { .Some(effort.clone()) } else { .None }
+    let effort_opt: Option<str> = if effort.len() > 0 && effort != "off" { .Some(effort.clone()) } else { .None }
     let stream_options: Option<StreamOptions> = if stream { .Some(StreamOptions {}) } else { .None }
     ApiRequest {
         model: model.clone(),
@@ -957,29 +1164,38 @@ pub fn current_model(engine: Engine) -> str {
     }
 
 pub fn select(engine: Engine, spec: str) -> bool {
-        let trimmed: str = spec.trim().clone()
-        if trimmed.len() == 0u64 { return false }
-        let model: str = ""
-        let effort: str = ""
-        let count = 0u64
-        for part in trimmed.split(" ") {
-            if part.len() > 0u64 {
-                if count == 0u64 {
-                    model = part.clone()
-                } else if count == 1u64 {
-                    effort = part.clone()
-                }
-                count += 1u64
-            }
+        let parts: Vec<str> = spec.trim().split_whitespace()
+        if parts.len() == 0u64 || parts.len() > 2u64 { return false }
+        let model: ModelId = match parse_model_id(parts[0]) {
+            .Some(value) => value,
+            .None => return false,
         }
-        if count == 0u64 || count > 2u64 { return false }
-        if effort.len() > 0u64 && effort != "low" && effort != "medium" && effort != "high" && effort != "max" {
-            return false
+        let effort: Option<Effort> = if parts.len() == 2u64 {
+            match parse_effort(parts[1]) {
+                .Some(value) => .Some(value),
+                .None => return false,
+            }
+        } else {
+            .None
+        }
+        let model_text: str = model.clone()
+        let explicit_effort: bool = effort is .Some(_)
+        let effort_text: str = match effort {
+            .Some(value) => value.clone(),
+            .None => "",
+        }
+        if explicit_effort {
+            let supported: bool = std.sync.Shared.with_mutex(engine.state, { c =>
+                efforts_for_model(model_text.clone(), c.effort_rules.clone()).contains(effort_text.clone())
+            })
+            if !supported { return false }
         }
         std.sync.Shared.with_mutex(engine.state, { mut c =>
-            c.model = model.clone()
-            if effort.len() > 0u64 {
-                c.effort = effort.clone()
+            c.model = model_text.clone()
+            if explicit_effort {
+                c.effort = effort_text.clone()
+            } else {
+                c.effort = clamp_effort(c.model.clone(), c.effort.clone(), c.effort_rules.clone())
             }
         })
         true
@@ -1040,20 +1256,34 @@ pub fn current_effort(engine: Engine) -> str {
     }
 
 pub fn select_model(engine: Engine, model: str) -> bool {
-        let trimmed: str = model.trim().clone()
-        if trimmed.len() == 0u64 || trimmed.contains(" ") || trimmed.contains("\n") { return false }
-        std.sync.Shared.with_mutex(engine.state, { mut c => c.model = trimmed.clone() })
+        let parsed: ModelId = match parse_model_id(model) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        let stored: str = parsed.clone()
+        std.sync.Shared.with_mutex(engine.state, { mut c =>
+            c.model = stored.clone()
+            c.effort = clamp_effort(c.model.clone(), c.effort.clone(), c.effort_rules.clone())
+        })
         true
     }
 
 pub fn select_effort(engine: Engine, effort: str) -> bool {
-        let value: str = effort.trim().clone()
-        if value != "low" && value != "medium" && value != "high" && value != "max" { return false }
-        std.sync.Shared.with_mutex(engine.state, { mut c => c.effort = value.clone() })
-        true
+        let value: Effort = match parse_effort(effort) {
+            .Some(parsed) => parsed,
+            .None => return false,
+        }
+        let stored: str = value.clone()
+        std.sync.Shared.with_mutex(engine.state, { mut c =>
+            let supported: bool = efforts_for_model(c.model.clone(), c.effort_rules.clone()).contains(stored.clone())
+            if supported { c.effort = stored.clone() }
+            supported
+        })
     }
 
 pub fn efforts(engine: Engine) -> Vec<str> {
-        ["low", "medium", "high", "max"]
+        std.sync.Shared.with_mutex(engine.state, { c =>
+            efforts_for_model(c.model.clone(), c.effort_rules.clone())
+        })
     }
 

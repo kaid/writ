@@ -133,7 +133,7 @@ Configuration (environment, read once at startup by `writ.opencode.load_config`)
 | `WRIT_SESSION_ID` | `writ-opencode-session` | `x-opencode-session` header |
 | `WRIT_MODELS` | empty | comma-separated extra model ids merged into the live `/model` catalog (also config `models`) |
 | `WRIT_MODELS_CACHE` | `~/.cache/writ/models.json` | on-disk cache of the provider model list (TTL 5 minutes) |
-| `WRIT_CONFIG` | `~/.writ/config.json` | JSON config file for model/effort/base_url/session_id/max_tokens |
+| `WRIT_CONFIG` | `~/.writ/config.json` | JSON config file for model/effort/efforts/base_url/session_id/max_tokens |
 | `WRIT_MAX_STEPS` | `0` (unlimited) | optional per-turn tool-step safety cap; `0` = unlimited like pi/DSH, `N` stops after N model steps |
 | `WRIT_MAX_TOKENS` | `16384` | max output tokens per model reply (also config file `max_tokens`); 4096 was too low for reasoning models and could return reasoning-only/empty replies |
 | `WRIT_COMPACT_TOKENS` | `60000` | auto-compaction token threshold, checked between model steps during a turn and after a turn; `0` disables auto-compaction |
@@ -141,8 +141,8 @@ Configuration (environment, read once at startup by `writ.opencode.load_config`)
 | `WRIT_PROGRAM_STATUS` | `1` | terminal activity integration: OSC 7501 program status + OSC 9;4 progress + title (`0` disables) |
 | `WRIT_LANG` | `en` | UI language: `en` (default) or `zh` (Simplified Chinese); overrides profile `lang` |
 
-Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens`, `models` (all
-optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
+Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens`, `models`, `efforts`
+(all optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
 switches the active model at runtime (provider layer holds the config in a shared mutex;
 `ModelSwitch.current()` drives the header and `/model` output). `ModelSwitch` also exposes
 `choices()` (unique models), `current_model()`, `select_model()`, `current_effort()`,
@@ -150,6 +150,48 @@ switches the active model at runtime (provider layer holds the config in a share
 The selected model and effort are saved per session in `<session>.jsonl.state.json` whenever they
 change (also copied on branch/rewind and initialized on `/new`), and restored automatically when
 that session is resumed or when writ restarts into it.
+
+### Reasoning effort levels and model profiles
+
+Canonical effort levels, in ascending order, are:
+`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. `high` is the default. `off` disables
+reasoning by omitting `reasoning_effort` from the provider request entirely; every other supported
+level is sent as `reasoning_effort` (`low`, `medium`, `high`, `max`, and `minimal`/`xhigh` where the
+model supports them). TUI accent colors follow the same scale: `minimal`/`low` mint, `medium` blue,
+`high` violet, `xhigh`/`max` coral, and `off`/empty uses the default palette.
+
+Each model advertises only the efforts it supports. Resolution is model-aware and case-insensitive:
+
+1. An exact model-id rule from the config `efforts` map.
+2. Otherwise the most-specific matching `*`/`?` glob rule from `efforts` (most non-wildcard
+   characters wins).
+3. Otherwise a built-in family profile:
+   - `deepseek`: `off`, `low`, `medium`, `high`, `max`
+   - `gpt-5` / `gpt5` / `codex` / `o1` / `o3` / `o4`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`
+   - `claude`: `off`, `low`, `medium`, `high`, `max`
+   - `gemini` / `glm` / `grok`: `off`, `low`, `medium`, `high`
+   - anything else: all seven canonical levels.
+4. Rules may contain only canonical levels; unknown entries are ignored and duplicates collapse
+   into canonical order.
+
+```json
+{
+  "model": "deepseek/deepseek-v4.1-flash",
+  "effort": "high",
+  "efforts": {
+    "deepseek/*": ["off", "low", "medium", "high", "max"],
+    "zai/glm-5.3": ["off", "low", "high"],
+    "*": ["low", "medium", "high"]
+  }
+}
+```
+
+The same `efforts` map is accepted in `~/.writ/vercel.json` (or `WRIT_VERCEL_CONFIG`). When the
+active model changes, writ clamps the current effort to the closest level the target model supports
+(ties prefer the higher level); an unrecognized configured effort falls back to `high`. `/model
+<id> <effort>` and `/effort` reject an effort the target model does not support without mutating
+state, while `/model <id>` with no effort preserves the current level clamped to the new model.
+The `/effort` panel and `Ctrl-T` cycle through the active model's supported levels only.
 
 Tested end-to-end through the TUI with tool calls:
 
@@ -179,7 +221,8 @@ Credentials are resolved in order:
 Configuration (`~/.writ/vercel.json` or `WRIT_VERCEL_CONFIG`; environment overrides config):
 `WRIT_VERCEL_BASE_URL` / `WRIT_MODEL_BASE_URL`, `WRIT_VERCEL_MODEL` / `WRIT_MODEL`,
 `WRIT_VERCEL_EFFORT` / `WRIT_EFFORT`, `WRIT_VERCEL_MAX_TOKENS` / `WRIT_MAX_TOKENS`, and
-`WRIT_VERCEL_MODELS` / `WRIT_MODELS` (comma-separated extras) plus config `models`. The model
+`WRIT_VERCEL_MODELS` / `WRIT_MODELS` (comma-separated extras) plus config `models` and `efforts`
+(the same per-model effort-capability map described above). The model
 catalog is cached at `~/.cache/writ/vercel-models.json` (`WRIT_VERCEL_MODELS_CACHE` /
 `WRIT_MODELS_CACHE`), with the same 5-minute memory/disk cache behavior as OpenCode. If `/models`
 discovery fails, it falls back to built-in DeepSeek/GLM choices. Use `WRIT_VERCEL_*` to avoid
@@ -377,7 +420,8 @@ channel, so model and tool calls do not block rendering.
   `Ctrl+End` to jump back to the newest message and resume tail-follow; `Ctrl+Home` jumps to the
   top and disables tail-follow.
 - **Effort-themed UI**: the active effort selects a whole-UI accent palette rather than only a
-  text suffix — `low` mint, `medium` blue, `high` violet, `max` coral — applied to accent inks
+  text suffix — `minimal`/`low` mint, `medium` blue, `high` violet, `xhigh`/`max` coral, `off`
+  default — applied to accent inks
   (header brand, status spinner, input prompt, assistant labels, running tool markers, selection
   highlight, jump pill) and subtle tints of raised/selected surfaces, while `/effort`, `Ctrl-T`,
   and the effort panel keep the text label in sync. Effort is stored per assistant/tool session
@@ -393,8 +437,8 @@ channel, so model and tool calls do not block rendering.
   in-place truncation (`DefaultSessionHistory` layer, boundary validation), while the TUI only
   renders the button/modal and queues `Job.Rewind`.
 - **Slash commands** (whitelist only; any other `/...` text, such as an absolute path, is sent
-  as a normal prompt): `/help`, `/model`, `/model <id> [effort]`, `/sessions`, `/jobs`,
-  `/resume <id>`, `/new`, `/compact`, `/clear`, `/quit`.
+  as a normal prompt): `/help`, `/model`, `/model <id> [effort]`, `/effort`, `/approve`,
+  `/sessions`, `/jobs`, `/resume <id>`, `/new`, `/compact`, `/clear`, `/quit`.
 - **Slash completion**: typing `/...` (a command name without arguments) shows a suggestion
   list below the prompt; `↑↓` moves the selection, `Tab` completes it, and `Enter` applies and
   runs the highlighted match (the first match by default) when the command name is unfinished.
@@ -415,8 +459,10 @@ channel, so model and tool calls do not block rendering.
   in the TUI frontend keeps core free of terminal escape sequences and lets a different frontend
   replace the behavior.
 - **Model vs effort**: `/model` selects only the model (unique list, current marked);
-  effort/thinking level is separate: `/effort` opens the effort panel (`low`/`medium`/`high`/
-  `max`), and `Ctrl-T` cycles the effort for the current model. Changing one preserves the other.
+  effort/thinking level is separate: `/effort` opens the effort panel listing the current model's
+  supported canonical levels (`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` as supported),
+  and `Ctrl-T` cycles through them. Switching models preserves the other dimension by clamping
+  effort to the nearest supported level, and selecting an unsupported effort is rejected atomically.
 - **Mouse wheel & overlay scrollbar**: scrolling up/down over the transcript scrolls it by 3
   lines and disables tail follow, exactly like PgUp/PgDn. The scrollbar is hidden while idle,
   appears as a thin thumb while mouse-scrolling (fading out after ~1.2s), and widens into a

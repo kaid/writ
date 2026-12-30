@@ -320,6 +320,48 @@ test "config file supplies defaults and environment variables override it" {
     }
 }
 
+test "config efforts map overrides model effort profiles" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "key")
+        std.sys.Fs.make_dir_all("/home/t/.writ")?
+        std.sys.Fs.write("/home/t/.writ/config.json", std.bytes.of_str(r#"{"model":"deepseek-v4.1-flash","effort":"xhigh","efforts":{"deepseek/*":["off","low","high"],"deepseek-v4.1-flash":["low","medium"]}}"#))?
+        let cfg = load_config()
+        assert cfg.effort == "xhigh"
+        assert cfg.effort_rules.len() == 2u64
+        provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+            assert writ.core.ModelSwitch.efforts() == ["low", "medium"]
+            assert writ.core.ModelSwitch.current_effort() == "medium"
+            assert !writ.core.ModelSwitch.select_effort("xhigh")
+            assert writ.core.ModelSwitch.current_effort() == "medium"
+            assert !writ.core.ModelSwitch.select("deepseek-v4.1-flash high")
+            assert writ.core.ModelSwitch.current_effort() == "medium"
+            assert writ.core.ModelSwitch.select_effort("low")
+            assert writ.core.ModelSwitch.current_effort() == "low"
+        }
+    }
+}
+
+test "config without efforts map uses built-in model effort profiles" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "key")
+        let cfg = OpenCodeConfig {
+            api_key: "key",
+            base_url: "https://opencode.test/inference/go/openai/v1",
+            model: "deepseek/deepseek-v4.1-flash",
+            effort: "max",
+        }
+        provide { std.sys.MemFs, http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+            assert writ.core.ModelSwitch.efforts() == ["off", "low", "medium", "high", "max"]
+            assert writ.core.ModelSwitch.current_effort() == "max"
+            assert !writ.core.ModelSwitch.select_effort("minimal")
+            assert writ.core.ModelSwitch.select_effort("off")
+            assert writ.core.ModelSwitch.current_effort() == "off"
+        }
+    }
+}
+
 test "model switch changes the active model and rejects invalid effort" {
     let cfg = OpenCodeConfig {
         api_key: "key",

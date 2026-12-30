@@ -4,8 +4,8 @@
 Workspace {
     members: ["core", "tui", "plugins/openai", "plugins/opencode", "plugins/vercel", "plugins/tools", "plugins/session", "plugins/background", "plugins/subagent", "plugins/mcp", "plugins/codemode", "plugins/crimsonjs"]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }

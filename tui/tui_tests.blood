@@ -443,6 +443,7 @@ test "/model with arguments queues a switch and ModelChanged updates the header"
     assert spec_ok
     assert on_ui(mut state, UiMsg.ModelChanged { model: "deepseek-v4.1-flash · high", message: "model set to deepseek-v4.1-flash · high" }) is .Redraw
     assert state.model == "deepseek-v4.1-flash · high"
+    assert state.current_effort == "high"
     assert !state.busy
     assert state.status == "ready"
     assert state.entries[state.entries.len() - 1u64].who == "info"
@@ -1299,6 +1300,26 @@ test "retry and cancel controls appear on failure and disappear on action or new
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     assert queued.len() == 4u64
+}
+
+test "effort labels refresh state and accents cover all levels" {
+    assert effort_from_label("deepseek-v4.1-flash · high") == "high"
+    assert effort_from_label("alpha · minimal") == "minimal"
+    assert effort_from_label("alpha") == ""
+    assert effort_from_label("alpha · ") == ""
+    let state = State { cwd: "/work", model: "old · low", current_effort: "low", input: tui.TextInputState.multiline() }
+    assert on_ui(mut state, UiMsg.ModelChanged { model: "new-model · minimal", message: "model set to new-model · minimal" }) is .Redraw
+    assert state.current_effort == "minimal"
+    assert on_ui(mut state, UiMsg.ModelChanged { model: "plain-model", message: "model set to plain-model" }) is .Redraw
+    assert state.current_effort == "minimal"
+    assert effort_accent("minimal") == ui.tokens.PackedColor.rgb(0x7c, 0xcd, 0x8e)
+    assert effort_accent("low") == ui.tokens.PackedColor.rgb(0x7c, 0xcd, 0x8e)
+    assert effort_accent("medium") == ui.tokens.PackedColor.rgb(0x93, 0xba, 0xed)
+    assert effort_accent("high") == ui.tokens.PackedColor.rgb(0xb7, 0x9c, 0xff)
+    assert effort_accent("xhigh") == ui.tokens.PackedColor.rgb(0xf5, 0x8f, 0x6f)
+    assert effort_accent("max") == ui.tokens.PackedColor.rgb(0xf5, 0x8f, 0x6f)
+    assert effort_accent("off") == ui.tokens.PackedColor.default()
+    assert effort_accent("") == ui.tokens.PackedColor.default()
 }
 
 test "effort selects distinct accent and tinted surfaces" {
