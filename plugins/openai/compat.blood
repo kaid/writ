@@ -128,7 +128,7 @@ pub fn efforts_for_model(model: str, rules: Vec<EffortRule>) -> Vec<str> {
         let pattern: str = std.text.lower(rule.pattern.trim())
         if pattern.len() == 0u64 { continue }
         if pattern == lower_model {
-            return normalize_efforts(rule.efforts.clone())
+            return normalize_efforts(rule.efforts)
         }
         if pattern.contains("*") || pattern.contains("?") {
             if glob_match(pattern, lower_model) {
@@ -136,7 +136,7 @@ pub fn efforts_for_model(model: str, rules: Vec<EffortRule>) -> Vec<str> {
                 if !matched || score > best_score {
                     matched = true
                     best_score = score
-                    best = normalize_efforts(rule.efforts.clone())
+                    best = normalize_efforts(rule.efforts)
                 }
             }
         }
@@ -423,7 +423,7 @@ pub struct Engine {
 
 pub fn engine_new(move initial: OpenAiConfig) -> Engine {
     let ready = initial
-    ready.effort = clamp_effort(ready.model.clone(), ready.effort.clone(), ready.effort_rules.clone())
+    ready.effort = clamp_effort(ready.model, ready.effort, ready.effort_rules)
     Engine {
         state: std.sync.Shared.new_mutex<OpenAiConfig>(move ready),
         remote_models: std.sync.Shared.new_mutex<Vec<writ.core.ModelChoice>>([]),
@@ -1207,7 +1207,7 @@ pub fn select(engine: Engine, spec: str) -> bool {
         }
         if explicit_effort {
             let supported: bool = std.sync.Shared.with_mutex(engine.state, { c =>
-                efforts_for_model(model_text.clone(), c.effort_rules.clone()).contains(effort_text.clone())
+                efforts_for_model(model_text.clone(), c.effort_rules).contains(effort_text.clone())
             })
             if !supported { return false }
         }
@@ -1216,7 +1216,7 @@ pub fn select(engine: Engine, spec: str) -> bool {
             if explicit_effort {
                 c.effort = effort_text.clone()
             } else {
-                c.effort = clamp_effort(c.model.clone(), c.effort.clone(), c.effort_rules.clone())
+                c.effort = clamp_effort(c.model, c.effort, c.effort_rules)
             }
         })
         true
@@ -1284,7 +1284,7 @@ pub fn select_model(engine: Engine, model: str) -> bool {
         let stored: str = parsed.clone()
         std.sync.Shared.with_mutex(engine.state, { mut c =>
             c.model = stored.clone()
-            c.effort = clamp_effort(c.model.clone(), c.effort.clone(), c.effort_rules.clone())
+            c.effort = clamp_effort(c.model, c.effort, c.effort_rules)
         })
         true
     }
@@ -1296,7 +1296,7 @@ pub fn select_effort(engine: Engine, effort: str) -> bool {
         }
         let stored: str = value.clone()
         std.sync.Shared.with_mutex(engine.state, { mut c =>
-            let supported: bool = efforts_for_model(c.model.clone(), c.effort_rules.clone()).contains(stored.clone())
+            let supported: bool = efforts_for_model(c.model, c.effort_rules).contains(stored.clone())
             if supported { c.effort = stored.clone() }
             supported
         })
@@ -1304,7 +1304,7 @@ pub fn select_effort(engine: Engine, effort: str) -> bool {
 
 pub fn efforts(engine: Engine) -> Vec<str> {
         std.sync.Shared.with_mutex(engine.state, { c =>
-            efforts_for_model(c.model.clone(), c.effort_rules.clone())
+            efforts_for_model(c.model, c.effort_rules)
         })
     }
 

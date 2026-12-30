@@ -201,14 +201,14 @@ test "property: select validates the whole spec and updates state atomically" {
         let want_effort: str = if valid && parts.len() == 2u64 { parts[1].clone() } else { "" }
         if valid && !model_id_valid(want_model) { valid = false }
         if valid && parts.len() == 2u64 && !effort_valid(want_effort) { valid = false }
-        if valid && parts.len() == 2u64 && !efforts_for_model(want_model.clone(), []).contains(want_effort.clone()) { valid = false }
+        if valid && parts.len() == 2u64 && !efforts_for_model(want_model, []).contains(want_effort) { valid = false }
         let accepted: bool = select(engine, raw)
         let after_model: str = current_model(engine)
         let after_effort: str = current_effort(engine)
         if !valid {
             !accepted && after_model == before_model && after_effort == before_effort
         } else {
-            let expect_effort: str = if parts.len() == 2u64 { want_effort.clone() } else { clamp_effort(want_model.clone(), before_effort.clone(), []) }
+            let expect_effort: str = if parts.len() == 2u64 { want_effort.clone() } else { clamp_effort(want_model, before_effort, []) }
             accepted && after_model == want_model && after_effort == expect_effort && select(engine, raw) && current_model(engine) == want_model && current_effort(engine) == expect_effort
         }
     }

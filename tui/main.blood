@@ -3576,7 +3576,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     },
                     .SetProvider { provider } => {
-                        let ok: bool = writ.core.ModelSwitch.select_provider(provider.clone())
+                        let ok: bool = writ.core.ModelSwitch.select_provider(provider)
                         if ok {
                             writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
                             writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
@@ -3904,7 +3904,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
 
 /// Builds the active provider routes for the startup profile. `auto` activates every provider
 /// with usable credentials; explicit `opencode`/`vercel` profiles activate only that route.
-fn build_provider_routes(want_opencode: bool, want_vercel: bool, cfg: writ.opencode.OpenCodeConfig, vcfg: writ.vercel.VercelConfig) -> Vec<writ.openai.ProviderRoute> {
+priv fn build_provider_routes(want_opencode: bool, want_vercel: bool, cfg: writ.opencode.OpenCodeConfig, vcfg: writ.vercel.VercelConfig) -> Vec<writ.openai.ProviderRoute> {
     let routes: Vec<writ.openai.ProviderRoute> = Vec.new<writ.openai.ProviderRoute>()
     if want_opencode {
         routes.push(writ.openai.ProviderRoute {
@@ -3983,7 +3983,7 @@ pub fn main() -> u8 {
             return if ok { 0 } else { 1 }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_COMPACT_TOKENS, WRIT_CONTEXT_WINDOW,\n  WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_COMPACT_TOKENS, WRIT_CONTEXT_WINDOW,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true

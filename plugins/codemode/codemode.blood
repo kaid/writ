@@ -602,7 +602,16 @@ pub fn run_script(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, st
     if oom { return script_fail("out of memory", script_elapsed(started)) }
     if timed { return script_fail("timed out", script_elapsed(started)) }
     let result_val = crimsonjs.Engine.root_result(engine)
-    let body = try { engine.eval_value(result_val)? } catch { crimsonjs.Fault.Oom => "" }
+    let eval_oom = false
+    let body = try {
+        engine.eval_value(result_val)?
+    } catch {
+        crimsonjs.Fault.Oom => {
+            eval_oom = true
+            ""
+        },
+    }
+    if eval_oom { return script_fail("out of memory", script_elapsed(started)) }
     if status == 2u32 {
         if body.contains("execution step limit exceeded") {
             return script_fail("timed out", script_elapsed(started))
