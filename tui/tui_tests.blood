@@ -101,12 +101,14 @@ test "slash quit quits without sending a job" {
     assert queued.len() == 0u64
 }
 
-test "ctrl-c quits and paste edits the input" {
+test "ctrl-c clears the input and paste edits it" {
     let jobs = std.sync.Channel.new<Job>(4)
     let sink = jobs.sink()
-    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    let state = State { cwd: "/work", input: tui.TextInputState.with_text(tui.TextInputState.single_line(), "draft") }
     let ctrl_c = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
-    assert on_event(mut state, ctrl_c, b"", sink) is .Quit
+    assert on_event(mut state, ctrl_c, b"", sink) is .Redraw
+    assert state.input.is_empty()
+    assert state.entries.len() == 0u64
     let pasted = on_event(mut state, terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: 5u32 } }, b"hello", sink)
     assert pasted is .Redraw
     assert state.input.text() == "hello"

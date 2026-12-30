@@ -99,6 +99,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "hint.scroll" { return pick(zh, "scroll/history", "滚动/历史") }
     if key == "hint.effort" { return pick(zh, "effort", "effort") }
     if key == "hint.stop" { return pick(zh, "stop", "停止") }
+    if key == "hint.clear" { return pick(zh, "clear", "清空") }
     if key == "slash.help" { return pick(zh, "/help — list commands and keys", "/help — 查看命令和快捷键") }
     if key == "slash.model" { return pick(zh, "/model — switch model (provider/model)", "/model — 切换模型（provider/model）") }
     if key == "slash.provider" { return pick(zh, "/provider — switch active provider", "/provider — 切换激活的 provider") }
@@ -111,7 +112,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "slash.compact" { return pick(zh, "/compact — summarize older context", "/compact — 压缩较早的上下文") }
     if key == "slash.clear" { return pick(zh, "/clear — clear the current session", "/clear — 清空当前会话") }
     if key == "slash.quit" { return pick(zh, "/quit — exit writ", "/quit — 退出 writ") }
-    if key == "slash.help.text" { return pick(zh, "commands: /help  /model  /provider  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\nkeys: Enter send, Shift+Enter newline, Tab complete, Esc clear, PgUp/PgDn or wheel scroll, Ctrl-T effort, Ctrl-E tools, Ctrl-C stop/quit.", "命令：/help  /model  /provider  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\n快捷键：Enter 发送，Shift+Enter 换行，Tab 补全，Esc 清空，PgUp/PgDn 或滚轮滚动，Ctrl-T effort，Ctrl-E 工具，Ctrl-C 停止/退出。") }
+    if key == "slash.help.text" { return pick(zh, "commands: /help  /model  /provider  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\nkeys: Enter send, Shift+Enter newline, Tab complete, Esc clear, PgUp/PgDn or wheel scroll, Ctrl-T effort, Ctrl-E tools, Ctrl-C clear/stop.", "命令：/help  /model  /provider  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\n快捷键：Enter 发送，Shift+Enter 换行，Tab 补全，Esc 清空，PgUp/PgDn 或滚轮滚动，Ctrl-T effort，Ctrl-E 工具，Ctrl-C 清空/停止。") }
     if key == "slash.usage.model" { return pick(zh, "usage: /model [provider/]<id> [low|medium|high|max]", "用法：/model [provider/]<id> [low|medium|high|max]") }
     if key == "slash.usage.provider" { return pick(zh, "usage: /provider [opencode|vercel|echo]", "用法：/provider [opencode|vercel|echo]") }
     if key == "slash.usage.resume.ids" { return pick(zh, "usage: /resume <id>   (see /sessions for ids)", "用法：/resume <id>   （用 /sessions 查看 id）") }

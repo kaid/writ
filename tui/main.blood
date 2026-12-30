@@ -1824,7 +1824,11 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
             let hint_newline: str = " ${tr(s.lang, "hint.newline")}  "
             let hint_scroll: str = " ${tr(s.lang, "hint.scroll")}  "
             let hint_effort: str = " ${tr(s.lang, "hint.effort")}  "
-            let hint_stop: str = " ${tr(s.lang, "hint.stop")}"
+            let hint_ctrl_c: str = if s.busy {
+                " ${tr(s.lang, "hint.stop")}"
+            } else {
+                " ${tr(s.lang, "hint.clear")}"
+            }
             v.rich { v =>
                 v.span("Enter", key_st)
                 v.span(hint_send, txt_st)
@@ -1837,7 +1841,7 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 v.span("Ctrl-T", key_st)
                 v.span(hint_effort, txt_st)
                 v.span("Ctrl-C", key_st)
-                v.span(hint_stop, txt_st)
+                v.span(hint_ctrl_c, txt_st)
             }
         }
 
@@ -2713,7 +2717,14 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<
             let extra_mods: u8 = tui.engine.KEY_EXTRA_MODS
             let ctrl_only: bool = (mods & terminal.MOD_CTRL) != 0 && (mods & (terminal.MOD_ALT | terminal.MOD_SHIFT | extra_mods)) == 0u8
             let alt_only: bool = (mods & terminal.MOD_ALT) != 0 && (mods & (terminal.MOD_CTRL | terminal.MOD_SHIFT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)) == 0u8
-            if ctrl_only && rl_key_is_letter(code, 'c') { return .Quit }
+            if ctrl_only && rl_key_is_letter(code, 'c') {
+                s.input.clear()
+                s.history_ix = -1i64
+                s.pending_submit = false
+                rl_reset_kill(mut s)
+                refresh_suggestions(mut s)
+                return .Redraw
+            }
             if s.undo_confirm_index >= 0i64 {
                 if mods == 0u8 && (code == terminal.KEY_ESCAPE || code == 'n' || code == 'N') {
                     s.undo_confirm_index = -1i64

@@ -257,17 +257,51 @@ priv fn persist_prefs(session_path: str, prefs: writ.core.ModelPrefs) needs { st
     let _ = written
 }
 
-priv fn initial_state(config: SessionConfig) -> std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>> needs { std.sys.Fs } {
+priv struct FileInit {
+    events: Vec<writ.core.SessionEvent>,
+    materialized: bool,
+}
+
+/// Loads an existing log, or keeps a fresh meta-only log in memory. A fresh session writes no
+/// file until the first user/assistant message, so opening and leaving writes no empty session.
+priv fn initial_file(config: SessionConfig) -> FileInit needs { std.sys.Fs } {
     if config.path.len() == 0u64 {
-        return std.sync.Shared.new_mutex<Vec<writ.core.SessionEvent>>([writ.core.meta_event(0u64)])
+        return FileInit {
+            events: [writ.core.meta_event(0u64)],
+            materialized: false,
+        }
     }
     let loaded: Vec<writ.core.SessionEvent> = load_events(config.path)
     if loaded.len() > 0u64 {
-        return std.sync.Shared.new_mutex<Vec<writ.core.SessionEvent>>(loaded)
+        return FileInit { events: loaded, materialized: true }
     }
-    let fresh: Vec<writ.core.SessionEvent> = [writ.core.meta_event(0u64)]
-    write_log(config.path, fresh)
-    std.sync.Shared.new_mutex<Vec<writ.core.SessionEvent>>(fresh)
+    FileInit {
+        events: [writ.core.meta_event(0u64)],
+        materialized: false,
+    }
+}
+
+priv fn init_events(init: FileInit) -> std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>> {
+    std.sync.Shared.new_mutex<Vec<writ.core.SessionEvent>>(init.events.clone())
+}
+
+priv fn init_written(init: FileInit) -> std.sync.Shared<std.sync.Mutex<bool>> {
+    std.sync.Shared.new_mutex<bool>(init.materialized)
+}
+
+priv fn is_conversation_role(role: writ.core.Role) -> bool {
+    if role is .User { return true }
+    if role is .Assistant { return true }
+    false
+}
+
+priv fn events_have_conversation(events: Vec<writ.core.SessionEvent>) -> bool {
+    for ev in events {
+        if ev.kind == writ.core.EVENT_MESSAGE && ev.message is .Some(m) {
+            if is_conversation_role(m.role) { return true }
+        }
+    }
+    false
 }
 
 priv fn config_state(config: SessionConfig) -> std.sync.Shared<std.sync.Mutex<SessionConfig>> {
@@ -286,10 +320,38 @@ priv fn release_file_config(move s: std.sync.Shared<std.sync.Mutex<SessionConfig
     std.sync.Shared.release_mutex(move s)
 }
 
+priv fn release_file_written(move s: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Persists an event: append once the log has a file, or materialize the whole in-memory log
+/// (meta + any setup events + this message) on the first user/assistant message.
+priv fn record_event(
+    path: str,
+    written: std.sync.Shared<std.sync.Mutex<bool>>,
+    state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>>,
+    stored: writ.core.SessionEvent,
+    conversation: bool,
+) needs { std.sys.Fs } {
+    if path.len() == 0u64 { return }
+    let already: bool = std.sync.Shared.with_mutex(written, { w => w })
+    if already {
+        append_line(path, encode_event(stored))
+        return
+    }
+    if !conversation { return }
+    let all: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
+    write_log(path, all)
+    std.sync.Shared.with_mutex(written, { mut w => w = true })
+}
+
 pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStore, writ.core.SessionControl, writ.core.SessionPrefs needs { std.sys.Fs } {
-    let state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>> = initial_state(initial_config)
+    let initial: FileInit = initial_file(initial_config)
+    let state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>> = init_events(initial)
+    let written: std.sync.Shared<std.sync.Mutex<bool>> = init_written(initial)
     let cfg_state: std.sync.Shared<std.sync.Mutex<SessionConfig>> = config_state(initial_config)
     defer release_file_state(move state);
+    defer release_file_written(move written);
     defer release_file_config(move cfg_state);
 
     fn messages() -> Vec<writ.core.Message> {
@@ -302,13 +364,14 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
     }
 
     fn append(msg: writ.core.Message) {
+        let conversation: bool = is_conversation_role(msg.role)
         let current: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
         let seq: u64 = writ.core.next_event_seq(current)
         let stored: writ.core.SessionEvent = writ.core.event_with_seq(
             writ.core.message_event(seq, msg), seq)
         std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        append_line(cfg.path, encode_event(stored))
+        record_event(cfg.path, written, state, stored, conversation)
     }
 
     fn append_event(event: writ.core.SessionEvent) {
@@ -316,8 +379,9 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         let seq: u64 = writ.core.next_event_seq(current)
         let stored: writ.core.SessionEvent = writ.core.event_with_seq(event, seq)
         std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        let conversation: bool = std.sync.Shared.with_mutex(state, { log => events_have_conversation(log) })
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        append_line(cfg.path, encode_event(stored))
+        record_event(cfg.path, written, state, stored, conversation)
     }
 
     fn clear() {
@@ -331,8 +395,9 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
                     reason: "clear",
                 }), seq)
             std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+            // Clear never creates an empty session file; if a log already exists it gets the marker.
             let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-            append_line(cfg.path, encode_event(stored))
+            record_event(cfg.path, written, state, stored, false)
         }
     }
 
@@ -365,12 +430,14 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         }
         if !exists { return false }
         let loaded: Vec<writ.core.SessionEvent> = load_events(path)
+        let materialized: bool = loaded.len() > 0u64
         let events: Vec<writ.core.SessionEvent> = if loaded.len() == 0u64 {
             [writ.core.meta_event(0u64)]
         } else {
             loaded
         }
         std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in move events { log.push(ev.clone()) } } })
+        std.sync.Shared.with_mutex(written, { mut w => w = materialized })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()
             c.id = id.clone()
@@ -385,11 +452,11 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         let path: str = std.path.join(dir, "${id}.jsonl")
         let fresh: Vec<writ.core.SessionEvent> = [writ.core.meta_event(0u64)]
         std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in fresh.clone() { log.push(ev.clone()) } } })
+        std.sync.Shared.with_mutex(written, { mut w => w = false })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()
             c.id = id.clone()
         })
-        write_log(path, fresh)
         id
     }
 
@@ -413,9 +480,11 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         let dir: str = dir_of(cfg)
         let id: str = "${cfg.id}-b-${std.perf.now_ns()}"
         let path: str = std.path.join(dir, "${id}.jsonl")
-        write_log(path, prefix)
+        let materialized: bool = events_have_conversation(prefix)
+        if materialized { write_log(path, prefix) }
         persist_prefs(path, read_prefs(cfg.path))
         std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in prefix.clone() { log.push(ev.clone()) } } })
+        std.sync.Shared.with_mutex(written, { mut w => w = materialized })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()
             c.id = id.clone()

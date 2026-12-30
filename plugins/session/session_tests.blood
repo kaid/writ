@@ -44,6 +44,67 @@ test "file session persists JSONL messages and reloads them" {
     }
 }
 
+test "a new session file is created lazily on the first conversation message" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/lazy.jsonl", id: "lazy" }
+        provide { FileSession(cfg) } {
+            let fresh: bool = std.sys.Fs.exists("/data/lazy.jsonl")?
+            assert !fresh
+            // Setup and clear entries stay in memory while there is no conversation.
+            writ.core.SessionStore.append(writ.core.Message { role: .System, content: "setup" })
+            let setup: bool = std.sys.Fs.exists("/data/lazy.jsonl")?
+            assert !setup
+            writ.core.SessionStore.clear()
+            let cleared: bool = std.sys.Fs.exists("/data/lazy.jsonl")?
+            assert !cleared
+            // The first user message materializes meta + earlier setup entries + the message.
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "hi" })
+            let after_user: bool = std.sys.Fs.exists("/data/lazy.jsonl")?
+            assert after_user
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "hello" })
+        }
+        let text: str = std.sys.Fs.read_text("/data/lazy.jsonl")?
+        assert text.lines().len() == 5u64
+        assert text.lines()[0].contains("\"kind\":\"meta\"")
+        assert text.contains("setup")
+        assert text.contains("hi")
+        assert text.contains("hello")
+    }
+}
+
+test "new_session and empty session files stay lazy until the first message" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/empty.jsonl", std.bytes.of_str(""))?
+        let cfg = SessionConfig { path: "/data/empty.jsonl", id: "empty", dir: "/data" }
+        provide { FileSession(cfg) } {
+            let untouched: str = std.sys.Fs.read_text("/data/empty.jsonl")?
+            assert untouched == ""
+            let new_id: str = writ.core.SessionControl.new_session()
+            let new_path: str = std.path.join("/data", "${new_id}.jsonl")
+            let before: bool = std.sys.Fs.exists(new_path)?
+            assert !before
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "first" })
+            let after: bool = std.sys.Fs.exists(new_path)?
+            assert after
+            let text: str = std.sys.Fs.read_text(new_path)?
+            assert text.lines().len() == 2u64
+            assert text.lines()[0].contains("\"kind\":\"meta\"")
+            assert text.contains("first")
+        }
+        // Reopening an existing empty file also writes the header with the first message.
+        let cfg2 = SessionConfig { path: "/data/empty.jsonl", id: "empty", dir: "/data" }
+        provide { FileSession(cfg2) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "kept" })
+        }
+        let filled: str = std.sys.Fs.read_text("/data/empty.jsonl")?
+        assert filled.lines().len() == 2u64
+        assert filled.lines()[0].contains("\"kind\":\"meta\"")
+        assert filled.contains("kept")
+    }
+}
+
 test "an empty path keeps the session in memory only" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "", id: "memory" }

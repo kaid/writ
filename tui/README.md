@@ -79,8 +79,8 @@ before releasing channels and shared flags.
 - **Cancellation**: while a turn is running, `Esc` or `Ctrl-C` cancels it (the model stream polls
   the cancel flag per chunk, the approval wait polls it too, and the loop stops before the next
   step or tool); a cancelled turn shows `turn cancelled` and the worker is ready for the next
-  prompt. When idle, `Esc` clears the input and `Ctrl-C` / `Ctrl-D` quit. `/quit` (and any quit
-  key) restores the terminal and exits the process immediately even if a model request is still
+  prompt. When idle, `Esc` and `Ctrl-C` clear the input and `Ctrl-D` quits. `/quit` (and `Ctrl-D`
+  on an empty input) restores the terminal and exits the process immediately even if a model request is still
   streaming — in-flight work is cancelled, not awaited. A failed or cancelled turn restores the
   session snapshot, so no dangling user prompt or unpaired `assistant(tool_calls)`/`tool`
   messages remain for the next turn.

@@ -32,9 +32,14 @@ overrides the directory.
   branch session file, leaving the original file untouched.
 - Every log line is a v2 event (`v`, `seq`, `kind`, payload); unparseable lines are skipped by the
   tolerant reader.
+- New sessions are materialized lazily: opening writ, `/new`, or a fresh `--session` writes no
+  file until the first user/assistant message (setup/clear entries stay in memory), so entering
+  and immediately leaving produces no 0-message session file. The same rule applies when
+  resuming an empty file. This follows pi (`_hasConversation()` before `_persist`) and dsh
+  (session persistence creates a pending handle whose artifact appears on first append/flush).
 
 ```sh
-./writ                        # new session file sess-<timestamp>.jsonl
+./writ                        # new session (file appears on first message: sess-<timestamp>.jsonl)
 ./writ --resume               # resume the latest session file
 ./writ --resume <id>          # resume a named session
 ./writ --session <id>         # use a specific session id
@@ -42,7 +47,7 @@ overrides the directory.
 ```
 
 In the TUI: `/sessions` lists sessions (current marked), `/resume <id>` switches to a saved
-session and restores its transcript, `/new` creates a fresh session file, `/compact` summarizes
+session and restores its transcript, `/new` starts a fresh session (its file appears on the first message), `/compact` summarizes
 the conversation, `/clear` empties the current session.
 
 A resumed session restores its projected messages into the transcript on startup. `/clear`
