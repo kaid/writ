@@ -1,0 +1,43 @@
+namespace crimsonjs
+
+fn bench_run_src(src: str) -> str fails { Fault, JsThrow, ParseErr, LexErr } {
+    let pr = parse(src)?
+    let c = compile(pr)
+    let e = Engine.new(c, 64u64 * 1024u64 * 1024u64, 0u64)?
+    let v = Engine.run(mut e)?
+    e.eval_value(v)?
+}
+
+struct BCase { name: str, src: str }
+
+test "bench suite" {
+    provide { std.sys.Host } {
+        let cases: Vec<BCase> = [
+            BCase { name: "arith_1m", src: "(()=>{let s=0; for (let i=0;i<1000000;i++) s=(s+i)|0; return s;})()" },
+            BCase { name: "fib_24", src: "(()=>{function fib(n){return n<2?n:fib(n-1)+fib(n-2)} return fib(24);})()" },
+            BCase { name: "array_builtins_20k", src: "(()=>{let a=[]; for(let i=0;i<20000;i++) a.push(i); return a.filter(x=>x%2===0).map(x=>x*2).reduce((x,y)=>x+y,0);})()" },
+            BCase { name: "json_roundtrip", src: "(()=>{let a=[]; for(let i=0;i<1000;i++) a.push({i:i,s:'x'+i}); let out=0; for(let k=0;k<20;k++){let t=JSON.stringify(a);let b=JSON.parse(t);out+=b.length;} return out;})()" },
+            BCase { name: "property_1m", src: "(()=>{let o={x:0}; for(let i=0;i<1000000;i++){o.x=(o.x+i)|0;} return o.x;})()" },
+        ]
+        for c in cases {
+            let last: str = ""
+            let k = 0u64
+            while k < 2u64 {
+                last = bench_run_src(c.src) ?? "ERR"
+                k += 1u64
+            }
+            let iters = 0u64
+            let elapsed_ns = 0u64
+            while elapsed_ns < 500_000_000u64 {
+                let t0 = std.sys.Clock.now()
+                let r = bench_run_src(c.src) ?? "ERR"
+                let t1 = std.sys.Clock.now()
+                last = r.clone()
+                elapsed_ns += t1 - t0
+                iters += 1u64
+            }
+            let ms = (elapsed_ns.to_f64() / 1000000.0) / iters.to_f64()
+            let _ = std.sys.Stdio.write_out("crimsonjs\t${c.name}\t${ms}\t${iters}\t${last}\n")?
+        }
+    }
+}

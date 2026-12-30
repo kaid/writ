@@ -1,0 +1,110 @@
+/// Bytecode instruction set and compiled program containers for crimsonjs.
+namespace crimsonjs
+
+// ----- stack / constants -----
+pub const OP_NOP: u32 = 0u32
+pub const OP_CONST_NUM: u32 = 1u32
+pub const OP_CONST_STR: u32 = 2u32
+pub const OP_CONST_BOOL: u32 = 3u32
+pub const OP_CONST_NULL: u32 = 4u32
+pub const OP_CONST_UNDEF: u32 = 5u32
+pub const OP_THIS: u32 = 6u32
+
+// ----- environments -----
+pub const OP_LOAD_LOCAL: u32 = 10u32
+pub const OP_STORE_LOCAL: u32 = 11u32
+pub const OP_LOAD_GLOBAL: u32 = 12u32
+pub const OP_STORE_GLOBAL: u32 = 13u32
+pub const OP_LOAD_ARG: u32 = 14u32
+pub const OP_ARG_REST: u32 = 15u32
+pub const OP_MAKE_CLOSURE: u32 = 16u32
+
+// ----- stack manipulation -----
+pub const OP_POP: u32 = 20u32
+pub const OP_DUP: u32 = 21u32
+pub const OP_DUP2: u32 = 22u32
+pub const OP_TEMP_SET: u32 = 23u32
+pub const OP_TEMP_GET: u32 = 24u32
+
+// ----- literals / aggregates -----
+pub const OP_NEW_ARRAY: u32 = 30u32
+pub const OP_NEW_OBJECT: u32 = 31u32
+pub const OP_ARRAY_PUSH: u32 = 32u32
+pub const OP_ARRAY_SPREAD: u32 = 33u32
+pub const OP_OBJECT_SET: u32 = 34u32
+pub const OP_OBJECT_SPREAD: u32 = 35u32
+pub const OP_CLONE_OBJ: u32 = 36u32
+pub const OP_DELETE_PROP: u32 = 37u32
+pub const OP_REST_FROM: u32 = 38u32
+
+// ----- properties -----
+pub const OP_GET_PROP: u32 = 40u32
+pub const OP_SET_PROP: u32 = 41u32
+pub const OP_GET_ELEM: u32 = 42u32
+pub const OP_SET_ELEM: u32 = 43u32
+pub const OP_TYPEOF: u32 = 44u32
+pub const OP_DELETE_ELEM: u32 = 45u32
+
+// ----- operators -----
+pub const OP_UNARY: u32 = 50u32
+pub const OP_BINARY: u32 = 51u32
+
+// ----- control flow -----
+pub const OP_JUMP: u32 = 60u32
+pub const OP_JIF_FALSE: u32 = 61u32
+pub const OP_JIF_TRUE: u32 = 62u32
+pub const OP_JIF_NULLISH: u32 = 63u32
+pub const OP_JIF_UNDEF: u32 = 64u32
+pub const OP_JIF_NOT_UNDEF: u32 = 65u32
+
+// ----- calls / returns -----
+pub const OP_CALL: u32 = 70u32
+pub const OP_CALL_SPREAD: u32 = 71u32
+pub const OP_NEW: u32 = 72u32
+pub const OP_NEW_SPREAD: u32 = 73u32
+pub const OP_RETURN: u32 = 74u32
+pub const OP_AWAIT: u32 = 75u32
+
+// ----- exceptions -----
+pub const OP_THROW: u32 = 80u32
+pub const OP_TRY_PUSH: u32 = 81u32
+pub const OP_TRY_POP: u32 = 82u32
+
+// ----- iteration -----
+pub const OP_ITER_INIT: u32 = 90u32
+pub const OP_ITER_NEXT: u32 = 91u32
+pub const OP_ITER_ASYNC_FETCH: u32 = 92u32
+pub const OP_ITER_ASYNC_RESULT: u32 = 93u32
+
+@derive(Copy, Show, Eq)
+pub struct Instr {
+    pub op: u32 = 0u32,
+    pub a: u32 = 0u32,
+    pub b: u32 = 0u32,
+    pub c: u32 = 0u32,
+    pub d: u32 = 0u32,
+    pub num: f64 = 0.0,
+}
+
+pub fn I0(op: u32) -> Instr { Instr { op: op } }
+pub fn IA(op: u32, a: u32) -> Instr { Instr { op: op, a: a } }
+pub fn IAB(op: u32, a: u32, b: u32) -> Instr { Instr { op: op, a: a, b: b } }
+pub fn IABC(op: u32, a: u32, b: u32, c: u32) -> Instr { Instr { op: op, a: a, b: b, c: c } }
+pub fn IABCD(op: u32, a: u32, b: u32, c: u32, d: u32) -> Instr {
+    Instr { op: op, a: a, b: b, c: c, d: d }
+}
+pub fn INum(num: f64) -> Instr { Instr { op: OP_CONST_NUM, num: num } }
+
+pub struct FuncProto {
+    pub code: Vec<Instr> = Vec.new<Instr>(),
+    pub slots: u32 = 0u32,
+    pub temps: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub name: str = "",
+}
+
+pub struct Compiled {
+    pub protos: Vec<FuncProto>,
+    pub root: u32 = 0u32,
+    pub strings: Vec<str>,
+}

@@ -1,0 +1,393 @@
+/// Lexer for the crimsonjs JavaScript subset.
+namespace crimsonjs
+
+pub const TK_EOF: u32 = 0u32
+pub const TK_NUM: u32 = 1u32
+pub const TK_STR: u32 = 2u32
+pub const TK_IDENT: u32 = 3u32
+pub const TK_PUNCT: u32 = 4u32
+
+@derive(Copy, Show, Eq)
+pub struct Tok {
+    pub kind: u32 = 0u32,
+    /// TK_IDENT/TK_PUNCT: source byte range; TK_STR: pool byte range; TK_NUM: unused.
+    pub a: u32 = 0u32,
+    pub b: u32 = 0u32,
+    pub num: f64 = 0.0,
+    /// A line terminator preceded this token (for ASI).
+    pub nl: bool = false,
+}
+
+pub struct Lexed {
+    pub toks: Vec<Tok>,
+    pub pool: Vec<u8>,
+}
+
+@derive(Copy, Show, Eq)
+pub enum LexErr {
+    BadChar,
+    BadString,
+    BadNumber,
+    UnterminatedComment,
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10i32 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80u8
+}
+
+fn is_ident_part(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+fn at(b: [u8], i: u64, lit: str) -> bool {
+    let ln: u64 = lit.len()
+    if i + ln > b.len() {
+        return false
+    }
+    let k = 0u64
+    while k < ln {
+        if b[i + k] != lit.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Length in bytes of the punctuator starting at `i`, preferring the longest match.
+fn punct_len(b: [u8], i: u64) -> u32 {
+    if at(b, i, ">>>=") { return 4u32 }
+    if at(b, i, "===") || at(b, i, "!==") {
+        return 3u32
+    }
+    if at(b, i, ">>>") || at(b, i, "...") {
+        return 3u32
+    }
+    if at(b, i, "**=") || at(b, i, "<<=") || at(b, i, ">>=") || at(b, i, "&&=") || at(b, i, "||=") || at(b, i, "??=") {
+        return 3u32
+    }
+    if at(b, i, "==") || at(b, i, "!=") || at(b, i, "<=") || at(b, i, ">=")
+        || at(b, i, "&&") || at(b, i, "||") || at(b, i, "??") || at(b, i, "**")
+        || at(b, i, "++") || at(b, i, "--") || at(b, i, "+=") || at(b, i, "-=")
+        || at(b, i, "*=") || at(b, i, "/=") || at(b, i, "%=") || at(b, i, "=>")
+        || at(b, i, "?.") || at(b, i, "<<") || at(b, i, ">>") || at(b, i, "&=")
+        || at(b, i, "|=") || at(b, i, "^=") {
+        return 2u32
+    }
+    let c: u8 = b[i]
+    if c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' || c == ';'
+        || c == ',' || c == '.' || c == ':' || c == '?' || c == '~' || c == '+'
+        || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '>'
+        || c == '=' || c == '!' || c == '&' || c == '|' || c == '^' || c == '`' {
+        return 1u32
+    }
+    0u32
+}
+
+fn push_utf8(mut pool: Vec<u8>, cp: u32) -> () {
+    if cp < 0x80u32 {
+        pool.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        pool.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        pool.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        pool.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        pool.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        pool.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        pool.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        pool.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        pool.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        pool.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Lexes `src` into tokens; string literal contents are decoded into `pool`.
+pub fn lex(src: str) -> Lexed fails { LexErr } {
+    let sv: Vec<u8> = std.bytes.of_str(src)
+    let b: [u8] = sv.view_of()
+    let n: u64 = b.len()
+    let toks: Vec<Tok> = Vec.with_capacity<Tok>(n / 2u64 + 8u64)
+    let pool: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let i = 0u64
+    let nl: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if c == '\n' {
+            nl = true
+            i += 1u64
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == 0x0Cu8 {
+            i += 1u64
+            continue
+        }
+        // comments
+        if c == '/' && i + 1u64 < n && b[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && b[i] != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
+            i += 2u64
+            let closed: bool = false
+            while i + 1u64 < n {
+                if b[i] == '*' && b[i + 1u64] == '/' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                if b[i] == '\n' {
+                    nl = true
+                }
+                i += 1u64
+            }
+            if !closed {
+                fail .UnterminatedComment
+            }
+            continue
+        }
+        // identifier
+        if is_ident_start(c) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_part(b[i]) {
+                i += 1u64
+            }
+            toks.push(Tok { kind: TK_IDENT, a: start.to_u32(), b: i.to_u32(), nl: nl })
+            nl = false
+            continue
+        }
+        // number (also handles `.5`)
+        if is_digit(c) || (c == '.' && i + 1u64 < n && is_digit(b[i + 1u64])) {
+            let start = i
+            let val: f64 = 0.0
+            if c == '0' && i + 1u64 < n && (b[i + 1u64] == 'x' || b[i + 1u64] == 'X') {
+                i += 2u64
+                let got: bool = false
+                while i < n {
+                    if b[i] == '_' {
+                        i += 1u64
+                        continue
+                    }
+                    let hv: i32 = hex_val(b[i])
+                    if hv < 0i32 {
+                        break
+                    }
+                    val = val * 16.0 + hv.to_f64()
+                    got = true
+                    i += 1u64
+                }
+                if !got {
+                    fail .BadNumber
+                }
+            } else if c == '0' && i + 1u64 < n && (b[i + 1u64] == 'b' || b[i + 1u64] == 'B' || b[i + 1u64] == 'o' || b[i + 1u64] == 'O') {
+                let base: f64 = if b[i + 1u64] == 'b' || b[i + 1u64] == 'B' { 2.0 } else { 8.0 }
+                i += 2u64
+                let got: bool = false
+                while i < n {
+                    if b[i] == '_' {
+                        i += 1u64
+                        continue
+                    }
+                    if !is_digit(b[i]) {
+                        break
+                    }
+                    let dv: f64 = (b[i] - '0').to_f64()
+                    if dv >= base {
+                        break
+                    }
+                    val = val * base + dv
+                    got = true
+                    i += 1u64
+                }
+                if !got {
+                    fail .BadNumber
+                }
+            } else {
+                while i < n && (is_digit(b[i]) || b[i] == '_') {
+                    if b[i] != '_' {
+                        val = val * 10.0 + (b[i] - '0').to_f64()
+                    }
+                    i += 1u64
+                }
+                if i < n && b[i] == '.' {
+                    i += 1u64
+                    let frac: f64 = 0.1
+                    while i < n && (is_digit(b[i]) || b[i] == '_') {
+                        if b[i] != '_' {
+                            val += (b[i] - '0').to_f64() * frac
+                            frac *= 0.1
+                        }
+                        i += 1u64
+                    }
+                }
+                if i < n && (b[i] == 'e' || b[i] == 'E') {
+                    let j = i + 1u64
+                    let neg: bool = false
+                    if j < n && (b[j] == '+' || b[j] == '-') {
+                        neg = b[j] == '-'
+                        j += 1u64
+                    }
+                    if j < n && is_digit(b[j]) {
+                        let exp = 0u64
+                        while j < n && is_digit(b[j]) {
+                            exp = exp * 10u64 + (b[j] - '0').to_u64()
+                            j += 1u64
+                        }
+                        let e = 0u64
+                        while e < exp && e < 400u64 {
+                            if neg {
+                                val /= 10.0
+                            } else {
+                                val *= 10.0
+                            }
+                            e += 1u64
+                        }
+                        i = j
+                    }
+                }
+            }
+            let _ = start
+            toks.push(Tok { kind: TK_NUM, num: val, nl: nl })
+            nl = false
+            continue
+        }
+        // string literal
+        if c == '"' || c == '\'' {
+            let quote: u8 = c
+            i += 1u64
+            let pstart: u64 = pool.len()
+            let closed: bool = false
+            while i < n {
+                let ch: u8 = b[i]
+                if ch == quote {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                if ch == '\n' {
+                    fail .BadString
+                }
+                if ch == '\\' {
+                    i += 1u64
+                    if i >= n {
+                        fail .BadString
+                    }
+                    let e: u8 = b[i]
+                    i += 1u64
+                    if e == 'n' {
+                        pool.push('\n')
+                    } else if e == 't' {
+                        pool.push('\t')
+                    } else if e == 'r' {
+                        pool.push('\r')
+                    } else if e == 'b' {
+                        pool.push(0x08u8)
+                    } else if e == 'f' {
+                        pool.push(0x0Cu8)
+                    } else if e == 'v' {
+                        pool.push(0x0Bu8)
+                    } else if e == '0' {
+                        pool.push(0x00u8)
+                    } else if e == 'x' {
+                        if i + 1u64 >= n {
+                            fail .BadString
+                        }
+                        let h1: i32 = hex_val(b[i])
+                        let h2: i32 = hex_val(b[i + 1u64])
+                        if h1 < 0i32 || h2 < 0i32 {
+                            fail .BadString
+                        }
+                        pool.push((h1 * 16i32 + h2).to_u8())
+                        i += 2u64
+                    } else if e == 'u' {
+                        if i < n && b[i] == '{' {
+                            i += 1u64
+                            let cp = 0u32
+                            let got: bool = false
+                            while i < n && b[i] != '}' {
+                                let hv: i32 = hex_val(b[i])
+                                if hv < 0i32 {
+                                    fail .BadString
+                                }
+                                cp = cp * 16u32 + hv.to_u32()
+                                got = true
+                                i += 1u64
+                            }
+                            if !got || i >= n {
+                                fail .BadString
+                            }
+                            i += 1u64
+                            push_utf8(mut pool, cp)
+                        } else {
+                            if i + 3u64 >= n {
+                                fail .BadString
+                            }
+                            let cp = 0u32
+                            let k = 0u64
+                            while k < 4u64 {
+                                let hv: i32 = hex_val(b[i + k])
+                                if hv < 0i32 {
+                                    fail .BadString
+                                }
+                                cp = cp * 16u32 + hv.to_u32()
+                                k += 1u64
+                            }
+                            i += 4u64
+                            push_utf8(mut pool, cp)
+                        }
+                    } else if e == '\n' {
+                        // line continuation
+                    } else {
+                        // \\ \' \" \` and any unknown escape: the char itself
+                        pool.push(e)
+                    }
+                    continue
+                }
+                pool.push(ch)
+                i += 1u64
+            }
+            if !closed {
+                fail .BadString
+            }
+            let plen: u64 = pool.len() - pstart
+            toks.push(Tok { kind: TK_STR, a: pstart.to_u32(), b: plen.to_u32(), nl: nl })
+            nl = false
+            continue
+        }
+        // punctuator
+        let pl: u32 = punct_len(b, i)
+        if pl == 0u32 {
+            fail .BadChar
+        }
+        let start = i
+        i += pl.to_u64()
+        toks.push(Tok { kind: TK_PUNCT, a: start.to_u32(), b: i.to_u32(), nl: nl })
+        nl = false
+    }
+    toks.push(Tok { kind: TK_EOF, nl: nl })
+    Lexed { toks: toks, pool: pool }
+}
+
+/// Source text covered by an identifier/punctuator token.
+pub fn tok_text(src: [u8], t: Tok) -> str {
+    std.text.from_utf8_slice(src[t.a.to_u64()..t.b.to_u64()]) ?? ""
+}
+
+pub fn pool_text(pool: [u8], a: u32, b: u32) -> str {
+    std.text.from_utf8_slice(pool[a.to_u64()..(a.to_u64() + b.to_u64())]) ?? ""
+}

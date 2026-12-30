@@ -1,0 +1,1141 @@
+/// Recursive-descent + precedence-climbing parser for the crimsonjs subset.
+namespace crimsonjs
+
+@derive(Copy, Show, Eq)
+pub enum ParseErr {
+    Token,
+    Eof,
+}
+
+pub struct Parser {
+    pub src: Vec<u8>,
+    pub pool: Vec<u8>,
+    pub toks: Vec<Tok>,
+    pub pos: u64 = 0u64,
+    pub nodes: Vec<Node>,
+    pub no_in: bool = false,
+}
+
+/// Result of a successful parse: AST arena plus the literal text pools it indexes into.
+pub struct Parsed {
+    pub prog: Program,
+    pub src: Vec<u8>,
+    pub pool: Vec<u8>,
+}
+
+pub fn parse(src: str) -> Parsed fails { ParseErr, LexErr } {
+    let lx = lex(src)?
+    let Lexed { toks, pool } = lx
+    let sb: Vec<u8> = std.bytes.of_str(src)
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(128u64)
+    nodes.push(Node { kind: NK_NIL })
+    let p = Parser { src: sb, pool: pool, toks: toks, pos: 0u64, nodes: nodes, no_in: false }
+    let stmts: Vec<u32> = []
+    while p.p_cur().kind != TK_EOF {
+        let s = p.parse_stmt()?
+        stmts.push(s)
+    }
+    let list = p.p_list(stmts)
+    let root = p.p_add(Node { kind: NK_PROGRAM, a: list })
+    Parsed { prog: Program { nodes: p.nodes, root: root }, src: p.src, pool: p.pool }
+}
+
+pub fn Parser.p_add(mut p: Parser, n: Node) -> u32 {
+    p.nodes.push(n)
+    (p.nodes.len() - 1u64).to_u32()
+}
+
+pub fn Parser.p_node(p: Parser, id: u32) -> Node {
+    if id.to_u64() >= p.nodes.len() {
+        return Node { kind: NK_NIL }
+    }
+    p.nodes[id.to_u64()]
+}
+
+pub fn Parser.p_list(mut p: Parser, items: Vec<u32>) -> u32 {
+    let head: u32 = 0u32
+    let i: u64 = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        let it: u32 = items[i]
+        head = p.p_add(Node { kind: NK_LIST, a: it, b: head })
+    }
+    head
+}
+
+pub fn Parser.p_cur(p: Parser) -> Tok {
+    p.toks[p.pos]
+}
+
+pub fn Parser.p_next(p: Parser) -> Tok {
+    if p.pos + 1u64 >= p.toks.len() {
+        return p.toks[p.toks.len() - 1u64]
+    }
+    p.toks[p.pos + 1u64]
+}
+
+fn Parser.p_eq(p: Parser, t: Tok, s: str) -> bool {
+    let ln: u64 = t.b.to_u64() - t.a.to_u64()
+    if ln != s.len() {
+        return false
+    }
+    let all: [u8] = p.src.view_of()
+    let k = 0u64
+    while k < ln {
+        if all[t.a.to_u64() + k] != s.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+fn Parser.tok_is_p(p: Parser, t: Tok, s: str) -> bool {
+    t.kind == TK_PUNCT && p.p_eq(t, s)
+}
+
+fn Parser.tok_is_w(p: Parser, t: Tok, s: str) -> bool {
+    t.kind == TK_IDENT && p.p_eq(t, s)
+}
+
+pub fn Parser.p_is_p(p: Parser, s: str) -> bool {
+    p.tok_is_p(p.p_cur(), s)
+}
+
+pub fn Parser.p_is_w(p: Parser, s: str) -> bool {
+    p.tok_is_w(p.p_cur(), s)
+}
+
+fn Parser.advance(mut p: Parser) {
+    if p.p_cur().kind != TK_EOF {
+        p.pos += 1u64
+    }
+}
+
+fn Parser.eat_p(mut p: Parser, s: str) -> bool {
+    if p.p_is_p(s) {
+        p.advance()
+        return true
+    }
+    false
+}
+
+fn Parser.eat_w(mut p: Parser, s: str) -> bool {
+    if p.p_is_w(s) {
+        p.advance()
+        return true
+    }
+    false
+}
+
+fn Parser.expect_p(mut p: Parser, s: str) -> () fails { ParseErr } {
+    if !p.eat_p(s) {
+        fail .Token
+    }
+}
+
+fn Parser.expect_ident(mut p: Parser) -> Tok fails { ParseErr } {
+    let t = p.p_cur()
+    if t.kind != TK_IDENT {
+        fail .Token
+    }
+    p.advance()
+    t
+}
+
+fn Parser.semi(mut p: Parser) -> () fails { ParseErr } {
+    if p.eat_p(";") {
+        return
+    }
+    let t = p.p_cur()
+    if t.kind == TK_EOF || t.nl {
+        return
+    }
+    if p.p_is_p("}") {
+        return
+    }
+    fail .Token
+}
+
+fn Parser.bin_op(p: Parser, no_in: bool) -> u32 {
+    let t = p.p_cur()
+    if t.kind == TK_PUNCT {
+        if p.p_eq(t, "**") { return 100u32 + B_POW }
+        if p.p_eq(t, "*") { return 100u32 + B_MUL }
+        if p.p_eq(t, "/") { return 100u32 + B_DIV }
+        if p.p_eq(t, "%") { return 100u32 + B_MOD }
+        if p.p_eq(t, "+") { return 100u32 + B_ADD }
+        if p.p_eq(t, "-") { return 100u32 + B_SUB }
+        if p.p_eq(t, "<<") { return 100u32 + B_SHL }
+        if p.p_eq(t, ">>") { return 100u32 + B_SHR }
+        if p.p_eq(t, ">>>") { return 100u32 + B_USHR }
+        if p.p_eq(t, "<") { return 100u32 + B_LT }
+        if p.p_eq(t, ">") { return 100u32 + B_GT }
+        if p.p_eq(t, "<=") { return 100u32 + B_LE }
+        if p.p_eq(t, ">=") { return 100u32 + B_GE }
+        if p.p_eq(t, "==") { return 100u32 + B_EQ }
+        if p.p_eq(t, "!=") { return 100u32 + B_NE }
+        if p.p_eq(t, "===") { return 100u32 + B_SEQ }
+        if p.p_eq(t, "!==") { return 100u32 + B_SNE }
+        if p.p_eq(t, "&") { return 100u32 + B_BAND }
+        if p.p_eq(t, "|") { return 100u32 + B_BOR }
+        if p.p_eq(t, "^") { return 100u32 + B_BXOR }
+        if p.p_eq(t, "&&") { return 100u32 + 60u32 }
+        if p.p_eq(t, "||") { return 100u32 + 61u32 }
+        if p.p_eq(t, "??") { return 100u32 + 62u32 }
+        return 0u32
+    }
+    if t.kind == TK_IDENT {
+        if !no_in && p.p_eq(t, "in") { return 100u32 + B_IN }
+        if p.p_eq(t, "instanceof") { return 100u32 + B_INSTANCEOF }
+    }
+    0u32
+}
+
+fn op_prec(code: u32) -> u32 {
+    if code == 60u32 || code == 61u32 || code == 62u32 {
+        return 1u32
+    }
+    if code == B_POW { return 12u32 }
+    if code == B_MUL || code == B_DIV || code == B_MOD { return 11u32 }
+    if code == B_ADD || code == B_SUB { return 10u32 }
+    if code == B_SHL || code == B_SHR || code == B_USHR { return 9u32 }
+    if code == B_LT || code == B_GT || code == B_LE || code == B_GE || code == B_IN || code == B_INSTANCEOF { return 8u32 }
+    if code == B_EQ || code == B_NE || code == B_SEQ || code == B_SNE { return 7u32 }
+    if code == B_BAND { return 6u32 }
+    if code == B_BXOR { return 5u32 }
+    if code == B_BOR { return 4u32 }
+    return 0u32
+}
+
+fn Parser.assign_op(p: Parser) -> u32 {
+    let t = p.p_cur()
+    if t.kind != TK_PUNCT {
+        return 255u32
+    }
+    if p.p_eq(t, "=") { return A_SET }
+    if p.p_eq(t, "+=") { return A_ADD }
+    if p.p_eq(t, "-=") { return A_SUB }
+    if p.p_eq(t, "*=") { return A_MUL }
+    if p.p_eq(t, "/=") { return A_DIV }
+    if p.p_eq(t, "%=") { return A_MOD }
+    if p.p_eq(t, "**=") { return A_POW }
+    if p.p_eq(t, "&=") { return A_BAND }
+    if p.p_eq(t, "|=") { return A_BOR }
+    if p.p_eq(t, "^=") { return A_BXOR }
+    if p.p_eq(t, "<<=") { return A_SHL }
+    if p.p_eq(t, ">>=") { return A_SHR }
+    if p.p_eq(t, ">>>=") { return A_USHR }
+    if p.p_eq(t, "&&=") { return A_AND }
+    if p.p_eq(t, "||=") { return A_OR }
+    if p.p_eq(t, "??=") { return A_NULLISH }
+    255u32
+}
+
+// ----- statements -----
+
+fn Parser.parse_stmt(mut p: Parser) -> u32 fails { ParseErr } {
+    let t = p.p_cur()
+    if t.kind == TK_PUNCT && p.p_eq(t, "{") {
+        return p.parse_block()?
+    }
+    if t.kind == TK_PUNCT && p.p_eq(t, ";") {
+        p.advance()
+        return p.p_add(Node { kind: NK_EMPTY })
+    }
+    if t.kind == TK_IDENT {
+        if p.p_eq(t, "let") || p.p_eq(t, "const") || p.p_eq(t, "var") {
+            return p.parse_decl(true)?
+        }
+        if p.p_eq(t, "function") {
+            return p.parse_func_decl(false)?
+        }
+        if p.p_eq(t, "async") {
+            let n = p.p_next()
+            if p.tok_is_w(n, "function") {
+                p.advance()
+                return p.parse_func_decl(true)?
+            }
+        }
+        if p.p_eq(t, "if") { return p.parse_if()? }
+        if p.p_eq(t, "while") { return p.parse_while()? }
+        if p.p_eq(t, "do") { return p.parse_do()? }
+        if p.p_eq(t, "for") { return p.parse_for()? }
+        if p.p_eq(t, "return") { return p.parse_return()? }
+        if p.p_eq(t, "break") || p.p_eq(t, "continue") {
+            let is_break: bool = p.p_eq(t, "break")
+            p.advance()
+            let la: u32 = 0u32
+            let lb: u32 = 0u32
+            let n = p.p_cur()
+            if n.kind == TK_IDENT && !n.nl {
+                let nm = p.expect_ident()?
+                la = nm.a
+                lb = nm.b
+            }
+            p.semi()?
+            if is_break {
+                return p.p_add(Node { kind: NK_BREAK, a: la, b: lb })
+            }
+            return p.p_add(Node { kind: NK_CONTINUE, a: la, b: lb })
+        }
+        if p.p_eq(t, "throw") { return p.parse_throw()? }
+        if p.p_eq(t, "try") { return p.parse_try()? }
+        if p.p_eq(t, "switch") { return p.parse_switch()? }
+        if p.p_eq(t, "class") || p.p_eq(t, "with") {
+            fail .Token
+        }
+        let nxt = p.p_next()
+        if p.tok_is_p(nxt, ":") {
+            let nm = p.expect_ident()?
+            p.expect_p(":")?
+            let body = p.parse_stmt()?
+            return p.p_add(Node { kind: NK_LABEL, a: nm.a, b: nm.b, c: body })
+        }
+    }
+    let e = p.parse_expr()?
+    p.semi()?
+    p.p_add(Node { kind: NK_EXPRSTMT, a: e })
+}
+
+fn Parser.parse_switch(mut p: Parser) -> u32 fails { ParseErr } {
+    p.advance()
+    p.expect_p("(")?
+    let disc = p.parse_expr()?
+    p.expect_p(")")?
+    p.expect_p("{")?
+    let cases: Vec<u32> = []
+    while !p.p_is_p("}") {
+        let is_def: u32 = 0u32
+        let ctest: u32 = 0u32
+        if p.eat_w("case") {
+            ctest = p.parse_expr()?
+            p.expect_p(":")?
+        } else if p.eat_w("default") {
+            is_def = 1u32
+            p.expect_p(":")?
+        } else {
+            fail .Token
+        }
+        let stmts: Vec<u32> = []
+        while !p.p_is_p("}") && !p.p_is_w("case") && !p.p_is_w("default") {
+            if p.p_cur().kind == TK_EOF {
+                fail .Eof
+            }
+            stmts.push(p.parse_stmt()?)
+        }
+        let list = p.p_list(stmts)
+        cases.push(p.p_add(Node { kind: NK_CASE, a: ctest, b: list, c: is_def }))
+    }
+    p.advance()
+    let cl = p.p_list(cases)
+    p.p_add(Node { kind: NK_SWITCH, a: disc, b: cl })
+}
+
+fn Parser.parse_block(mut p: Parser) -> u32 fails { ParseErr } {
+    p.expect_p("{")?
+    let items: Vec<u32> = []
+    while !p.p_is_p("}") {
+        if p.p_cur().kind == TK_EOF {
+            fail .Eof
+        }
+        let s = p.parse_stmt()?
+        items.push(s)
+    }
+    p.advance()
+    let list = p.p_list(items)
+    p.p_add(Node { kind: NK_BLOCK, a: list })
+}
+
+fn Parser.parse_decl(mut p: Parser, need_semi: bool) -> u32 fails { ParseErr } {
+    let t = p.p_cur()
+    let kind: u32 = if p.p_eq(t, "let") { DECL_LET } else if p.p_eq(t, "const") { DECL_CONST } else { DECL_VAR }
+    p.advance()
+    let items: Vec<u32> = []
+    loop {
+        let pat = p.parse_pattern()?
+        let init: u32 = 0u32
+        if p.eat_p("=") {
+            init = p.parse_assign()?
+        }
+        let dn = p.p_add(Node { kind: NK_DECL_NODE, a: pat, b: init })
+        items.push(dn)
+        if p.eat_p(",") {
+            continue
+        }
+        break
+    }
+    if need_semi {
+        p.semi()?
+    }
+    let list = p.p_list(items)
+    p.p_add(Node { kind: NK_DECL, a: kind, b: list })
+}
+
+fn Parser.parse_func_decl(mut p: Parser, is_async: bool) -> u32 fails { ParseErr } {
+    p.advance()
+    let name = p.expect_ident()?
+    let f = p.parse_fn_tail(if is_async { FN_ASYNC } else { 0u32 })?
+    p.p_add(Node { kind: NK_FUNCDECL, a: name.a, b: name.b, c: f })
+}
+
+fn Parser.parse_if(mut p: Parser) -> u32 fails { ParseErr } {
+    p.advance()
+    p.expect_p("(")?
+    let cond = p.parse_expr()?
+    p.expect_p(")")?
+    let then = p.parse_stmt()?
+    let els: u32 = 0u32
+    if p.eat_w("else") {
+        els = p.parse_stmt()?
+    }
+    p.p_add(Node { kind: NK_IF, a: cond, b: then, c: els })
+}
+
+fn Parser.parse_while(mut p: Parser) -> u32 fails { ParseErr } {
+    p.advance()
+    p.expect_p("(")?
+    let cond = p.parse_expr()?
+    p.expect_p(")")?
+    let body = p.parse_stmt()?
+    p.p_add(Node { kind: NK_WHILE, a: cond, b: body })
+}
+
+fn Parser.parse_do(mut p: Parser) -> u32 fails { ParseErr } {
+    p.advance()
+    let body = p.parse_stmt()?
+    if !p.eat_w("while") {
+        fail .Token
+    }
+    p.expect_p("(")?
+    let cond = p.parse_expr()?
+    p.expect_p(")")?
+    let _e = p.eat_p(";")
+    p.p_add(Node { kind: NK_DOWHILE, a: body, b: cond })
+}
+
+fn Parser.parse_return(mut p: Parser) -> u32 fails { ParseErr } {
+    p.advance()
+    let t = p.p_cur()
+    let arg: u32 = 0u32
+    if !(t.kind == TK_EOF || t.nl || p.tok_is_p(t, ";") || p.tok_is_p(t, "}")) {
+        arg = p.parse_expr()?
+    }
+    p.semi()?
+    p.p_add(Node { kind: NK_RETURN, a: arg })
+}
+
+fn Parser.parse_throw(mut p: Parser) -> u32 fails { ParseErr } {
+    p.advance()
+    let t = p.p_cur()
+    if t.nl || t.kind == TK_EOF {
+        fail .Token
+    }
+    let e = p.parse_expr()?
+    p.semi()?
+    p.p_add(Node { kind: NK_THROW, a: e })
+}
+
+fn Parser.parse_try(mut p: Parser) -> u32 fails { ParseErr } {
+    p.advance()
+    let body = p.parse_block()?
+    let pat: u32 = 0u32
+    let handler: u32 = 0u32
+    let fin: u32 = 0u32
+    if p.eat_w("catch") {
+        if p.eat_p("(") {
+            pat = p.parse_pattern()?
+            p.expect_p(")")?
+        }
+        handler = p.parse_block()?
+    }
+    if p.eat_w("finally") {
+        fin = p.parse_block()?
+    }
+    if handler == 0u32 && fin == 0u32 {
+        fail .Token
+    }
+    p.p_add(Node { kind: NK_TRY, a: body, b: pat, c: handler, d: fin })
+}
+
+fn Parser.parse_for(mut p: Parser) -> u32 fails { ParseErr } {
+    p.advance()
+    let is_await: bool = p.eat_w("await")
+    p.expect_p("(")?
+    if p.eat_p(";") {
+        if is_await {
+            fail .Token
+        }
+        return p.parse_for_classic(0u32)?
+    }
+    let t = p.p_cur()
+    if t.kind == TK_IDENT && (p.p_eq(t, "let") || p.p_eq(t, "const") || p.p_eq(t, "var")) {
+        let dk: u32 = if p.p_eq(t, "let") { DECL_LET } else if p.p_eq(t, "const") { DECL_CONST } else { DECL_VAR }
+        let decl = p.parse_decl(false)?
+        if p.p_is_w("of") || p.p_is_w("in") {
+            let dn0 = p.p_node(decl)
+            let lst = p.p_node(dn0.b)
+            let first = p.p_node(lst.a)
+            if p.p_node(lst.b).kind == NK_LIST {
+                fail .Token
+            }
+            let in_kind: u32 = if p.p_is_w("in") { FOR_IN } else { FOR_OF }
+            if is_await {
+                if in_kind != FOR_OF {
+                    fail .Token
+                }
+                in_kind = FOR_AWAIT
+            }
+            p.advance()
+            return p.parse_for_of_rest(first.a, in_kind, dk)?
+        }
+        if is_await {
+            fail .Token
+        }
+        if !p.eat_p(";") {
+            fail .Token
+        }
+        return p.parse_for_classic(decl)?
+    }
+    p.no_in = true
+    let e = p.parse_expr()?
+    p.no_in = false
+    if p.p_is_w("of") || p.p_is_w("in") {
+        let in_kind: u32 = if p.p_is_w("in") { FOR_IN } else { FOR_OF }
+        if is_await {
+            if in_kind != FOR_OF {
+                fail .Token
+            }
+            in_kind = FOR_AWAIT
+        }
+        p.advance()
+        let pat = p.expr_to_pattern(e)?
+        return p.parse_for_of_rest(pat, in_kind, 0u32)?
+    }
+    if is_await {
+        fail .Token
+    }
+    if !p.eat_p(";") {
+        fail .Token
+    }
+    let init = p.p_add(Node { kind: NK_EXPRSTMT, a: e })
+    p.parse_for_classic(init)?
+}
+
+fn Parser.parse_for_of_rest(mut p: Parser, pat: u32, kind: u32, decl_kind: u32) -> u32 fails { ParseErr } {
+    let iterable = p.parse_assign()?
+    p.expect_p(")")?
+    let body = p.parse_stmt()?
+    let d: u32 = kind + decl_kind * 16u32
+    p.p_add(Node { kind: NK_FOROF, a: pat, b: iterable, c: body, d: d })
+}
+
+fn Parser.parse_for_classic(mut p: Parser, init: u32) -> u32 fails { ParseErr } {
+    let cond: u32 = 0u32
+    if !p.p_is_p(";") {
+        cond = p.parse_expr()?
+    }
+    p.expect_p(";")?
+    let upd: u32 = 0u32
+    if !p.p_is_p(")") {
+        upd = p.parse_expr()?
+    }
+    p.expect_p(")")?
+    let body = p.parse_stmt()?
+    p.p_add(Node { kind: NK_FOR, a: init, b: cond, c: upd, d: body })
+}
+
+fn Parser.expr_to_pattern(mut p: Parser, e: u32) -> u32 fails { ParseErr } {
+    let n = p.p_node(e)
+    if n.kind == NK_IDENT {
+        return p.p_add(Node { kind: NK_PAT_IDENT, a: n.a, b: n.b })
+    }
+    fail .Token
+}
+
+// ----- patterns -----
+
+fn Parser.parse_pattern(mut p: Parser) -> u32 fails { ParseErr } {
+    let t = p.p_cur()
+    if t.kind == TK_IDENT {
+        p.advance()
+        return p.p_add(Node { kind: NK_PAT_IDENT, a: t.a, b: t.b })
+    }
+    if t.kind == TK_PUNCT && p.p_eq(t, "[") {
+        p.advance()
+        let items: Vec<u32> = []
+        while !p.p_is_p("]") {
+            if p.p_cur().kind == TK_EOF {
+                fail .Eof
+            }
+            if p.eat_p(",") {
+                items.push(p.p_add(Node { kind: NK_UNDEF }))
+                continue
+            }
+            let item: u32 = 0u32
+            if p.eat_p("...") {
+                let inner = p.parse_pattern()?
+                item = p.p_add(Node { kind: NK_PAT_REST, a: inner })
+            } else {
+                let pat = p.parse_pattern()?
+                if p.eat_p("=") {
+                    let def = p.parse_assign()?
+                    item = p.p_add(Node { kind: NK_PAT_DEFAULT, a: pat, b: def })
+                } else {
+                    item = pat
+                }
+            }
+            items.push(item)
+            if !p.eat_p(",") {
+                break
+            }
+        }
+        p.expect_p("]")?
+        let list = p.p_list(items)
+        return p.p_add(Node { kind: NK_PAT_ARRAY, a: list })
+    }
+    if t.kind == TK_PUNCT && p.p_eq(t, "{") {
+        p.advance()
+        let items: Vec<u32> = []
+        while !p.p_is_p("}") {
+            if p.p_cur().kind == TK_EOF {
+                fail .Eof
+            }
+            if p.eat_p("...") {
+                let inner = p.parse_pattern()?
+                items.push(p.p_add(Node { kind: NK_PAT_REST, a: inner }))
+                if p.eat_p(",") {
+                    continue
+                }
+                break
+            }
+            let kt = p.p_cur()
+            let is_pool: u32 = 0u32
+            let koff: u32 = 0u32
+            let klen: u32 = 0u32
+            if kt.kind == TK_IDENT {
+                is_pool = 0u32
+                koff = kt.a
+                klen = kt.b
+            } else if kt.kind == TK_STR {
+                is_pool = 1u32
+                koff = kt.a
+                klen = kt.b
+            } else {
+                fail .Token
+            }
+            p.advance()
+            let val: u32 = 0u32
+            let is_shorthand: bool = kt.kind == TK_IDENT && (p.p_is_p(",") || p.p_is_p("}") || p.p_is_p("="))
+            if is_shorthand {
+                let idp = p.p_add(Node { kind: NK_PAT_IDENT, a: koff, b: klen })
+                if p.eat_p("=") {
+                    let def = p.parse_assign()?
+                    val = p.p_add(Node { kind: NK_PAT_DEFAULT, a: idp, b: def })
+                } else {
+                    val = idp
+                }
+            } else {
+                p.expect_p(":")?
+                let pat = p.parse_pattern()?
+                if p.eat_p("=") {
+                    let def = p.parse_assign()?
+                    val = p.p_add(Node { kind: NK_PAT_DEFAULT, a: pat, b: def })
+                } else {
+                    val = pat
+                }
+            }
+            items.push(p.p_add(Node { kind: NK_PAT_PROP, a: koff, b: klen, c: val, d: is_pool }))
+            if !p.eat_p(",") {
+                break
+            }
+        }
+        p.expect_p("}")?
+        let list = p.p_list(items)
+        return p.p_add(Node { kind: NK_PAT_OBJECT, a: list })
+    }
+    fail .Token
+}
+
+// ----- functions and arrows -----
+
+fn Parser.parse_params(mut p: Parser) -> u32 fails { ParseErr } {
+    p.expect_p("(")?
+    let items: Vec<u32> = []
+    while !p.p_is_p(")") {
+        if p.p_cur().kind == TK_EOF {
+            fail .Eof
+        }
+        if p.eat_p("...") {
+            let pat = p.parse_pattern()?
+            items.push(p.p_add(Node { kind: NK_PARAM, a: pat, d: PARAM_REST }))
+            break
+        }
+        let pat = p.parse_pattern()?
+        let def: u32 = 0u32
+        if p.eat_p("=") {
+            def = p.parse_assign()?
+        }
+        items.push(p.p_add(Node { kind: NK_PARAM, a: pat, b: def }))
+        if !p.eat_p(",") {
+            break
+        }
+            }
+    p.expect_p(")")?
+    p.p_list(items)
+}
+
+fn Parser.parse_fn_tail(mut p: Parser, flags: u32) -> u32 fails { ParseErr } {
+    let params = p.parse_params()?
+    let body = p.parse_block()?
+    p.p_add(Node { kind: NK_FUNC, a: params, b: body, c: flags })
+}
+
+fn Parser.parse_arrow_tail(mut p: Parser, params: u32, is_async: bool) -> u32 fails { ParseErr } {
+    p.expect_p("=>")?
+    let body: u32 = 0u32
+    if p.p_is_p("{") {
+        body = p.parse_block()?
+    } else {
+        let e = p.parse_assign()?
+        let ret = p.p_add(Node { kind: NK_RETURN, a: e })
+        let items: Vec<u32> = []
+        items.push(ret)
+        let list = p.p_list(items)
+        body = p.p_add(Node { kind: NK_BLOCK, a: list })
+    }
+    let flags: u32 = FN_ARROW + if is_async { FN_ASYNC } else { 0u32 }
+    p.p_add(Node { kind: NK_FUNC, a: params, b: body, c: flags })
+}
+
+/// Current token is `(`: does the matching `)` get followed by `=>`?
+fn Parser.arrow_ahead(p: Parser) -> bool {
+    let i: u64 = p.pos + 1u64
+    let depth: i64 = 1i64
+    while i < p.toks.len() {
+        let t: Tok = p.toks[i]
+        if t.kind == TK_PUNCT {
+            if p.p_eq(t, "(") || p.p_eq(t, "[") || p.p_eq(t, "{") {
+                depth += 1i64
+            } else if p.p_eq(t, ")") || p.p_eq(t, "]") || p.p_eq(t, "}") {
+                depth -= 1i64
+                if depth == 0i64 {
+                    if i + 1u64 >= p.toks.len() {
+                        return false
+                    }
+                    return p.tok_is_p(p.toks[i + 1u64], "=>")
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ----- expressions -----
+
+fn Parser.parse_expr(mut p: Parser) -> u32 fails { ParseErr } {
+    let first = p.parse_assign()?
+    if !p.p_is_p(",") {
+        return first
+    }
+    let items: Vec<u32> = []
+    items.push(first)
+    while p.eat_p(",") {
+        let e = p.parse_assign()?
+        items.push(e)
+    }
+    let list = p.p_list(items)
+    p.p_add(Node { kind: NK_SEQ, a: list })
+}
+
+fn Parser.parse_assign(mut p: Parser) -> u32 fails { ParseErr } {
+    let left = p.parse_cond()?
+    let aop = p.assign_op()
+    if aop != 255u32 {
+        p.advance()
+        let val = p.parse_assign()?
+        return p.p_add(Node { kind: NK_ASSIGN, a: aop, b: left, c: val })
+    }
+    left
+}
+
+fn Parser.parse_cond(mut p: Parser) -> u32 fails { ParseErr } {
+    let cond = p.parse_bin(1u32)?
+    if !p.eat_p("?") {
+        return cond
+    }
+    let then = p.parse_assign()?
+    p.expect_p(":")?
+    let els = p.parse_assign()?
+    p.p_add(Node { kind: NK_COND, a: cond, b: then, c: els })
+}
+
+fn Parser.parse_bin(mut p: Parser, min_prec: u32) -> u32 fails { ParseErr } {
+    let left = p.parse_unary()?
+    loop {
+        let raw = p.bin_op(p.no_in)
+        if raw == 0u32 {
+            break
+        }
+        let code = raw - 100u32
+        let prec = op_prec(code)
+        if prec < min_prec {
+            break
+        }
+        p.advance()
+        let next_min: u32 = if code == B_POW { prec } else { prec + 1u32 }
+        let right = p.parse_bin(next_min)?
+        if code == 60u32 {
+            left = p.p_add(Node { kind: NK_LOGICAL, a: L_AND, b: left, c: right })
+        } else if code == 61u32 {
+            left = p.p_add(Node { kind: NK_LOGICAL, a: L_OR, b: left, c: right })
+        } else if code == 62u32 {
+            left = p.p_add(Node { kind: NK_LOGICAL, a: L_NULLISH, b: left, c: right })
+        } else {
+            left = p.p_add(Node { kind: NK_BINARY, a: code, b: left, c: right })
+        }
+    }
+    left
+}
+
+fn Parser.parse_unary(mut p: Parser) -> u32 fails { ParseErr } {
+    let t = p.p_cur()
+    if t.kind == TK_PUNCT {
+        if p.p_eq(t, "!") {
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_UNARY, a: U_NOT, b: e })
+        }
+        if p.p_eq(t, "-") {
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_UNARY, a: U_NEG, b: e })
+        }
+        if p.p_eq(t, "+") {
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_UNARY, a: U_POS, b: e })
+        }
+        if p.p_eq(t, "~") {
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_UNARY, a: U_BNOT, b: e })
+        }
+        if p.p_eq(t, "++") || p.p_eq(t, "--") {
+            let op: u32 = if p.p_eq(t, "++") { 0u32 } else { 1u32 }
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_UPDATE, a: op, b: e, c: 1u32 })
+        }
+    }
+    if t.kind == TK_IDENT {
+        if p.p_eq(t, "typeof") {
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_UNARY, a: U_TYPEOF, b: e })
+        }
+        if p.p_eq(t, "void") {
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_UNARY, a: U_VOID, b: e })
+        }
+        if p.p_eq(t, "await") {
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_AWAIT, a: e })
+        }
+        if p.p_eq(t, "delete") {
+            p.advance()
+            let e = p.parse_unary()?
+            return p.p_add(Node { kind: NK_UNARY, a: U_VOID, b: e })
+        }
+        if p.p_eq(t, "new") {
+            p.advance()
+            let callee = p.parse_postfix(false)?
+            let args: u32 = if p.p_is_p("(") { p.parse_args()? } else { 0u32 }
+            let n = p.p_add(Node { kind: NK_NEW, a: callee, b: args })
+            return p.postfix_tail(n, true)?
+        }
+    }
+    p.parse_postfix(true)?
+}
+
+fn Parser.parse_postfix(mut p: Parser, allow_call: bool) -> u32 fails { ParseErr } {
+    let base = p.parse_primary()?
+    p.postfix_tail(base, allow_call)?
+}
+
+fn Parser.postfix_tail(mut p: Parser, base: u32, allow_call: bool) -> u32 fails { ParseErr } {
+    let e = base
+    loop {
+        let t = p.p_cur()
+        if t.kind != TK_PUNCT {
+            break
+        }
+        if p.p_eq(t, ".") {
+            p.advance()
+            let name = p.expect_prop_name()?
+            e = p.p_add(Node { kind: NK_MEMBER, a: e, b: name.a, c: name.b })
+            continue
+        }
+        if p.p_eq(t, "?.") {
+            p.advance()
+            if p.p_is_p("(") {
+                if !allow_call {
+                    break
+                }
+                let args = p.parse_args()?
+                e = p.p_add(Node { kind: NK_CALL, a: e, b: args, c: OPTIONAL })
+                continue
+            }
+            if p.eat_p("[") {
+                let idx = p.parse_expr()?
+                p.expect_p("]")?
+                e = p.p_add(Node { kind: NK_INDEX, a: e, b: idx, c: OPTIONAL })
+                continue
+            }
+            let name = p.expect_prop_name()?
+            e = p.p_add(Node { kind: NK_MEMBER, a: e, b: name.a, c: name.b, d: OPTIONAL })
+            continue
+        }
+        if p.p_eq(t, "[") {
+            p.advance()
+            let idx = p.parse_expr()?
+            p.expect_p("]")?
+            e = p.p_add(Node { kind: NK_INDEX, a: e, b: idx })
+            continue
+        }
+        if p.p_eq(t, "(") && allow_call {
+            let args = p.parse_args()?
+            e = p.p_add(Node { kind: NK_CALL, a: e, b: args })
+            continue
+        }
+        if !t.nl && (p.p_eq(t, "++") || p.p_eq(t, "--")) {
+            let op: u32 = if p.p_eq(t, "++") { 0u32 } else { 1u32 }
+            p.advance()
+            e = p.p_add(Node { kind: NK_UPDATE, a: op, b: e, c: 0u32 })
+            continue
+        }
+        break
+    }
+    e
+}
+
+fn Parser.expect_prop_name(mut p: Parser) -> Tok fails { ParseErr } {
+    let t = p.p_cur()
+    if t.kind != TK_IDENT {
+        fail .Token
+    }
+    p.advance()
+    t
+}
+
+fn Parser.parse_args(mut p: Parser) -> u32 fails { ParseErr } {
+    p.expect_p("(")?
+    let items: Vec<u32> = []
+    while !p.p_is_p(")") {
+        if p.p_cur().kind == TK_EOF {
+            fail .Eof
+        }
+        if p.eat_p("...") {
+            let e = p.parse_assign()?
+            items.push(p.p_add(Node { kind: NK_SPREAD, a: e }))
+        } else {
+            let e = p.parse_assign()?
+            items.push(e)
+        }
+        if !p.eat_p(",") {
+            break
+        }
+    }
+    p.expect_p(")")?
+    p.p_list(items)
+}
+
+fn Parser.parse_primary(mut p: Parser) -> u32 fails { ParseErr } {
+    let t = p.p_cur()
+    if t.kind == TK_NUM {
+        p.advance()
+        return p.p_add(Node { kind: NK_NUM, num: t.num })
+    }
+    if t.kind == TK_STR {
+        p.advance()
+        return p.p_add(Node { kind: NK_STR, a: t.a, b: t.b })
+    }
+    if t.kind == TK_IDENT {
+        if p.p_eq(t, "true") {
+            p.advance()
+            return p.p_add(Node { kind: NK_BOOL, a: 1u32 })
+        }
+        if p.p_eq(t, "false") {
+            p.advance()
+            return p.p_add(Node { kind: NK_BOOL })
+        }
+        if p.p_eq(t, "null") {
+            p.advance()
+            return p.p_add(Node { kind: NK_NULL })
+        }
+        if p.p_eq(t, "undefined") {
+            p.advance()
+            return p.p_add(Node { kind: NK_UNDEF })
+        }
+        if p.p_eq(t, "this") {
+            p.advance()
+            return p.p_add(Node { kind: NK_THIS })
+        }
+        if p.p_eq(t, "function") {
+            p.advance()
+            if p.p_cur().kind == TK_IDENT {
+                p.advance()
+            }
+            return p.parse_fn_tail(0u32)?
+        }
+        if p.p_eq(t, "async") {
+            let n = p.p_next()
+            if !n.nl && p.tok_is_w(n, "function") {
+                p.advance()
+                p.advance()
+                if p.p_cur().kind == TK_IDENT {
+                    p.advance()
+                }
+                return p.parse_fn_tail(FN_ASYNC)?
+            }
+            if p.tok_is_p(n, "(") {
+                // async arrow with parens: check arrow after the paren group
+                let save_pos = p.pos
+                p.advance()
+                if p.arrow_ahead() {
+                    let params = p.parse_params()?
+                    return p.parse_arrow_tail(params, true)?
+                }
+                p.pos = save_pos
+            }
+            let arrow_after = p.pos + 2u64 < p.toks.len() && p.tok_is_p(p.toks[p.pos + 2u64], "=>")
+            if n.kind == TK_IDENT && arrow_after {
+                p.advance()
+                let id = p.expect_ident()?
+                let pat = p.p_add(Node { kind: NK_PAT_IDENT, a: id.a, b: id.b })
+                let par = p.p_add(Node { kind: NK_PARAM, a: pat })
+                let items: Vec<u32> = []
+                items.push(par)
+                let params = p.p_list(items)
+                return p.parse_arrow_tail(params, true)?
+            }
+        }
+        // single-param arrow: ident =>
+        if p.tok_is_p(p.p_next(), "=>") {
+            p.advance()
+            let pat = p.p_add(Node { kind: NK_PAT_IDENT, a: t.a, b: t.b })
+            let par = p.p_add(Node { kind: NK_PARAM, a: pat })
+            let items: Vec<u32> = []
+            items.push(par)
+            let params = p.p_list(items)
+            return p.parse_arrow_tail(params, false)?
+        }
+        p.advance()
+        return p.p_add(Node { kind: NK_IDENT, a: t.a, b: t.b })
+    }
+    if t.kind == TK_PUNCT {
+        if p.p_eq(t, "(") {
+            if p.arrow_ahead() {
+                let params = p.parse_params()?
+                return p.parse_arrow_tail(params, false)?
+            }
+            p.advance()
+            let e = p.parse_expr()?
+            p.expect_p(")")?
+            return e
+        }
+        if p.p_eq(t, "[") {
+            p.advance()
+            let items: Vec<u32> = []
+            while !p.p_is_p("]") {
+                if p.p_cur().kind == TK_EOF {
+                    fail .Eof
+                }
+                if p.eat_p(",") {
+                    items.push(p.p_add(Node { kind: NK_UNDEF }))
+                    continue
+                }
+                if p.eat_p("...") {
+                    let e = p.parse_assign()?
+                    items.push(p.p_add(Node { kind: NK_SPREAD, a: e }))
+                } else {
+                    let e = p.parse_assign()?
+                    items.push(e)
+                }
+                if !p.eat_p(",") {
+                    break
+                }
+            }
+            p.expect_p("]")?
+            let list = p.p_list(items)
+            return p.p_add(Node { kind: NK_ARRAY, a: list })
+        }
+        if p.p_eq(t, "{") {
+            return p.parse_object()?
+        }
+    }
+    fail .Token
+}
+
+fn Parser.parse_object(mut p: Parser) -> u32 fails { ParseErr } {
+    p.expect_p("{")?
+    let items: Vec<u32> = []
+    while !p.p_is_p("}") {
+        if p.p_cur().kind == TK_EOF {
+            fail .Eof
+        }
+        if p.eat_p("...") {
+            let e = p.parse_assign()?
+            items.push(p.p_add(Node { kind: NK_SPREAD, a: e }))
+            if !p.eat_p(",") {
+                break
+            }
+            continue
+        }
+        let kt = p.p_cur()
+        let is_pool: u32 = 0u32
+        let koff: u32 = 0u32
+        let klen: u32 = 0u32
+        if p.p_is_p("[") {
+            // computed property key
+            p.advance()
+            koff = p.parse_assign()?
+            p.expect_p("]")?
+            is_pool = 2u32
+        } else {
+            if kt.kind == TK_IDENT {
+                is_pool = 0u32
+                koff = kt.a
+                klen = kt.b
+            } else if kt.kind == TK_STR {
+                is_pool = 1u32
+                koff = kt.a
+                klen = kt.b
+            } else {
+                fail .Token
+            }
+            p.advance()
+        }
+        let val: u32 = 0u32
+        if p.eat_p(":") {
+            val = p.parse_assign()?
+        } else if p.p_is_p("(") {
+            // method shorthand (non-async)
+            val = p.parse_fn_tail(0u32)?
+        } else if is_pool != 2u32 && kt.kind == TK_IDENT {
+            val = p.p_add(Node { kind: NK_IDENT, a: koff, b: klen })
+        } else {
+            fail .Token
+        }
+        items.push(p.p_add(Node { kind: NK_PROP, a: koff, b: klen, c: val, d: is_pool }))
+        if !p.eat_p(",") {
+            break
+        }
+    }
+    p.expect_p("}")?
+    let list = p.p_list(items)
+    p.p_add(Node { kind: NK_OBJECT, a: list })
+}

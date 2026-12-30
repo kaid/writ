@@ -1,0 +1,734 @@
+/// Arena heap for crimsonjs: values are handles, blobs are uniquely owned spans.
+/// v0.1 is bump-only; the layout rules (see SCOPE.md) keep a future mark-sweep honest:
+/// R1 handles not references, R2 one owner per blob, R3 growth allocates a new blob,
+/// R4 a cell's variant says how its blob is traced, R5 roots live in one place, R6 no pointers.
+namespace crimsonjs
+
+pub const CELL_BYTES: u64 = 32u64
+pub const SLOT_BYTES: u64 = 16u64
+pub const DEFAULT_MEM_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+/// Arena offsets are u32, so the addressable arena never exceeds this.
+pub const MAX_ARENA_BYTES: u64 = 3_000_000_000u64
+
+@derive(Copy, Show, Eq)
+pub struct Span {
+    pub off: u32 = 0u32,
+    pub len: u32 = 0u32,
+}
+
+@derive(Copy, Show, Eq)
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    /// Handle into `Heap.cells` (0 is reserved as the empty slot).
+    Cell(u32),
+}
+
+@derive(Copy, Show, Eq)
+pub struct ArrCell {
+    pub elems: Span = Span {},
+    pub len: u32 = 0u32,
+}
+
+@derive(Copy, Show, Eq)
+pub struct ObjCell {
+    /// Prototype cell id; 0 means none.
+    pub proto: u32 = 0u32,
+    /// Pairs of slots: (key: Value.Cell(str), value: Value).
+    pub props: Span = Span {},
+}
+
+@derive(Copy, Show, Eq)
+pub struct FuncCell {
+    pub fn_idx: u32 = 0u32,
+    pub env: u32 = 0u32,
+}
+
+@derive(Copy, Show, Eq)
+pub struct EnvCell {
+    pub parent: u32 = 0u32,
+    pub slots: Span = Span {},
+}
+
+@derive(Copy, Show, Eq)
+pub struct PromiseCell {
+    /// 0 pending, 1 fulfilled, 2 rejected.
+    pub state: u32 = 0u32,
+    pub result: Value = Value.Undefined,
+    /// Triples of slots: (on_ok, on_err, derived_promise_cell).
+    pub reactions: Span = Span {},
+}
+
+@derive(Copy, Show, Eq)
+pub struct NativeCell {
+    pub id: u32 = 0u32,
+    pub data: u32 = 0u32,
+}
+
+@derive(Copy, Show, Eq)
+pub enum Cell {
+    Free,
+    Str(Span),
+    Arr(ArrCell),
+    Obj(ObjCell),
+    Func(FuncCell),
+    Env(EnvCell),
+    Promise(PromiseCell),
+    Native(NativeCell),
+}
+
+@derive(Copy, Show, Eq)
+pub enum Fault {
+    Oom,
+}
+
+pub struct Heap {
+    pub cells: Vec<Cell>,
+    pub slots: Vec<Value>,
+    pub bytes: Vec<u8>,
+    pub limit: u64 = 0u64,
+    pub used: u64 = 0u64,
+}
+
+pub fn Heap.new(limit: u64) -> Heap {
+    let cells: Vec<Cell> = Vec.with_capacity<Cell>(256u64)
+    cells.push(Cell.Free)
+    Heap {
+        cells: cells,
+        slots: Vec.with_capacity<Value>(512u64),
+        bytes: Vec.with_capacity<u8>(1024u64),
+        limit: limit,
+        used: 0u64,
+    }
+}
+
+/// Clears the arenas but keeps their capacity, so pooled heaps pay no allocator churn.
+pub fn Heap.reset(mut h: Heap) {
+    h.cells.clear()
+    h.cells.push(Cell.Free)
+    h.slots.clear()
+    h.bytes.clear()
+    h.used = 0u64
+}
+
+fn Heap.charge(mut h: Heap, n: u64) -> () fails { Fault } {
+    if n > MAX_ARENA_BYTES {
+        fail .Oom
+    }
+    if h.limit > 0u64 {
+        let room: u64 = if h.used >= h.limit { 0u64 } else { h.limit - h.used }
+        if n > room {
+            fail .Oom
+        }
+    }
+    h.used += n
+}
+
+pub fn Heap.cell(h: Heap, id: u32) -> Cell {
+    if id == 0u32 {
+        return Cell.Free
+    }
+    if id.to_u64() >= h.cells.len() {
+        return Cell.Free
+    }
+    h.cells[id.to_u64()]
+}
+
+pub fn Heap.set_cell(mut h: Heap, id: u32, c: Cell) {
+    h.cells[id.to_u64()] = c
+}
+
+pub fn Heap.alloc_cell(mut h: Heap, c: Cell) -> u32 fails { Fault } {
+    h.charge(CELL_BYTES)?
+    h.cells.push(c)
+    (h.cells.len() - 1u64).to_u32()
+}
+
+pub fn Heap.alloc_slots(mut h: Heap, n: u64) -> Span fails { Fault } {
+    let off: u32 = h.slots.len().to_u32()
+    if n == 0u64 {
+        return Span { off: off, len: 0u32 }
+    }
+    h.charge(n * SLOT_BYTES)?
+    let i = 0u64
+    while i < n {
+        h.slots.push(Value.Undefined)
+        i += 1u64
+    }
+    Span { off: off, len: n.to_u32() }
+}
+
+pub fn Heap.alloc_bytes(mut h: Heap, data: [u8]) -> Span fails { Fault } {
+    let n: u64 = data.len()
+    let off: u32 = h.bytes.len().to_u32()
+    if n == 0u64 {
+        return Span { off: off, len: 0u32 }
+    }
+    h.charge(n)?
+    for b in data {
+        h.bytes.push(b)
+    }
+    Span { off: off, len: n.to_u32() }
+}
+
+fn Heap.alloc_str_raw(mut h: Heap, s: str) -> Span fails { Fault } {
+    let n: u64 = s.len()
+    let off: u32 = h.bytes.len().to_u32()
+    if n == 0u64 {
+        return Span { off: off, len: 0u32 }
+    }
+    h.charge(n)?
+    let i = 0u64
+    while i < n {
+        h.bytes.push(s.byte(i))
+        i += 1u64
+    }
+    Span { off: off, len: n.to_u32() }
+}
+
+pub fn Heap.str_cell(mut h: Heap, s: str) -> u32 fails { Fault } {
+    let sp = h.alloc_str_raw(s)?
+    h.alloc_cell(Cell.Str(sp))?
+}
+
+pub fn Heap.str_value(mut h: Heap, s: str) -> Value fails { Fault } {
+    let id = h.str_cell(s)?
+    Value.Cell(id)
+}
+
+pub fn Heap.str_of(h: Heap, id: u32) -> str {
+    match h.cell(id) {
+        .Str(sp) => {
+            if sp.len == 0u32 {
+                return ""
+            }
+            let a: u64 = sp.off.to_u64()
+            let b: u64 = a + sp.len.to_u64()
+            let all: [u8] = h.bytes.view_of()
+            std.text.from_utf8_lossy(all[a..b])
+        }
+        _ => "",
+    }
+}
+
+pub fn Heap.str_eq(h: Heap, id: u32, s: str) -> bool {
+    match h.cell(id) {
+        .Str(sp) => {
+            if sp.len.to_u64() != s.len() {
+                return false
+            }
+            let a: u64 = sp.off.to_u64()
+            let n: u64 = sp.len.to_u64()
+            let all: [u8] = h.bytes.view_of()
+            let i = 0u64
+            while i < n {
+                if all[a + i] != s.byte(i) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn Heap.span_get(h: Heap, sp: Span, i: u32) -> Value {
+    if i >= sp.len {
+        return Value.Undefined
+    }
+    h.slots[(sp.off + i).to_u64()]
+}
+
+pub fn Heap.span_set(mut h: Heap, sp: Span, i: u32, v: Value) {
+    if i >= sp.len {
+        return
+    }
+    h.slots[(sp.off + i).to_u64()] = v
+}
+
+// ----- objects -----
+
+pub fn Heap.alloc_obj(mut h: Heap, proto: u32) -> u32 fails { Fault } {
+    h.alloc_cell(Cell.Obj(ObjCell { proto: proto, props: Span {} }))?
+}
+
+/// Absolute slot index of `key`'s value, when present.
+fn Heap.obj_find(h: Heap, obj_id: u32, key: str) -> Option<u32> {
+    match h.cell(obj_id) {
+        .Obj(o) => {
+            let n: u64 = o.props.len.to_u64() / 2u64
+            let i = 0u64
+            while i < n {
+                let k: Value = h.span_get(o.props, (i * 2u64).to_u32())
+                match k {
+                    .Cell(kid) => {
+                        if h.str_eq(kid, key) {
+                            let slot: u32 = (o.props.off.to_u64() + i * 2u64 + 1u64).to_u32()
+                            return .Some(slot)
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn Heap.obj_get(h: Heap, obj_id: u32, key: str) -> Option<Value> {
+    match h.obj_find(obj_id, key) {
+        .Some(slot) => .Some(h.slots[slot.to_u64()]),
+        .None => .None,
+    }
+}
+
+pub fn Heap.obj_set(mut h: Heap, obj_id: u32, key: str, val: Value) -> () fails { Fault } {
+    let o: ObjCell = match h.cell(obj_id) {
+        .Obj(o) => o,
+        _ => return,
+    }
+    match h.obj_find(obj_id, key) {
+        .Some(slot) => {
+            h.slots[slot.to_u64()] = val
+            return
+        }
+        .None => {}
+    }
+    let n: u64 = o.props.len.to_u64() / 2u64
+    let new_len: u64 = (n + 1u64) * 2u64
+    let ns: Span = h.alloc_slots(new_len)?
+    let i = 0u64
+    while i < o.props.len.to_u64() {
+        let v: Value = h.span_get(o.props, i.to_u32())
+        h.span_set(ns, i.to_u32(), v)
+        i += 1u64
+    }
+    let key_v: Value = h.str_value(key)?
+    h.span_set(ns, (n * 2u64).to_u32(), key_v)
+    h.span_set(ns, (n * 2u64 + 1u64).to_u32(), val)
+    h.cells[obj_id.to_u64()] = Cell.Obj(ObjCell { proto: o.proto, props: ns })
+}
+
+/// Removes an own property by rebuilding the property blob without it.
+pub fn Heap.obj_delete(mut h: Heap, obj_id: u32, key: str) -> () fails { Fault } {
+    let o: ObjCell = match h.cell(obj_id) {
+        .Obj(o) => o,
+        _ => return,
+    }
+    let n: u64 = o.props.len.to_u64() / 2u64
+    let kept: u64 = 0u64
+    let i = 0u64
+    while i < n {
+        let k: Value = h.span_get(o.props, (i * 2u64).to_u32())
+        let drop = false
+        match k {
+            .Cell(kid) => {
+                if h.str_eq(kid, key) {
+                    drop = true
+                }
+            }
+            _ => {}
+        }
+        if !drop {
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    if kept == n {
+        return
+    }
+    let ns: Span = h.alloc_slots(kept * 2u64)?
+    let out: u64 = 0u64
+    i = 0u64
+    while i < n {
+        let k: Value = h.span_get(o.props, (i * 2u64).to_u32())
+        let drop = false
+        match k {
+            .Cell(kid) => {
+                if h.str_eq(kid, key) {
+                    drop = true
+                }
+            }
+            _ => {}
+        }
+        if !drop {
+            let v: Value = h.span_get(o.props, (i * 2u64 + 1u64).to_u32())
+            h.span_set(ns, (out * 2u64).to_u32(), k)
+            h.span_set(ns, (out * 2u64 + 1u64).to_u32(), v)
+            out += 1u64
+        }
+        i += 1u64
+    }
+    h.cells[obj_id.to_u64()] = Cell.Obj(ObjCell { proto: o.proto, props: ns })
+}
+
+/// Entry count of an object's own properties.
+pub fn Heap.obj_count(h: Heap, obj_id: u32) -> u64 {
+    match h.cell(obj_id) {
+        .Obj(o) => o.props.len.to_u64() / 2u64,
+        _ => 0u64,
+    }
+}
+
+pub fn Heap.obj_key_at(h: Heap, obj_id: u32, i: u64) -> Option<str> {
+    match h.cell(obj_id) {
+        .Obj(o) => {
+            if i * 2u64 >= o.props.len.to_u64() {
+                return .None
+            }
+            let k: Value = h.span_get(o.props, (i * 2u64).to_u32())
+            match k {
+                .Cell(kid) => .Some(h.str_of(kid)),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+pub fn Heap.obj_val_at(h: Heap, obj_id: u32, i: u64) -> Value {
+    match h.cell(obj_id) {
+        .Obj(o) => {
+            if i * 2u64 + 1u64 >= o.props.len.to_u64() {
+                return Value.Undefined
+            }
+            h.span_get(o.props, (i * 2u64 + 1u64).to_u32())
+        }
+        _ => Value.Undefined,
+    }
+}
+
+// ----- arrays -----
+
+pub fn Heap.alloc_arr(mut h: Heap) -> u32 fails { Fault } {
+    h.alloc_cell(Cell.Arr(ArrCell {}))?
+}
+
+pub fn Heap.arr_len(h: Heap, id: u32) -> u32 {
+    match h.cell(id) {
+        .Arr(a) => a.len,
+        _ => 0u32,
+    }
+}
+
+pub fn Heap.arr_get(h: Heap, id: u32, i: u32) -> Value {
+    match h.cell(id) {
+        .Arr(a) => {
+            if i >= a.len {
+                return Value.Undefined
+            }
+            h.span_get(a.elems, i)
+        }
+        _ => Value.Undefined,
+    }
+}
+
+fn Heap.arr_ensure(mut h: Heap, id: u32, need: u64) -> () fails { Fault } {
+    let a: ArrCell = match h.cell(id) {
+        .Arr(a) => a,
+        _ => return,
+    }
+    if need <= a.elems.len.to_u64() {
+        return
+    }
+    let cap: u64 = if a.elems.len == 0u32 { 4u64 } else { a.elems.len.to_u64() * 2u64 }
+    while cap < need {
+        cap = cap * 2u64
+    }
+    let ns: Span = h.alloc_slots(cap)?
+    let i = 0u64
+    while i < a.len.to_u64() {
+        let v: Value = h.span_get(a.elems, i.to_u32())
+        h.span_set(ns, i.to_u32(), v)
+        i += 1u64
+    }
+    h.cells[id.to_u64()] = Cell.Arr(ArrCell { elems: ns, len: a.len })
+}
+
+pub fn Heap.arr_push(mut h: Heap, id: u32, v: Value) -> () fails { Fault } {
+    let a: ArrCell = match h.cell(id) {
+        .Arr(a) => a,
+        _ => return,
+    }
+    h.arr_ensure(id, a.len.to_u64() + 1u64)?
+    let a2: ArrCell = match h.cell(id) {
+        .Arr(a) => a,
+        _ => return,
+    }
+    h.span_set(a2.elems, a2.len, v)
+    h.cells[id.to_u64()] = Cell.Arr(ArrCell { elems: a2.elems, len: a2.len + 1u32 })
+}
+
+pub fn Heap.arr_set(mut h: Heap, id: u32, i: u32, v: Value) -> () fails { Fault } {
+    let a: ArrCell = match h.cell(id) {
+        .Arr(a) => a,
+        _ => return,
+    }
+    if i < a.len {
+        h.span_set(a.elems, i, v)
+        return
+    }
+    h.arr_ensure(id, i.to_u64() + 1u64)?
+    let a2: ArrCell = match h.cell(id) {
+        .Arr(a) => a,
+        _ => return,
+    }
+    h.span_set(a2.elems, i, v)
+    h.cells[id.to_u64()] = Cell.Arr(ArrCell { elems: a2.elems, len: i + 1u32 })
+}
+
+pub fn Heap.arr_pop(mut h: Heap, id: u32) -> Value {
+    let a: ArrCell = match h.cell(id) {
+        .Arr(a) => a,
+        _ => return Value.Undefined,
+    }
+    if a.len == 0u32 {
+        return Value.Undefined
+    }
+    let v: Value = h.span_get(a.elems, a.len - 1u32)
+    h.cells[id.to_u64()] = Cell.Arr(ArrCell { elems: a.elems, len: a.len - 1u32 })
+    v
+}
+
+// ----- environments -----
+
+pub fn Heap.alloc_env(mut h: Heap, parent: u32, n: u64) -> u32 fails { Fault } {
+    let sp = h.alloc_slots(n)?
+    h.alloc_cell(Cell.Env(EnvCell { parent: parent, slots: sp }))?
+}
+
+pub fn Heap.env_get(h: Heap, env: u32, i: u32) -> Value {
+    match h.cell(env) {
+        .Env(e) => h.span_get(e.slots, i),
+        _ => Value.Undefined,
+    }
+}
+
+pub fn Heap.env_set(mut h: Heap, env: u32, i: u32, v: Value) {
+    match h.cell(env) {
+        .Env(e) => h.span_set(e.slots, i, v),
+        _ => {}
+    }
+}
+
+pub fn Heap.env_parent(h: Heap, env: u32) -> u32 {
+    match h.cell(env) {
+        .Env(e) => e.parent,
+        _ => 0u32,
+    }
+}
+
+// ----- promises -----
+
+pub fn Heap.alloc_promise(mut h: Heap) -> u32 fails { Fault } {
+    h.alloc_cell(Cell.Promise(PromiseCell {}))?
+}
+
+/// Appends a reaction `(on_ok, on_err, derived_promise_cell)`; growth is blob-copy.
+pub fn Heap.promise_add_reaction(mut h: Heap, pid: u32, on_ok: Value, on_err: Value, derived: u32) -> () fails { Fault } {
+    let p: PromiseCell = match h.cell(pid) {
+        .Promise(p) => p,
+        _ => return,
+    }
+    let n: u64 = p.reactions.len.to_u64() / 3u64
+    let ns: Span = h.alloc_slots(n * 3u64 + 3u64)?
+    let i = 0u64
+    while i < p.reactions.len.to_u64() {
+        let v: Value = h.span_get(p.reactions, i.to_u32())
+        h.span_set(ns, i.to_u32(), v)
+        i += 1u64
+    }
+    h.span_set(ns, (n * 3u64).to_u32(), on_ok)
+    h.span_set(ns, (n * 3u64 + 1u64).to_u32(), on_err)
+    h.span_set(ns, (n * 3u64 + 2u64).to_u32(), Value.Cell(derived))
+    h.cells[pid.to_u64()] = Cell.Promise(PromiseCell { state: p.state, result: p.result, reactions: ns })
+}
+
+pub fn Heap.promise_settle(mut h: Heap, pid: u32, state: u32, result: Value) {
+    match h.cell(pid) {
+        .Promise(p) => {
+            h.cells[pid.to_u64()] = Cell.Promise(PromiseCell { state: state, result: result, reactions: p.reactions })
+        }
+        _ => {}
+    }
+}
+
+pub fn Heap.promise_state(h: Heap, pid: u32) -> u32 {
+    match h.cell(pid) {
+        .Promise(p) => p.state,
+        _ => 2u32,
+    }
+}
+
+pub fn Heap.promise_result(h: Heap, pid: u32) -> Value {
+    match h.cell(pid) {
+        .Promise(p) => p.result,
+        _ => Value.Undefined,
+    }
+}
+
+// ----- invariant checker (R1..R4 and span/blob uniqueness) -----
+
+fn overlaps(mut sorted: Vec<(u64, u64)>) -> bool {
+    sorted.sort()
+    let prev_end = 0u64
+    let i = 0u64
+    while i < sorted.len() {
+        let s = sorted[i].0
+        let e = sorted[i].1
+        if i > 0u64 && s < prev_end {
+            return true
+        }
+        prev_end = e
+        i += 1u64
+    }
+    false
+}
+
+/// True when every arena invariant holds. Used by tests and debug assertions.
+pub fn Heap.verify(h: Heap) -> bool {
+    if h.cells.len() == 0u64 {
+        return false
+    }
+    let slot_ranges: Vec<(u64, u64)> = []
+    let byte_ranges: Vec<(u64, u64)> = []
+    let cell_count: u64 = h.cells.len()
+    let slot_count: u64 = h.slots.len()
+    let byte_count: u64 = h.bytes.len()
+    let i = 1u64
+    while i < cell_count {
+        let c: Cell = h.cells[i]
+        match c {
+            .Free => {}
+            .Str(sp) => {
+                let s: u64 = sp.off.to_u64()
+                let e: u64 = s + sp.len.to_u64()
+                if e > byte_count || e < s {
+                    return false
+                }
+                byte_ranges.push((s, e))
+            }
+            .Arr(a) => {
+                let s: u64 = a.elems.off.to_u64()
+                let e: u64 = s + a.elems.len.to_u64()
+                if e > slot_count || e < s || a.len > a.elems.len {
+                    return false
+                }
+                if a.elems.len > 0u32 {
+                    slot_ranges.push((s, e))
+                }
+                let j = 0u64
+                while j < a.len.to_u64() {
+                    if !h.value_ok(h.span_get(a.elems, j.to_u32()), cell_count) {
+                        return false
+                    }
+                    j += 1u64
+                }
+            }
+            .Obj(o) => {
+                let s: u64 = o.props.off.to_u64()
+                let e: u64 = s + o.props.len.to_u64()
+                if e > slot_count || e < s || o.props.len % 2u32 != 0u32 {
+                    return false
+                }
+                if o.props.len > 0u32 {
+                    slot_ranges.push((s, e))
+                }
+                if o.proto != 0u32 {
+                    if h.cell(o.proto) is .Free {
+                        return false
+                    }
+                }
+                let j = 0u64
+                while j < o.props.len.to_u64() {
+                    match h.span_get(o.props, j.to_u32()) {
+                        .Cell(kid) => {
+                            if h.cell(kid) is .Free {
+                                return false
+                            }
+                            if !h.str_cell_ok(kid) {
+                                return false
+                            }
+                        }
+                        _ => return false,
+                    }
+                    if !h.value_ok(h.span_get(o.props, (j + 1u64).to_u32()), cell_count) {
+                        return false
+                    }
+                    j += 2u64
+                }
+            }
+            .Func(f) => {
+                if f.env != 0u32 {
+                    if h.cell(f.env) is .Free {
+                        return false
+                    }
+                }
+            }
+            .Env(e0) => {
+                let s: u64 = e0.slots.off.to_u64()
+                let e: u64 = s + e0.slots.len.to_u64()
+                if e > slot_count || e < s {
+                    return false
+                }
+                if e0.slots.len > 0u32 {
+                    slot_ranges.push((s, e))
+                }
+                if e0.parent != 0u32 {
+                    if h.cell(e0.parent) is .Free {
+                        return false
+                    }
+                }
+                let j = 0u64
+                while j < e0.slots.len.to_u64() {
+                    if !h.value_ok(h.span_get(e0.slots, j.to_u32()), cell_count) {
+                        return false
+                    }
+                    j += 1u64
+                }
+            }
+            .Promise(p) => {
+                let s: u64 = p.reactions.off.to_u64()
+                let e: u64 = s + p.reactions.len.to_u64()
+                if e > slot_count || e < s || p.reactions.len % 3u32 != 0u32 {
+                    return false
+                }
+                if p.reactions.len > 0u32 {
+                    slot_ranges.push((s, e))
+                }
+                let j = 0u64
+                while j < p.reactions.len.to_u64() {
+                    if !h.value_ok(h.span_get(p.reactions, j.to_u32()), cell_count) {
+                        return false
+                    }
+                    j += 1u64
+                }
+            }
+            .Native(_) => {}
+        }
+        i += 1u64
+    }
+    if overlaps(mut slot_ranges) {
+        return false
+    }
+    if overlaps(mut byte_ranges) {
+        return false
+    }
+    true
+}
+
+fn Heap.value_ok(h: Heap, v: Value, cell_count: u64) -> bool {
+    match v {
+        .Cell(id) => id != 0u32 && id.to_u64() < cell_count && !(h.cell(id) is .Free),
+        _ => true,
+    }
+}
+
+fn Heap.str_cell_ok(h: Heap, id: u32) -> bool {
+    h.cell(id) is .Str(_)
+}

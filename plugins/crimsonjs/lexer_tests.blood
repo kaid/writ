@@ -1,0 +1,61 @@
+namespace crimsonjs
+
+fn kinds(lx: Lexed) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for t in lx.toks {
+        out.push(t.kind)
+    }
+    out
+}
+
+test "lex numbers and punctuation" {
+    let lx = lex("let x = 12 + 0x1f * 1.5e2;")?
+    assert lx.toks.len() == 10u64
+    assert lx.toks[0u64].kind == TK_IDENT
+    assert lx.toks[1u64].kind == TK_IDENT
+    assert lx.toks[2u64].kind == TK_PUNCT
+    assert lx.toks[3u64].kind == TK_NUM
+    assert lx.toks[3u64].num == 12.0
+    assert lx.toks[5u64].num == 31.0
+    assert lx.toks[7u64].num == 150.0
+    assert lx.toks[9u64].kind == TK_EOF
+}
+
+test "lex strings and escapes" {
+    let lx = lex(r#"const s = "a\nb\t\"c\""; const e = 'x\u0041';"#)?
+    let s0 = lx.toks[3u64]
+    assert s0.kind == TK_STR
+    assert pool_text(lx.pool.view_of(), s0.a, s0.b) == "a\nb\t\"c\""
+    let s1 = lx.toks[8u64]
+    assert pool_text(lx.pool.view_of(), s1.a, s1.b) == "xA"
+}
+
+test "lex comments and newline flags" {
+    let lx = lex("a // hi\n b /* multi\nline */ c")?
+    assert lx.toks.len() == 4u64
+    assert !lx.toks[0u64].nl
+    assert lx.toks[1u64].nl
+    assert lx.toks[2u64].nl
+}
+
+test "lex punctuators longest match" {
+    let lx = lex("a===b!==c=>d...e??f?.g**=h")?
+    let src: Vec<u8> = std.bytes.of_str("a===b!==c=>d...e??f?.g**=h")
+    let b: [u8] = src.view_of()
+    assert tok_text(b, lx.toks[1u64]) == "==="
+    assert tok_text(b, lx.toks[3u64]) == "!=="
+    assert tok_text(b, lx.toks[5u64]) == "=>"
+    assert tok_text(b, lx.toks[7u64]) == "..."
+    assert tok_text(b, lx.toks[9u64]) == "??"
+    assert tok_text(b, lx.toks[11u64]) == "?."
+    assert tok_text(b, lx.toks[13u64]) == "**="
+}
+
+test "lex errors" {
+    let e1 = try { lex("\"abc")? ; false } catch { LexErr.BadString => true, _ => false }
+    assert e1
+    let e2 = try { lex("a # b")? ; false } catch { LexErr.BadChar => true, _ => false }
+    assert e2
+    let e3 = try { lex("/* nope")? ; false } catch { LexErr.UnterminatedComment => true, _ => false }
+    assert e3
+}

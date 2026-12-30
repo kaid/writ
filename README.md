@@ -21,7 +21,8 @@ plugins/session/      writ.session  JSONL session persistence + --resume resolut
 plugins/background/   writ.background detached background jobs (bg_start/bg_status/bg_kill) + JobBoard
 plugins/subagent/     writ.subagent one-shot focused subagent tool
 plugins/mcp/          writ.mcp      stdio MCP client tools (mcp__<server>__<tool>)
-plugins/codemode/     writ.codemode QuickJS Code Mode (vendored quickjs-ng) + lazy tool/MCP catalog
+plugins/codemode/     writ.codemode Code Mode (crimsonjs sandbox) + lazy tool/MCP catalog
+plugins/crimsonjs/    crimsonjs      Blood-native JavaScript subset engine (arena heap + bytecode VM)
 tui/                  writ.tui      terminal frontend plugin (entry: writ.tui.main)
 ```
 
@@ -234,17 +235,6 @@ blood build writ.tui.main -o ./writ
 ./writ                      # interactive TUI (needs a real terminal)
 ```
 
-`plugins/codemode/vendor/lib/libwrit_codemode.a` is the precompiled QuickJS + driver archive
-linked by `writ.codemode`. Keeping it prebuilt avoids recompiling the 5 QuickJS C translation
-units on every build (Blood's native C object cache was missing for this package, making every
-build spend ~4-5 s in clang inside the link stage); warm builds now take well under a second.
-Rebuild the archive after updating vendored QuickJS or switching target OS/arch:
-
-```sh
-./plugins/codemode/build-vendor-lib.sh                 # arm64-apple-macosx15.0 by default
-./plugins/codemode/build-vendor-lib.sh <target-triple> # e.g. x86_64-unknown-linux-gnu
-```
-
 The TUI runs the loop on a forked worker task and receives updates through a channel + wake
 channel, so model and tool calls do not block rendering.
 
@@ -438,16 +428,14 @@ of the provider-facing specs and stay reachable inside Code Mode (`tools.mcp__se
 `searchTools`, `describeTool`, `describeNamespace`, `api`); `WRIT_CODEMODE_ALLOW` can restrict
 which inner tools scripts may call.
 
-## Code Mode (QuickJS)
+## Code Mode (crimsonjs)
 
-`plugins/codemode` vendors the community-maintained **quickjs-ng v0.19.0** core sources under
-`plugins/codemode/vendor/quickjs/` (see `README.writ.md` + `LICENSE`; no external runtime or
-`blood run` glue). The C sources are compiled once into
-`plugins/codemode/vendor/lib/libwrit_codemode.a` and linked as a static archive (see
-`build-vendor-lib.sh`); `package.blood` links it via `lib_dirs`/`libs` instead of rebuilding the
-QuickJS translation units on every build. `writ_codemode.c` is a cooperative driver: JS host calls pause on pending
-Promises, the Blood plugin dispatches them against the underlying `writ.core.Tools` registry and
-resumes QuickJS, supporting async/await and multiple pending calls.
+`plugins/codemode` runs scripts on **crimsonjs**, the Blood-native JavaScript subset engine in
+`plugins/crimsonjs` (arena heap, bytecode VM, Promises and async/await), so Code Mode builds
+without a C toolchain or vendored JS runtime. When a script calls a host binding, the VM pauses
+on the pending Promise; `writ.codemode` dispatches the request against the underlying
+`writ.core.Tools` registry and resumes execution, supporting async/await and multiple pending
+calls. See `plugins/crimsonjs/SCOPE.md` for the supported language subset.
 
 Provider-facing tools stay constant (`bash`, `read`, `edit`, `write`, `codemode`); `codemode`
 takes `{ code, timeout_ms?, max_output_chars? }` (default 60s, 64MB heap, 32KB result cap). Inside
@@ -467,7 +455,7 @@ The consumer side therefore controls large upstream servers (e.g. a 133-tool ser
 catalog is cached internally, the system prompt/provider tools stay tiny, descriptions are
 trimmed to one sentence + parameter notes (full description only via `describeTool(..., {full:
 true})`), and schemas are discovered one tool at a time as compact signatures instead of raw
-JSON Schema. No Node/fs/network/timer APIs are exposed inside QuickJS; only script output reaches
+JSON Schema. No Node/fs/network/timer APIs are exposed inside crimsonjs; only script output reaches
 the model. Note: inner tool calls from a script do not pass through the outer `codemode` approval
 hook again; configure MCP servers/allowlists as trusted, or keep `approval`/tool restrictions in
 mind.

@@ -1,0 +1,44 @@
+namespace probe
+
+@derive(Copy, Show, Eq)
+pub struct Span { pub off: u32 = 0u32, pub len: u32 = 0u32 }
+
+@derive(Copy, Show, Eq)
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Cell(u32),
+}
+
+@derive(Copy, Show, Eq)
+pub enum Cell {
+    Free,
+    Str(Span),
+    Arr(ArrCell),
+}
+
+@derive(Copy, Show, Eq)
+pub struct ArrCell { pub elems: Span = Span{}, pub len: u32 = 0u32 }
+
+@derive(Copy, Show)
+pub enum Fault { Oom }
+
+pub fn probe() -> u32 {
+    let x: u64 = 3u64
+    let y: u32 = x.to_u32()
+    let z = Span { off: 1u32, len: 2u32 }
+    let a = Cell.Arr(ArrCell { elems: z, len: 0u32 })
+    let s = match a { .Arr(c) => c.elems.len, _ => 0u32 }
+    let v = Value.Num(1.5)
+    match v {
+        .Num(n) => n.to_u64().to_u32(),
+        _ => 0u32,
+    } + y + s
+}
+
+pub fn fails_probe(n: u64) -> u32 fails { Fault } {
+    if n > 2u64 { fail .Oom }
+    n.to_u32()
+}

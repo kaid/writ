@@ -1,0 +1,2178 @@
+/// AST -> bytecode compiler for crimsonjs.
+namespace crimsonjs
+
+@derive(Show, Eq)
+pub struct Binding {
+    pub name: str = "",
+    pub slot: u32 = 0u32,
+}
+
+pub struct LoopCtx {
+    pub break_patches: Vec<u32> = Vec.new<u32>(),
+    pub continue_patches: Vec<u32> = Vec.new<u32>(),
+    pub continue_target: u32 = 0u32,
+    pub has_target: bool = false,
+    pub fin_depth: u64 = 0u64,
+    pub handler_depth: u64 = 0u64,
+    pub label: str = "",
+    pub is_loop: bool = true,
+}
+
+pub struct FnState {
+    pub code: Vec<Instr> = Vec.new<Instr>(),
+    pub scopes: Vec<Vec<Binding>> = Vec.new<Vec<Binding>>(),
+    pub loops: Vec<LoopCtx> = Vec.new<LoopCtx>(),
+    pub finalizers: Vec<u32> = Vec.new<u32>(),
+    pub handler_depth: u64 = 0u64,
+    pub slot_next: u32 = 0u32,
+    pub temp_next: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub name: str = "",
+    pub pending_label: str = "",
+}
+
+pub struct Compiler {
+    pub nodes: Vec<Node>,
+    pub src: Vec<u8>,
+    pub pool: Vec<u8>,
+    pub strings: Vec<str>,
+    pub protos: Vec<FuncProto>,
+    pub frames: Vec<FnState>,
+    pub cur: u32 = 0u32,
+}
+
+fn Compiler.src_text(c: Compiler, a: u32, b: u32) -> str {
+    let all: [u8] = c.src.view_of()
+    let lo: u64 = a.to_u64()
+    let hi: u64 = b.to_u64()
+    if hi > all.len() || lo > hi {
+        return ""
+    }
+    std.text.from_utf8_slice(all[lo..hi]) ?? ""
+}
+
+fn Compiler.pool_text(c: Compiler, a: u32, b: u32) -> str {
+    let all: [u8] = c.pool.view_of()
+    let lo: u64 = a.to_u64()
+    let hi: u64 = lo + b.to_u64()
+    if hi > all.len() || lo > hi {
+        return ""
+    }
+    std.text.from_utf8_slice(all[lo..hi]) ?? ""
+}
+
+fn Compiler.node(c: Compiler, id: u32) -> Node {
+    if id.to_u64() >= c.nodes.len() {
+        return Node { kind: NK_NIL }
+    }
+    c.nodes[id.to_u64()]
+}
+
+fn Compiler.intern(mut c: Compiler, s: str) -> u32 {
+    c.strings.push(s.clone())
+    (c.strings.len() - 1u64).to_u32()
+}
+
+fn Compiler.emit(mut c: Compiler, ins: Instr) {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].code.push(ins)
+}
+
+fn Compiler.pc(c: Compiler) -> u32 {
+    c.frames[c.cur.to_u64()].code.len().to_u32()
+}
+
+fn Compiler.patch(mut c: Compiler, idx: u32, target: u32) {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].code[idx.to_u64()].a = target
+}
+
+fn Compiler.patch_c(mut c: Compiler, idx: u32, target: u32) {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].code[idx.to_u64()].c = target
+}
+
+fn Compiler.patch_d(mut c: Compiler, idx: u32, target: u32) {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].code[idx.to_u64()].d = target
+}
+
+fn Compiler.alloc_temp(mut c: Compiler) -> u32 {
+    let fi: u64 = c.cur.to_u64()
+    let t: u32 = c.frames[fi].temp_next
+    c.frames[fi].temp_next = t + 1u32
+    t
+}
+
+fn Compiler.push_scope(mut c: Compiler) {
+    let fi: u64 = c.cur.to_u64()
+    let sc: Vec<Binding> = Vec.new<Binding>()
+    c.frames[fi].scopes.push(sc)
+}
+
+fn Compiler.pop_scope(mut c: Compiler) {
+    let fi: u64 = c.cur.to_u64()
+    let n: u64 = c.frames[fi].scopes.len()
+    if n > 1u64 {
+        let _sc: Vec<Binding> = c.frames[fi].scopes.pop() ?? Vec.new<Binding>()
+    }
+}
+
+fn Compiler.declare(mut c: Compiler, name: str) {
+    let fi: u64 = c.cur.to_u64()
+    let si: u64 = c.frames[fi].scopes.len() - 1u64
+    let sc_len: u64 = c.frames[fi].scopes[si].len()
+    let i = 0u64
+    while i < sc_len {
+        if c.frames[fi].scopes[si][i].name == name {
+            return
+        }
+        i += 1u64
+    }
+    let slot: u32 = c.frames[fi].slot_next
+    c.frames[fi].slot_next = slot + 1u32
+    c.frames[fi].scopes[si].push(Binding { name: name.clone(), slot: slot })
+}
+
+/// Find a lexical binding: returns (depth from current function, slot).
+fn Compiler.lookup(c: Compiler, name: str) -> Option<(u32, u32)> {
+    let fi: i64 = c.cur.to_i64()
+    while fi >= 0i64 {
+        let fs: FnState = c.frames[fi.to_u64()]
+        let si: i64 = fs.scopes.len().to_i64() - 1i64
+        while si >= 0i64 {
+            let sc: Vec<Binding> = fs.scopes[si.to_u64()]
+            let bi = 0u64
+            while bi < sc.len() {
+                if sc[bi].name == name {
+                    let depth: u32 = (c.cur.to_i64() - fi).to_u32()
+                    return .Some((depth, sc[bi].slot))
+                }
+                bi += 1u64
+            }
+            si -= 1i64
+        }
+        fi -= 1i64
+    }
+    .None
+}
+
+fn Compiler.find_cur_slot(c: Compiler, name: str) -> u32 {
+    let fi: u64 = c.cur.to_u64()
+    let fs: FnState = c.frames[fi]
+    let si = 0u64
+    while si < fs.scopes.len() {
+        let sc: Vec<Binding> = fs.scopes[si]
+        let bi = 0u64
+        while bi < sc.len() {
+            if sc[bi].name == name {
+                return sc[bi].slot
+            }
+            bi += 1u64
+        }
+        si += 1u64
+    }
+    0u32
+}
+
+fn Compiler.push_ctx(mut c: Compiler, label: str, is_loop: bool) {
+    let fi: u64 = c.cur.to_u64()
+    let fd: u64 = c.frames[fi].finalizers.len()
+    let hd: u64 = c.frames[fi].handler_depth
+    c.frames[fi].loops.push(LoopCtx {
+        fin_depth: fd,
+        handler_depth: hd,
+        label: label.clone(),
+        is_loop: is_loop,
+    })
+}
+
+fn Compiler.push_loop(mut c: Compiler) {
+    let fi: u64 = c.cur.to_u64()
+    let lbl: str = c.frames[fi].pending_label.clone()
+    c.frames[fi].pending_label = ""
+    c.push_ctx(lbl, true)
+}
+
+fn Compiler.find_loop_index(c: Compiler, label: str, need_loop: bool) -> i64 {
+    let fi: u64 = c.cur.to_u64()
+    let mut_i: i64 = c.frames[fi].loops.len().to_i64()
+    while mut_i > 0i64 {
+        mut_i = mut_i - 1i64
+        let lc = c.frames[fi].loops[mut_i.to_u64()]
+        if need_loop && !lc.is_loop {
+            continue
+        }
+        if label == "" || lc.label == label {
+            return mut_i
+        }
+    }
+    -1i64
+}
+
+fn Compiler.add_break_at(mut c: Compiler, idx: u64, at: u32) {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].loops[idx].break_patches.push(at)
+}
+
+fn Compiler.add_continue_at(mut c: Compiler, idx: u64, at: u32) {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].loops[idx].continue_patches.push(at)
+}
+
+fn Compiler.loop_has_target_at(c: Compiler, idx: u64) -> bool {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].loops[idx].has_target
+}
+
+fn Compiler.loop_target_at(c: Compiler, idx: u64) -> u32 {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].loops[idx].continue_target
+}
+
+fn Compiler.enter_handler(mut c: Compiler) {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].handler_depth = c.frames[fi].handler_depth + 1u64
+}
+
+fn Compiler.leave_handler(mut c: Compiler) {
+    let fi: u64 = c.cur.to_u64()
+    if c.frames[fi].handler_depth > 0u64 {
+        c.frames[fi].handler_depth = c.frames[fi].handler_depth - 1u64
+    }
+}
+
+fn Compiler.emit_pop_handlers(mut c: Compiler, n: u64) {
+    let i = 0u64
+    while i < n {
+        c.emit(I0(OP_TRY_POP))
+        i += 1u64
+    }
+}
+
+fn Compiler.push_finalizer(mut c: Compiler, block_id: u32) {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].finalizers.push(block_id)
+}
+
+fn Compiler.pop_finalizer(mut c: Compiler) {
+    let fi: u64 = c.cur.to_u64()
+    if c.frames[fi].finalizers.len() > 0u64 {
+        let _f: u32 = c.frames[fi].finalizers.pop() ?? 0u32
+    }
+}
+
+fn Compiler.run_finalizers_to(mut c: Compiler, down_to: u64) {
+    let fi: u64 = c.cur.to_u64()
+    let total: u64 = c.frames[fi].finalizers.len()
+    let mut_i = total
+    while mut_i > down_to {
+        mut_i -= 1u64
+        let fin: u32 = c.frames[fi].finalizers[mut_i]
+        let saved: Vec<u32> = c.frames[fi].finalizers.clone()
+        while c.frames[fi].finalizers.len() > mut_i {
+            let _f: u32 = c.frames[fi].finalizers.pop() ?? 0u32
+        }
+        c.compile_block(fin)
+        c.frames[fi].finalizers = saved
+    }
+}
+
+fn Compiler.loop_fin_depth(c: Compiler) -> u64 {
+    let fi: u64 = c.cur.to_u64()
+    let li: u64 = c.frames[fi].loops.len() - 1u64
+    c.frames[fi].loops[li].fin_depth
+}
+
+fn Compiler.loop_handler_depth(c: Compiler) -> u64 {
+    let fi: u64 = c.cur.to_u64()
+    let li: u64 = c.frames[fi].loops.len() - 1u64
+    c.frames[fi].loops[li].handler_depth
+}
+
+fn Compiler.cur_handler_depth(c: Compiler) -> u64 {
+    let fi: u64 = c.cur.to_u64()
+    c.frames[fi].handler_depth
+}
+
+fn Compiler.pop_loop(mut c: Compiler) {
+    let fi: u64 = c.cur.to_u64()
+    let _lc: LoopCtx = c.frames[fi].loops.pop() ?? LoopCtx {}
+}
+
+fn Compiler.add_break(mut c: Compiler, at: u32) {
+    let fi: u64 = c.cur.to_u64()
+    let li: u64 = c.frames[fi].loops.len() - 1u64
+    c.frames[fi].loops[li].break_patches.push(at)
+}
+
+fn Compiler.add_continue(mut c: Compiler, at: u32) {
+    let fi: u64 = c.cur.to_u64()
+    let li: u64 = c.frames[fi].loops.len() - 1u64
+    c.frames[fi].loops[li].continue_patches.push(at)
+}
+
+fn Compiler.loop_has_target(c: Compiler) -> bool {
+    let fi: u64 = c.cur.to_u64()
+    let li: u64 = c.frames[fi].loops.len() - 1u64
+    c.frames[fi].loops[li].has_target
+}
+
+fn Compiler.loop_target(c: Compiler) -> u32 {
+    let fi: u64 = c.cur.to_u64()
+    let li: u64 = c.frames[fi].loops.len() - 1u64
+    c.frames[fi].loops[li].continue_target
+}
+
+fn Compiler.finish_loop(mut c: Compiler, break_target: u32, continue_target: u32) {
+    let fi: u64 = c.cur.to_u64()
+    let li: u64 = c.frames[fi].loops.len() - 1u64
+    let bps: Vec<u32> = c.frames[fi].loops[li].break_patches.clone()
+    let cps: Vec<u32> = c.frames[fi].loops[li].continue_patches.clone()
+    let i = 0u64
+    while i < bps.len() {
+        c.patch(bps[i], break_target)
+        i += 1u64
+    }
+    let j = 0u64
+    while j < cps.len() {
+        c.patch(cps[j], continue_target)
+        j += 1u64
+    }
+    c.frames[fi].loops[li].continue_target = continue_target
+    c.frames[fi].loops[li].has_target = true
+}
+
+// ----- names and declarations -----
+
+fn name_of_pattern(c: Compiler, pid: u32) -> str {
+    let p = c.node(pid)
+    if p.kind == NK_PAT_IDENT {
+        return c.src_text(p.a, p.b)
+    }
+    if p.kind == NK_PAT_DEFAULT || p.kind == NK_PAT_REST {
+        return name_of_pattern(c, p.a)
+    }
+    ""
+}
+
+fn Compiler.register_pattern(mut c: Compiler, pid: u32) {
+    let p = c.node(pid)
+    if p.kind == NK_PAT_IDENT {
+        c.declare(c.src_text(p.a, p.b))
+        return
+    }
+    if p.kind == NK_PAT_DEFAULT || p.kind == NK_PAT_REST {
+        c.register_pattern(p.a)
+        return
+    }
+    if p.kind == NK_PAT_ARRAY {
+        let items = c.list_items(p.a)
+        let i = 0u64
+        while i < items.len() {
+            c.register_pattern(items[i])
+            i += 1u64
+        }
+        return
+    }
+    if p.kind == NK_PAT_OBJECT {
+        let items = c.list_items(p.a)
+        let i = 0u64
+        while i < items.len() {
+            let it = c.node(items[i])
+            if it.kind == NK_PAT_PROP {
+                c.register_pattern(it.c)
+            } else {
+                c.register_pattern(items[i])
+            }
+            i += 1u64
+        }
+        return
+    }
+}
+
+fn Compiler.list_items(c: Compiler, list_id: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let cur = list_id
+    while cur != 0u32 {
+        let ln = c.node(cur)
+        if ln.kind != NK_LIST {
+            break
+        }
+        out.push(ln.a)
+        cur = ln.b
+    }
+    out
+}
+
+/// Declare let/const/function declarations of one statement list into the current scope.
+fn Compiler.declare_list(mut c: Compiler, list_id: u32) {
+    let items = c.list_items(list_id)
+    let i = 0u64
+    while i < items.len() {
+        let st = c.node(items[i])
+        if st.kind == NK_DECL {
+            let dk: u32 = st.a
+            if dk != DECL_VAR {
+                let dns = c.list_items(st.b)
+                let j = 0u64
+                while j < dns.len() {
+                    let dn = c.node(dns[j])
+                    c.register_pattern(dn.a)
+                    j += 1u64
+                }
+            }
+        } else if st.kind == NK_FUNCDECL {
+            c.declare(c.src_text(st.a, st.b))
+        }
+        i += 1u64
+    }
+}
+
+/// Hoist `var` declarations to the function's top scope.
+fn Compiler.hoist_var_list(mut c: Compiler, list_id: u32) {
+    let items = c.list_items(list_id)
+    let i = 0u64
+    while i < items.len() {
+        c.hoist_var_stmt(items[i])
+        i += 1u64
+    }
+}
+
+fn Compiler.hoist_var_stmt(mut c: Compiler, sid: u32) {
+    let st = c.node(sid)
+    if st.kind == NK_DECL {
+        if st.a == DECL_VAR {
+            let dns = c.list_items(st.b)
+            let j = 0u64
+            while j < dns.len() {
+                let dn = c.node(dns[j])
+                let names = c.pattern_names(dn.a)
+                let k = 0u64
+                while k < names.len() {
+                    c.declare_at_root(names[k])
+                    k += 1u64
+                }
+                j += 1u64
+            }
+        }
+        return
+    }
+    if st.kind == NK_BLOCK || st.kind == NK_PROGRAM {
+        c.hoist_var_list(st.a)
+        return
+    }
+    if st.kind == NK_IF {
+        c.hoist_var_stmt(st.b)
+        if st.c != 0u32 { c.hoist_var_stmt(st.c) }
+        return
+    }
+    if st.kind == NK_WHILE || st.kind == NK_DOWHILE {
+        if st.kind == NK_WHILE { c.hoist_var_stmt(st.b) } else { c.hoist_var_stmt(st.a) }
+        return
+    }
+    if st.kind == NK_FOR {
+        if st.a != 0u32 { c.hoist_var_stmt(st.a) }
+        c.hoist_var_stmt(st.d)
+        return
+    }
+    if st.kind == NK_FOROF {
+        let dk: u32 = st.d / 16u32
+        if dk == DECL_VAR {
+            let names = c.pattern_names(st.a)
+            let k = 0u64
+            while k < names.len() {
+                c.declare_at_root(names[k])
+                k += 1u64
+            }
+        }
+        c.hoist_var_stmt(st.c)
+        return
+    }
+    if st.kind == NK_TRY {
+        c.hoist_var_stmt(st.a)
+        if st.c != 0u32 { c.hoist_var_stmt(st.c) }
+        if st.d != 0u32 { c.hoist_var_stmt(st.d) }
+        return
+    }
+    if st.kind == NK_LABEL {
+        c.hoist_var_stmt(st.c)
+        return
+    }
+    if st.kind == NK_SWITCH {
+        let cases = c.list_items(st.b)
+        let i = 0u64
+        while i < cases.len() {
+            let cs = c.node(cases[i])
+            c.hoist_var_list(cs.b)
+            i += 1u64
+        }
+        return
+    }
+}
+
+fn Compiler.pattern_names(c: Compiler, pid: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let p = c.node(pid)
+    if p.kind == NK_PAT_IDENT {
+        out.push(c.src_text(p.a, p.b))
+        return out
+    }
+    if p.kind == NK_PAT_DEFAULT || p.kind == NK_PAT_REST {
+        return c.pattern_names(p.a)
+    }
+    if p.kind == NK_PAT_ARRAY {
+        let items = c.list_items(p.a)
+        let i = 0u64
+        while i < items.len() {
+            let sub = c.pattern_names(items[i])
+            let k = 0u64
+            while k < sub.len() {
+                out.push(sub[k].clone())
+                k += 1u64
+            }
+            i += 1u64
+        }
+        return out
+    }
+    if p.kind == NK_PAT_OBJECT {
+        let items = c.list_items(p.a)
+        let i = 0u64
+        while i < items.len() {
+            let it = c.node(items[i])
+            let inner: u32 = if it.kind == NK_PAT_PROP { it.c } else { items[i] }
+            let sub = c.pattern_names(inner)
+            let k = 0u64
+            while k < sub.len() {
+                out.push(sub[k].clone())
+                k += 1u64
+            }
+            i += 1u64
+        }
+        return out
+    }
+    out
+}
+
+fn Compiler.declare_at_root(mut c: Compiler, name: str) {
+    let fi: u64 = c.cur.to_u64()
+    let sc_len: u64 = c.frames[fi].scopes[0u64].len()
+    let i = 0u64
+    while i < sc_len {
+        if c.frames[fi].scopes[0u64][i].name == name {
+            return
+        }
+        i += 1u64
+    }
+    let slot: u32 = c.frames[fi].slot_next
+    c.frames[fi].slot_next = slot + 1u32
+    c.frames[fi].scopes[0u64].push(Binding { name: name.clone(), slot: slot })
+}
+
+// ----- frames -----
+
+fn Compiler.push_frame(mut c: Compiler, flags: u32, name: str) {
+    let sc: Vec<Binding> = Vec.new<Binding>()
+    let scopes: Vec<Vec<Binding>> = Vec.new<Vec<Binding>>()
+    scopes.push(sc)
+    c.frames.push(FnState { code: Vec.new<Instr>(), scopes: scopes, loops: Vec.new<LoopCtx>(), slot_next: 0u32, temp_next: 0u32, flags: flags, name: name.clone() })
+    c.cur = (c.frames.len() - 1u64).to_u32()
+}
+
+fn Compiler.pop_frame(mut c: Compiler) -> FnState {
+    let f: FnState = c.frames.pop() ?? FnState {}
+    if c.frames.len() > 0u64 {
+        c.cur = (c.frames.len() - 1u64).to_u32()
+    } else {
+        c.cur = 0u32
+    }
+    f
+}
+
+// ----- top-level compile -----
+
+pub fn compile(pr: Parsed) -> Compiled {
+    let Parsed { prog, src, pool } = pr
+    let root_id: u32 = prog.root
+    let c = Compiler {
+        nodes: prog.nodes.clone(),
+        src: src.clone(),
+        pool: pool.clone(),
+        strings: Vec.new<str>(),
+        protos: Vec.new<FuncProto>(),
+        frames: Vec.new<FnState>(),
+        cur: 0u32,
+    }
+    c.push_frame(0u32, "<main>")
+    let root = c.node(root_id)
+    if root.kind == NK_PROGRAM || root.kind == NK_BLOCK {
+        c.hoist_var_list(root.a)
+        c.declare_list(root.a)
+        let items = c.list_items(root.a)
+        let i = 0u64
+        while i < items.len() {
+            if i + 1u64 == items.len() {
+                c.compile_stmt_value(items[i])
+            } else {
+                c.compile_stmt(items[i])
+            }
+            i += 1u64
+        }
+        if items.len() == 0u64 {
+            c.emit(I0(OP_CONST_UNDEF))
+        }
+    }
+    c.emit(I0(OP_RETURN))
+    let f = c.pop_frame()
+    let root_pc = c.protos.len().to_u32()
+    c.protos.push(FuncProto { code: f.code, slots: f.slot_next, temps: f.temp_next, flags: f.flags, name: f.name })
+    Compiled { protos: c.protos, root: root_pc, strings: c.strings }
+}
+
+fn Compiler.compile_list(mut c: Compiler, list_id: u32) {
+    let items = c.list_items(list_id)
+    let i = 0u64
+    while i < items.len() {
+        c.compile_stmt(items[i])
+        i += 1u64
+    }
+}
+
+fn Compiler.compile_block(mut c: Compiler, block_id: u32) {
+    let b = c.node(block_id)
+    if b.kind != NK_BLOCK && b.kind != NK_PROGRAM {
+        c.compile_stmt(block_id)
+        return
+    }
+    c.push_scope()
+    c.declare_list(b.a)
+    c.compile_list(b.a)
+    c.pop_scope()
+}
+
+// ----- statements -----
+
+fn Compiler.compile_stmt(mut c: Compiler, sid: u32) {
+    let st = c.node(sid)
+    let k: u32 = st.kind
+    if k == NK_EMPTY || k == NK_NIL {
+        return
+    }
+    if k == NK_PROGRAM || k == NK_BLOCK {
+        c.push_scope()
+        c.declare_list(st.a)
+        c.compile_list(st.a)
+        c.pop_scope()
+        return
+    }
+    if k == NK_EXPRSTMT {
+        c.compile_expr(st.a)
+        c.emit(I0(OP_POP))
+        return
+    }
+    if k == NK_DECL {
+        let dns = c.list_items(st.b)
+        let i = 0u64
+        while i < dns.len() {
+            let dn = c.node(dns[i])
+            if dn.b != 0u32 {
+                c.compile_expr(dn.b)
+            } else {
+                c.emit(I0(OP_CONST_UNDEF))
+            }
+            c.bind_pattern(dn.a)
+            i += 1u64
+        }
+        return
+    }
+    if k == NK_FUNCDECL {
+        let fnode = c.node(st.c)
+        let fidx = c.compile_function(fnode, c.src_text(st.a, st.b))
+        c.emit(IA(OP_MAKE_CLOSURE, fidx))
+        let nm = c.src_text(st.a, st.b)
+        c.emit_store_name(nm)
+        c.emit(I0(OP_POP))
+        return
+    }
+    if k == NK_IF {
+        c.compile_expr(st.a)
+        let jfalse = c.pc()
+        c.emit(IA(OP_JIF_FALSE, 0u32))
+        c.compile_stmt(st.b)
+        if st.c != 0u32 {
+            let jend = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            let else_pc = c.pc()
+            c.patch(jfalse, else_pc)
+            c.compile_stmt(st.c)
+            let end_pc = c.pc()
+            c.patch(jend, end_pc)
+        } else {
+            let end_pc = c.pc()
+            c.patch(jfalse, end_pc)
+        }
+        return
+    }
+    if k == NK_WHILE {
+        c.push_loop()
+        let cond_pc = c.pc()
+        c.compile_expr(st.a)
+        let jexit = c.pc()
+        c.emit(IA(OP_JIF_FALSE, 0u32))
+        c.compile_stmt(st.b)
+        c.emit(IA(OP_JUMP, cond_pc))
+        let end_pc = c.pc()
+        c.patch(jexit, end_pc)
+        c.finish_loop(end_pc, cond_pc)
+        c.pop_loop()
+        return
+    }
+    if k == NK_DOWHILE {
+        c.push_loop()
+        let body_pc = c.pc()
+        c.compile_stmt(st.a)
+        let cont_pc = c.pc()
+        c.compile_expr(st.b)
+        c.emit(IA(OP_JIF_TRUE, body_pc))
+        let end_pc = c.pc()
+        c.finish_loop(end_pc, cont_pc)
+        c.pop_loop()
+        return
+    }
+    if k == NK_FOR {
+        c.push_scope()
+        if st.a != 0u32 {
+            let init = c.node(st.a)
+            if init.kind == NK_DECL {
+                let dns = c.list_items(init.b)
+                let i = 0u64
+                while i < dns.len() {
+                    let dn = c.node(dns[i])
+                    c.register_pattern(dn.a)
+                    i += 1u64
+                }
+            }
+            c.compile_stmt(st.a)
+        }
+        c.push_loop()
+        let cond_pc = c.pc()
+        let jexit: u32 = 0u32
+        let has_cond: bool = st.b != 0u32
+        if has_cond {
+            c.compile_expr(st.b)
+            jexit = c.pc()
+            c.emit(IA(OP_JIF_FALSE, 0u32))
+        }
+        c.compile_stmt(st.d)
+        let cont_pc = c.pc()
+        c.finish_loop(0u32, cont_pc)
+        if st.c != 0u32 {
+            c.compile_expr(st.c)
+            c.emit(I0(OP_POP))
+        }
+        c.emit(IA(OP_JUMP, cond_pc))
+        let end_pc = c.pc()
+        if has_cond {
+            c.patch(jexit, end_pc)
+        }
+        let fi: u64 = c.cur.to_u64()
+        let li: u64 = c.frames[fi].loops.len() - 1u64
+        let bps: Vec<u32> = c.frames[fi].loops[li].break_patches.clone()
+        let bi = 0u64
+        while bi < bps.len() {
+            c.patch(bps[bi], end_pc)
+            bi += 1u64
+        }
+        c.pop_loop()
+        c.pop_scope()
+        return
+    }
+    if k == NK_FOROF {
+        c.compile_forof(st, sid)
+        return
+    }
+    if k == NK_RETURN {
+        if st.a != 0u32 {
+            c.compile_expr(st.a)
+        } else {
+            c.emit(I0(OP_CONST_UNDEF))
+        }
+        let rt = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.run_finalizers_to(0u64)
+        c.emit(IA(OP_TEMP_GET, rt))
+        c.emit(I0(OP_RETURN))
+        return
+    }
+    if k == NK_BREAK {
+        let label = c.src_text(st.a, st.b)
+        let idx = c.find_loop_index(label, false)
+        if idx >= 0i64 {
+            let fi: u64 = c.cur.to_u64()
+            let fd: u64 = c.frames[fi].loops[idx.to_u64()].fin_depth
+            let hloop: u64 = c.frames[fi].loops[idx.to_u64()].handler_depth
+            c.run_finalizers_to(fd)
+            let hnow: u64 = c.cur_handler_depth()
+            if hnow > hloop {
+                c.emit_pop_handlers(hnow - hloop)
+            }
+            let at = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            c.add_break_at(idx.to_u64(), at)
+        }
+        return
+    }
+    if k == NK_CONTINUE {
+        let label = c.src_text(st.a, st.b)
+        let idx = c.find_loop_index(label, true)
+        if idx >= 0i64 {
+            let fi: u64 = c.cur.to_u64()
+            let fd: u64 = c.frames[fi].loops[idx.to_u64()].fin_depth
+            let hloop: u64 = c.frames[fi].loops[idx.to_u64()].handler_depth
+            c.run_finalizers_to(fd)
+            let hnow: u64 = c.cur_handler_depth()
+            if hnow > hloop {
+                c.emit_pop_handlers(hnow - hloop)
+            }
+            if c.loop_has_target_at(idx.to_u64()) {
+                c.emit(IA(OP_JUMP, c.loop_target_at(idx.to_u64())))
+            } else {
+                let at = c.pc()
+                c.emit(IA(OP_JUMP, 0u32))
+                c.add_continue_at(idx.to_u64(), at)
+            }
+        }
+        return
+    }
+    if k == NK_THROW {
+        c.compile_expr(st.a)
+        c.emit(I0(OP_THROW))
+        return
+    }
+    if k == NK_TRY {
+        c.compile_try(st)
+        return
+    }
+    if k == NK_LABEL {
+        let label = c.src_text(st.a, st.b)
+        let inner = c.node(st.c)
+        if inner.kind == NK_WHILE || inner.kind == NK_DOWHILE || inner.kind == NK_FOR || inner.kind == NK_FOROF {
+            let fi: u64 = c.cur.to_u64()
+            c.frames[fi].pending_label = label
+            c.compile_stmt(st.c)
+            return
+        }
+        c.push_ctx(label, false)
+        c.compile_stmt(st.c)
+        let end_pc = c.pc()
+        c.finish_loop(end_pc, end_pc)
+        c.pop_loop()
+        return
+    }
+    if k == NK_SWITCH {
+        c.compile_switch(st)
+        return
+    }
+    // unknown statement: skip
+}
+
+fn Compiler.compile_switch(mut c: Compiler, st: Node) {
+    let cases = c.list_items(st.b)
+    let dt = c.alloc_temp()
+    c.compile_expr(st.a)
+    c.emit(IA(OP_TEMP_SET, dt))
+    c.push_scope()
+    let ci = 0u64
+    while ci < cases.len() {
+        let cs = c.node(cases[ci])
+        c.declare_list(cs.b)
+        ci += 1u64
+    }
+    c.push_ctx("", false)
+    let match_jumps: Vec<u32> = Vec.new<u32>()
+    let default_idx: i64 = -1i64
+    // mutable counter to capture default index
+    let def_i: Vec<i64> = Vec.new<i64>()
+    def_i.push(-1i64)
+    let i = 0u64
+    while i < cases.len() {
+        let cs = c.node(cases[i])
+        if cs.c != 0u32 {
+            def_i[0] = i.to_i64()
+        } else {
+            c.emit(IA(OP_TEMP_GET, dt))
+            c.compile_expr(cs.a)
+            c.emit(IA(OP_BINARY, B_SEQ))
+            let skip = c.pc()
+            c.emit(IA(OP_JIF_FALSE, 0u32))
+            let jm = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            match_jumps.push(jm)
+            let next_t = c.pc()
+            c.patch(skip, next_t)
+        }
+        i += 1u64
+    }
+    let default_jump = c.pc()
+    c.emit(IA(OP_JUMP, 0u32))
+    let body_pcs: Vec<u32> = Vec.new<u32>()
+    i = 0u64
+    while i < cases.len() {
+        let cs = c.node(cases[i])
+        body_pcs.push(c.pc())
+        c.compile_list(cs.b)
+        i += 1u64
+    }
+    let end_pc = c.pc()
+    let mi = 0u64
+    let mj = 0u64
+    i = 0u64
+    while i < cases.len() {
+        let cs = c.node(cases[i])
+        if cs.c == 0u32 {
+            c.patch(match_jumps[mj], body_pcs[i])
+            mj += 1u64
+        }
+        i += 1u64
+    }
+    if def_i[0] >= 0i64 {
+        c.patch(default_jump, body_pcs[def_i[0].to_u64()])
+    } else {
+        c.patch(default_jump, end_pc)
+    }
+    c.finish_loop(end_pc, end_pc)
+    c.pop_loop()
+    c.pop_scope()
+}
+
+fn Compiler.compile_list_value(mut c: Compiler, list_id: u32) {
+    let items = c.list_items(list_id)
+    if items.len() == 0u64 {
+        c.emit(I0(OP_CONST_UNDEF))
+        return
+    }
+    let i = 0u64
+    while i + 1u64 < items.len() {
+        c.compile_stmt(items[i])
+        i += 1u64
+    }
+    c.compile_stmt_value(items[items.len() - 1u64])
+}
+
+fn Compiler.compile_block_value(mut c: Compiler, block_id: u32) {
+    let b = c.node(block_id)
+    if b.kind != NK_BLOCK && b.kind != NK_PROGRAM {
+        c.compile_stmt_value(block_id)
+        return
+    }
+    c.push_scope()
+    c.declare_list(b.a)
+    c.compile_list_value(b.a)
+    c.pop_scope()
+}
+
+fn Compiler.compile_stmt_value(mut c: Compiler, sid: u32) {
+    let st = c.node(sid)
+    let k: u32 = st.kind
+    if k == NK_EXPRSTMT {
+        c.compile_expr(st.a)
+        return
+    }
+    if k == NK_PROGRAM || k == NK_BLOCK {
+        c.compile_block_value(sid)
+        return
+    }
+    if k == NK_IF {
+        c.compile_expr(st.a)
+        let jfalse = c.pc()
+        c.emit(IA(OP_JIF_FALSE, 0u32))
+        c.compile_stmt_value(st.b)
+        let jend = c.pc()
+        c.emit(IA(OP_JUMP, 0u32))
+        let else_pc = c.pc()
+        c.patch(jfalse, else_pc)
+        if st.c != 0u32 {
+            c.compile_stmt_value(st.c)
+        } else {
+            c.emit(I0(OP_CONST_UNDEF))
+        }
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+        return
+    }
+    if k == NK_WHILE {
+        let rt = c.alloc_temp()
+        c.emit(I0(OP_CONST_UNDEF))
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.push_loop()
+        let cond_pc = c.pc()
+        c.compile_expr(st.a)
+        let jexit = c.pc()
+        c.emit(IA(OP_JIF_FALSE, 0u32))
+        c.compile_stmt_value(st.b)
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.emit(IA(OP_JUMP, cond_pc))
+        let end_pc = c.pc()
+        c.patch(jexit, end_pc)
+        c.finish_loop(end_pc, cond_pc)
+        c.pop_loop()
+        c.emit(IA(OP_TEMP_GET, rt))
+        return
+    }
+    if k == NK_DOWHILE {
+        let rt = c.alloc_temp()
+        c.emit(I0(OP_CONST_UNDEF))
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.push_loop()
+        let body_pc = c.pc()
+        c.compile_stmt_value(st.a)
+        c.emit(IA(OP_TEMP_SET, rt))
+        let cont_pc = c.pc()
+        c.compile_expr(st.b)
+        c.emit(IA(OP_JIF_TRUE, body_pc))
+        let end_pc = c.pc()
+        c.finish_loop(end_pc, cont_pc)
+        c.pop_loop()
+        c.emit(IA(OP_TEMP_GET, rt))
+        return
+    }
+    if k == NK_FOR {
+        c.push_scope()
+        if st.a != 0u32 {
+            let init = c.node(st.a)
+            if init.kind == NK_DECL {
+                let dns = c.list_items(init.b)
+                let ii = 0u64
+                while ii < dns.len() {
+                    let dn = c.node(dns[ii])
+                    c.register_pattern(dn.a)
+                    ii += 1u64
+                }
+            }
+            c.compile_stmt(st.a)
+        }
+        let rt = c.alloc_temp()
+        c.emit(I0(OP_CONST_UNDEF))
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.push_loop()
+        let cond_pc = c.pc()
+        let jexit: u32 = 0u32
+        let has_cond: bool = st.b != 0u32
+        if has_cond {
+            c.compile_expr(st.b)
+            jexit = c.pc()
+            c.emit(IA(OP_JIF_FALSE, 0u32))
+        }
+        c.compile_stmt_value(st.d)
+        c.emit(IA(OP_TEMP_SET, rt))
+        let cont_pc = c.pc()
+        c.finish_loop(0u32, cont_pc)
+        if st.c != 0u32 {
+            c.compile_expr(st.c)
+            c.emit(I0(OP_POP))
+        }
+        c.emit(IA(OP_JUMP, cond_pc))
+        let end_pc = c.pc()
+        if has_cond {
+            c.patch(jexit, end_pc)
+        }
+        let fi: u64 = c.cur.to_u64()
+        let li: u64 = c.frames[fi].loops.len() - 1u64
+        let bps: Vec<u32> = c.frames[fi].loops[li].break_patches.clone()
+        let bi = 0u64
+        while bi < bps.len() {
+            c.patch(bps[bi], end_pc)
+            bi += 1u64
+        }
+        c.pop_loop()
+        c.pop_scope()
+        c.emit(IA(OP_TEMP_GET, rt))
+        return
+    }
+    if k == NK_FOROF {
+        let kind: u32 = st.d & 15u32
+        let decl_kind: u32 = st.d / 16u32
+        c.push_scope()
+        if decl_kind != 0u32 {
+            c.register_pattern(st.a)
+        }
+        c.compile_expr(st.b)
+        if kind == FOR_AWAIT {
+            c.emit(I0(OP_AWAIT))
+        }
+        c.emit(IA(OP_ITER_INIT, kind))
+        let src_t = c.alloc_temp()
+        let idx_t = c.alloc_temp()
+        let rt = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, src_t))
+        c.emit(INum(0.0))
+        c.emit(IA(OP_TEMP_SET, idx_t))
+        c.emit(I0(OP_CONST_UNDEF))
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.push_loop()
+        let loop_pc = c.pc()
+        let next_ins = c.pc()
+        c.emit(IABCD(OP_ITER_NEXT, src_t, idx_t, 0u32, kind))
+        if kind == FOR_AWAIT {
+            c.emit(I0(OP_AWAIT))
+        }
+        c.bind_pattern(st.a)
+        c.compile_stmt_value(st.c)
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.emit(IA(OP_JUMP, loop_pc))
+        let done_pc = c.pc()
+        c.patch_c(next_ins, done_pc)
+        c.finish_loop(done_pc, loop_pc)
+        c.pop_loop()
+        c.pop_scope()
+        c.emit(IA(OP_TEMP_GET, rt))
+        return
+    }
+    if k == NK_TRY {
+        c.compile_try_value(st)
+        return
+    }
+    if k == NK_LABEL {
+        let label = c.src_text(st.a, st.b)
+        let inner = c.node(st.c)
+        if inner.kind == NK_WHILE || inner.kind == NK_DOWHILE || inner.kind == NK_FOR || inner.kind == NK_FOROF {
+            let fi: u64 = c.cur.to_u64()
+            c.frames[fi].pending_label = label
+            c.compile_stmt_value(st.c)
+            return
+        }
+        c.push_ctx(label, false)
+        c.compile_stmt(st.c)
+        let end_pc = c.pc()
+        c.finish_loop(end_pc, end_pc)
+        c.pop_loop()
+        c.emit(I0(OP_CONST_UNDEF))
+        return
+    }
+    if k == NK_SWITCH {
+        c.compile_switch(st)
+        c.emit(I0(OP_CONST_UNDEF))
+        return
+    }
+    c.compile_stmt(sid)
+    c.emit(I0(OP_CONST_UNDEF))
+}
+
+fn Compiler.compile_try_value(mut c: Compiler, st: Node) {
+    let rt = c.alloc_temp()
+    if st.d == 0u32 {
+        let try_ins = c.pc()
+        c.emit(IA(OP_TRY_PUSH, 0u32))
+        c.enter_handler()
+        c.compile_block_value(st.a)
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.emit(I0(OP_TRY_POP))
+        c.leave_handler()
+        let jend = c.pc()
+        c.emit(IA(OP_JUMP, 0u32))
+        let catch_pc = c.pc()
+        c.patch(try_ins, catch_pc)
+        c.push_scope()
+        if st.b != 0u32 {
+            c.register_pattern(st.b)
+            c.bind_pattern(st.b)
+        } else {
+            c.emit(I0(OP_POP))
+        }
+        c.compile_block_value(st.c)
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.pop_scope()
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+        c.emit(IA(OP_TEMP_GET, rt))
+        return
+    }
+    let fin: u32 = st.d
+    c.push_finalizer(fin)
+    let outer_ins = c.pc()
+    c.emit(IA(OP_TRY_PUSH, 0u32))
+    c.enter_handler()
+    if st.c != 0u32 {
+        let inner_ins = c.pc()
+        c.emit(IA(OP_TRY_PUSH, 0u32))
+        c.enter_handler()
+        c.compile_block_value(st.a)
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.emit(I0(OP_TRY_POP))
+        c.leave_handler()
+        let jinner = c.pc()
+        c.emit(IA(OP_JUMP, 0u32))
+        let catch_pc = c.pc()
+        c.patch(inner_ins, catch_pc)
+        c.push_scope()
+        if st.b != 0u32 {
+            c.register_pattern(st.b)
+            c.bind_pattern(st.b)
+        } else {
+            c.emit(I0(OP_POP))
+        }
+        c.compile_block_value(st.c)
+        c.emit(IA(OP_TEMP_SET, rt))
+        c.pop_scope()
+        let inner_end = c.pc()
+        c.patch(jinner, inner_end)
+    } else {
+        c.compile_block_value(st.a)
+        c.emit(IA(OP_TEMP_SET, rt))
+    }
+    c.emit(I0(OP_TRY_POP))
+    c.leave_handler()
+    c.pop_finalizer()
+    c.compile_block(fin)
+    c.emit(IA(OP_TEMP_GET, rt))
+    let jend = c.pc()
+    c.emit(IA(OP_JUMP, 0u32))
+    let catch_pc = c.pc()
+    c.patch(outer_ins, catch_pc)
+    let et = c.alloc_temp()
+    c.emit(IA(OP_TEMP_SET, et))
+    c.compile_block(fin)
+    c.emit(IA(OP_TEMP_GET, et))
+    c.emit(I0(OP_THROW))
+    let end_pc = c.pc()
+    c.patch(jend, end_pc)
+}
+
+fn Compiler.compile_try_core(mut c: Compiler, st: Node) {
+    let try_ins = c.pc()
+    c.emit(IA(OP_TRY_PUSH, 0u32))
+    c.enter_handler()
+    c.compile_block(st.a)
+    c.emit(I0(OP_TRY_POP))
+    c.leave_handler()
+    let jend = c.pc()
+    c.emit(IA(OP_JUMP, 0u32))
+    let catch_pc = c.pc()
+    c.patch(try_ins, catch_pc)
+    if st.c != 0u32 {
+        c.push_scope()
+        if st.b != 0u32 {
+            c.register_pattern(st.b)
+            c.bind_pattern(st.b)
+        } else {
+            c.emit(I0(OP_POP))
+        }
+        c.compile_block(st.c)
+        c.pop_scope()
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+    }
+}
+
+fn Compiler.compile_try(mut c: Compiler, st: Node) {
+    if st.d == 0u32 {
+        c.compile_try_core(st)
+        return
+    }
+    let fin: u32 = st.d
+    c.push_finalizer(fin)
+    let outer_ins = c.pc()
+    c.emit(IA(OP_TRY_PUSH, 0u32))
+    c.enter_handler()
+    if st.c != 0u32 {
+        c.compile_try_core(st)
+    } else {
+        c.compile_block(st.a)
+    }
+    c.emit(I0(OP_TRY_POP))
+    c.leave_handler()
+    c.pop_finalizer()
+    // normal completion: run finally, then skip the exception path
+    c.compile_block(fin)
+    let jend = c.pc()
+    c.emit(IA(OP_JUMP, 0u32))
+    let catch_pc = c.pc()
+    c.patch(outer_ins, catch_pc)
+    let et = c.alloc_temp()
+    c.emit(IA(OP_TEMP_SET, et))
+    c.compile_block(fin)
+    c.emit(IA(OP_TEMP_GET, et))
+    c.emit(I0(OP_THROW))
+    let end_pc = c.pc()
+    c.patch(jend, end_pc)
+}
+
+fn Compiler.compile_forof(mut c: Compiler, st: Node, _sid: u32) {
+    let kind: u32 = st.d & 15u32
+    let decl_kind: u32 = st.d / 16u32
+    c.push_scope()
+    if decl_kind != 0u32 {
+        c.register_pattern(st.a)
+    }
+    c.compile_expr(st.b)
+    if kind == FOR_AWAIT {
+        c.emit(I0(OP_AWAIT))
+    }
+    c.emit(IA(OP_ITER_INIT, kind))
+    let src_t = c.alloc_temp()
+    let idx_t = c.alloc_temp()
+    c.emit(IA(OP_TEMP_SET, src_t))
+    c.emit(INum(0.0))
+    c.emit(IA(OP_TEMP_SET, idx_t))
+    c.push_loop()
+    let loop_pc = c.pc()
+    let next_ins = c.pc()
+    let result_ins: u32 = 0u32
+    if kind == FOR_AWAIT {
+        c.emit(IABCD(OP_ITER_ASYNC_FETCH, src_t, idx_t, 0u32, kind))
+        c.emit(I0(OP_AWAIT))
+        result_ins = c.pc()
+        c.emit(IABCD(OP_ITER_ASYNC_RESULT, 0u32, 0u32, 0u32, 0u32))
+        let fast_pc = c.pc()
+        c.patch_d(next_ins, fast_pc)
+        c.emit(I0(OP_AWAIT))
+    } else {
+        c.emit(IABCD(OP_ITER_NEXT, src_t, idx_t, 0u32, kind))
+    }
+    c.bind_pattern(st.a)
+    c.compile_stmt(st.c)
+    c.emit(IA(OP_JUMP, loop_pc))
+    let done_pc = c.pc()
+    c.patch_c(next_ins, done_pc)
+    if kind == FOR_AWAIT {
+        c.patch_c(result_ins, done_pc)
+    }
+    c.finish_loop(done_pc, loop_pc)
+    c.pop_loop()
+    c.pop_scope()
+}
+
+// ----- functions -----
+
+fn Compiler.compile_function(mut c: Compiler, fn_node: Node, name: str) -> u32 {
+    let flags: u32 = fn_node.c
+    c.push_frame(flags, name)
+    let is_arrow: bool = (flags & FN_ARROW) != 0u32
+    if !is_arrow {
+        // implicit arguments object and lexical this storage
+        c.declare("arguments")
+        c.declare("@this")
+    }
+    let params = c.list_items(fn_node.a)
+    // register all parameter names first
+    let i = 0u64
+    while i < params.len() {
+        let p = c.node(params[i])
+        c.register_pattern(p.a)
+        i += 1u64
+    }
+    if !is_arrow {
+        c.emit(IA(OP_ARG_REST, 0u32))
+        c.emit_store_name("arguments")
+        c.emit(I0(OP_POP))
+        c.emit(I0(OP_THIS))
+        c.emit_store_name("@this")
+        c.emit(I0(OP_POP))
+    }
+    // prologue: bind arguments
+    let idx: u32 = 0u32
+    i = 0u64
+    while i < params.len() {
+        let p = c.node(params[i])
+        if (p.d & PARAM_REST) != 0u32 {
+            c.emit(IA(OP_ARG_REST, idx))
+            c.bind_pattern(p.a)
+        } else {
+            c.emit(IA(OP_LOAD_ARG, idx))
+            if p.b != 0u32 {
+                c.emit(I0(OP_DUP))
+                let jnot = c.pc()
+                c.emit(IA(OP_JIF_NOT_UNDEF, 0u32))
+                c.emit(I0(OP_POP))
+                c.compile_expr(p.b)
+                let after = c.pc()
+                c.patch(jnot, after)
+            }
+            c.bind_pattern(p.a)
+        }
+        idx += 1u32
+        i += 1u64
+    }
+    let body = c.node(fn_node.b)
+    if body.kind == NK_BLOCK || body.kind == NK_PROGRAM {
+        c.hoist_var_list(body.a)
+        c.declare_list(body.a)
+        c.compile_list(body.a)
+    }
+    c.emit(I0(OP_CONST_UNDEF))
+    c.emit(I0(OP_RETURN))
+    let f = c.pop_frame()
+    let fidx: u32 = c.protos.len().to_u32()
+    c.protos.push(FuncProto { code: f.code, slots: f.slot_next, temps: f.temp_next, flags: f.flags, name: f.name })
+    fidx
+}
+
+// ----- patterns -----
+
+fn Compiler.emit_store_name(mut c: Compiler, name: str) {
+    match c.lookup(name) {
+        .Some(loc) => {
+            c.emit(IAB(OP_STORE_LOCAL, loc.0, loc.1))
+        }
+        .None => {
+            let idx = c.intern(name)
+            c.emit(IA(OP_STORE_GLOBAL, idx))
+        }
+    }
+}
+
+fn Compiler.emit_load_name(mut c: Compiler, name: str) {
+    match c.lookup(name) {
+        .Some(loc) => {
+            c.emit(IAB(OP_LOAD_LOCAL, loc.0, loc.1))
+        }
+        .None => {
+            let idx = c.intern(name)
+            c.emit(IA(OP_LOAD_GLOBAL, idx))
+        }
+    }
+}
+
+/// Consumes the value on top of the stack and assigns it according to `pid`.
+fn Compiler.bind_pattern(mut c: Compiler, pid: u32) {
+    let p = c.node(pid)
+    if p.kind == NK_PAT_IDENT {
+        let nm = c.src_text(p.a, p.b)
+        c.emit_store_name(nm)
+        c.emit(I0(OP_POP))
+        return
+    }
+    if p.kind == NK_PAT_DEFAULT {
+        c.emit(I0(OP_DUP))
+        let jnot = c.pc()
+        c.emit(IA(OP_JIF_NOT_UNDEF, 0u32))
+        c.emit(I0(OP_POP))
+        c.compile_expr(p.b)
+        let after = c.pc()
+        c.patch(jnot, after)
+        c.bind_pattern(p.a)
+        return
+    }
+    if p.kind == NK_PAT_REST {
+        c.bind_pattern(p.a)
+        return
+    }
+    if p.kind == NK_PAT_ARRAY {
+        let items = c.list_items(p.a)
+        let i = 0u64
+        while i < items.len() {
+            let it = c.node(items[i])
+            if it.kind == NK_PAT_REST {
+                c.emit(I0(OP_DUP))
+                c.emit(INum(i.to_f64()))
+                c.emit(I0(OP_REST_FROM))
+                c.bind_pattern(it.a)
+                i += 1u64
+                break
+            }
+            c.emit(I0(OP_DUP))
+            c.emit(INum(i.to_f64()))
+            c.emit(I0(OP_GET_ELEM))
+            c.bind_pattern(items[i])
+            i += 1u64
+        }
+        c.emit(I0(OP_POP))
+        return
+    }
+    if p.kind == NK_PAT_OBJECT {
+        let items = c.list_items(p.a)
+        let seen: Vec<str> = Vec.new<str>()
+        let i = 0u64
+        while i < items.len() {
+            let it = c.node(items[i])
+            if it.kind == NK_PAT_REST {
+                c.emit(I0(OP_DUP))
+                c.emit(I0(OP_CLONE_OBJ))
+                let si = 0u64
+                while si < seen.len() {
+                    let kidx = c.intern(seen[si].clone())
+                    c.emit(I0(OP_DUP))
+                    c.emit(IA(OP_CONST_STR, kidx))
+                    c.emit(I0(OP_DELETE_PROP))
+                    si += 1u64
+                }
+                c.bind_pattern(it.a)
+                i += 1u64
+                continue
+            }
+            if it.kind == NK_PAT_PROP {
+                let key: str = if it.d == 1u32 {
+                    c.pool_text(it.a, it.b)
+                } else {
+                    c.src_text(it.a, it.b)
+                }
+                let kidx = c.intern(key.clone())
+                c.emit(I0(OP_DUP))
+                c.emit(IA(OP_CONST_STR, kidx))
+                c.emit(I0(OP_GET_PROP))
+                c.bind_pattern(it.c)
+                seen.push(key)
+                i += 1u64
+                continue
+            }
+            i += 1u64
+        }
+        c.emit(I0(OP_POP))
+        return
+    }
+    c.emit(I0(OP_POP))
+}
+
+// ----- expressions -----
+
+fn Compiler.compile_expr(mut c: Compiler, eid: u32) {
+    let e = c.node(eid)
+    let k: u32 = e.kind
+    if k == NK_NUM {
+        c.emit(INum(e.num))
+        return
+    }
+    if k == NK_STR {
+        let s = c.pool_text(e.a, e.b)
+        let idx = c.intern(s)
+        c.emit(IA(OP_CONST_STR, idx))
+        return
+    }
+    if k == NK_BOOL {
+        c.emit(IA(OP_CONST_BOOL, e.a))
+        return
+    }
+    if k == NK_NULL {
+        c.emit(I0(OP_CONST_NULL))
+        return
+    }
+    if k == NK_UNDEF {
+        c.emit(I0(OP_CONST_UNDEF))
+        return
+    }
+    if k == NK_THIS {
+        match c.lookup("@this") {
+            .Some(loc) => { c.emit(IAB(OP_LOAD_LOCAL, loc.0, loc.1)) }
+            .None => { c.emit(I0(OP_THIS)) }
+        }
+        return
+    }
+    if k == NK_IDENT {
+        let nm = c.src_text(e.a, e.b)
+        c.emit_load_name(nm)
+        return
+    }
+    if k == NK_ARRAY {
+        c.emit(I0(OP_NEW_ARRAY))
+        let items = c.list_items(e.a)
+        let i = 0u64
+        while i < items.len() {
+            let it = c.node(items[i])
+            if it.kind == NK_SPREAD {
+                c.compile_expr(it.a)
+                c.emit(I0(OP_ARRAY_SPREAD))
+            } else {
+                c.compile_expr(items[i])
+                c.emit(I0(OP_ARRAY_PUSH))
+            }
+            i += 1u64
+        }
+        return
+    }
+    if k == NK_OBJECT {
+        c.emit(I0(OP_NEW_OBJECT))
+        let items = c.list_items(e.a)
+        let i = 0u64
+        while i < items.len() {
+            let it = c.node(items[i])
+            if it.kind == NK_SPREAD {
+                c.compile_expr(it.a)
+                c.emit(I0(OP_OBJECT_SPREAD))
+            } else if it.kind == NK_PROP {
+                if it.d == 2u32 {
+                    c.compile_expr(it.a)
+                } else {
+                    let key: str = if it.d == 1u32 {
+                        c.pool_text(it.a, it.b)
+                    } else {
+                        c.src_text(it.a, it.b)
+                    }
+                    let kidx = c.intern(key)
+                    c.emit(IA(OP_CONST_STR, kidx))
+                }
+                c.compile_expr(it.c)
+                c.emit(I0(OP_OBJECT_SET))
+            }
+            i += 1u64
+        }
+        return
+    }
+    if k == NK_FUNC {
+        let fidx = c.compile_function(e, "")
+        c.emit(IA(OP_MAKE_CLOSURE, fidx))
+        return
+    }
+    if k == NK_UNARY {
+        c.compile_expr(e.b)
+        c.emit(IA(OP_UNARY, e.a))
+        return
+    }
+    if k == NK_BINARY {
+        c.compile_expr(e.b)
+        c.compile_expr(e.c)
+        c.emit(IA(OP_BINARY, e.a))
+        return
+    }
+    if k == NK_LOGICAL {
+        c.compile_expr(e.b)
+        c.emit(I0(OP_DUP))
+        if e.a == L_NULLISH {
+            let jrhs = c.pc()
+            c.emit(IA(OP_JIF_NULLISH, 0u32))
+            let jend = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            let rhs_pc = c.pc()
+            c.patch(jrhs, rhs_pc)
+            c.emit(I0(OP_POP))
+            c.compile_expr(e.c)
+            let end_pc = c.pc()
+            c.patch(jend, end_pc)
+            return
+        }
+        let jend = c.pc()
+        if e.a == L_AND {
+            c.emit(IA(OP_JIF_FALSE, 0u32))
+        } else {
+            c.emit(IA(OP_JIF_TRUE, 0u32))
+        }
+        c.emit(I0(OP_POP))
+        c.compile_expr(e.c)
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+        return
+    }
+    if k == NK_COND {
+        c.compile_expr(e.a)
+        c.emit(I0(OP_DUP))
+        let jfalse = c.pc()
+        c.emit(IA(OP_JIF_FALSE, 0u32))
+        c.emit(I0(OP_POP))
+        c.compile_expr(e.b)
+        let jend = c.pc()
+        c.emit(IA(OP_JUMP, 0u32))
+        let else_pc = c.pc()
+        c.patch(jfalse, else_pc)
+        c.emit(I0(OP_POP))
+        c.compile_expr(e.c)
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+        return
+    }
+    if k == NK_ASSIGN {
+        c.compile_assign(e)
+        return
+    }
+    if k == NK_MEMBER {
+        c.compile_member(e)
+        return
+    }
+    if k == NK_INDEX {
+        c.compile_index(e)
+        return
+    }
+    if k == NK_CALL {
+        c.compile_call(e)
+        return
+    }
+    if k == NK_NEW {
+        c.compile_new(e)
+        return
+    }
+    if k == NK_AWAIT {
+        c.compile_expr(e.a)
+        c.emit(I0(OP_AWAIT))
+        return
+    }
+    if k == NK_SEQ {
+        let items = c.list_items(e.a)
+        let i = 0u64
+        while i < items.len() {
+            c.compile_expr(items[i])
+            if i + 1u64 < items.len() {
+                c.emit(I0(OP_POP))
+            }
+            i += 1u64
+        }
+        return
+    }
+    if k == NK_UPDATE {
+        c.compile_update(e)
+        return
+    }
+    // unknown expression yields undefined
+    c.emit(I0(OP_CONST_UNDEF))
+}
+
+fn Compiler.compile_member(mut c: Compiler, e: Node) {
+    c.compile_expr(e.a)
+    if (e.d & OPTIONAL) != 0u32 {
+        c.emit(I0(OP_DUP))
+        let jnull = c.pc()
+        c.emit(IA(OP_JIF_NULLISH, 0u32))
+        c.emit(I0(OP_POP))
+        let nm = c.src_text(e.b, e.c)
+        let idx = c.intern(nm)
+        c.emit(IA(OP_CONST_STR, idx))
+        c.emit(I0(OP_GET_PROP))
+        let jend = c.pc()
+        c.emit(IA(OP_JUMP, 0u32))
+        let null_pc = c.pc()
+        c.patch(jnull, null_pc)
+        c.emit(I0(OP_POP))
+        c.emit(I0(OP_CONST_UNDEF))
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+        return
+    }
+    let nm = c.src_text(e.b, e.c)
+    let idx = c.intern(nm)
+    c.emit(IA(OP_CONST_STR, idx))
+    c.emit(I0(OP_GET_PROP))
+}
+
+fn Compiler.compile_index(mut c: Compiler, e: Node) {
+    c.compile_expr(e.a)
+    c.compile_expr(e.b)
+    if (e.c & OPTIONAL) != 0u32 {
+        // Duplicate obj/key check is awkward; do obj null check before key load instead.
+        // This path is only reachable when parser set OPTIONAL on the INDEX node.
+        c.emit(I0(OP_GET_ELEM))
+        return
+    }
+    c.emit(I0(OP_GET_ELEM))
+}
+
+fn Compiler.compile_args(mut c: Compiler, args_id: u32) -> bool {
+    let items = c.list_items(args_id)
+    let has_spread = false
+    let i = 0u64
+    while i < items.len() {
+        if c.node(items[i]).kind == NK_SPREAD {
+            has_spread = true
+        }
+        i += 1u64
+    }
+    if !has_spread {
+        i = 0u64
+        while i < items.len() {
+            c.compile_expr(items[i])
+            i += 1u64
+        }
+        return false
+    }
+    c.emit(I0(OP_NEW_ARRAY))
+    i = 0u64
+    while i < items.len() {
+        let it = c.node(items[i])
+        if it.kind == NK_SPREAD {
+            c.compile_expr(it.a)
+            c.emit(I0(OP_ARRAY_SPREAD))
+        } else {
+            c.compile_expr(items[i])
+            c.emit(I0(OP_ARRAY_PUSH))
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn Compiler.compile_call(mut c: Compiler, e: Node) {
+    let callee = c.node(e.a)
+    let optional_call = (e.c & OPTIONAL) != 0u32
+    if callee.kind == NK_MEMBER {
+        c.compile_expr(callee.a)
+        let mem_optional = (callee.d & OPTIONAL) != 0u32
+        let null_patch: u32 = 0u32
+        let mut_has_null = false
+        if mem_optional {
+            c.emit(I0(OP_DUP))
+            null_patch = c.pc()
+            c.emit(IA(OP_JIF_NULLISH, 0u32))
+            mut_has_null = true
+        }
+        // preserve this, get method
+        c.emit(I0(OP_DUP))
+        let nm = c.src_text(callee.b, callee.c)
+        let idx = c.intern(nm)
+        c.emit(IA(OP_CONST_STR, idx))
+        c.emit(I0(OP_GET_PROP))
+        // stack: this, fn
+        if optional_call {
+            c.emit(I0(OP_DUP))
+            let jnull2 = c.pc()
+            c.emit(IA(OP_JIF_NULLISH, 0u32))
+            let spread = c.compile_args(e.b)
+            if spread {
+                c.emit(I0(OP_CALL_SPREAD))
+            } else {
+                let argc = c.list_items(e.b).len().to_u32()
+                c.emit(IA(OP_CALL, argc))
+            }
+            let jend = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            let null2_pc = c.pc()
+            c.patch(jnull2, null2_pc)
+            // stack: this, fn -> drop both, push undefined
+            c.emit(I0(OP_POP))
+            c.emit(I0(OP_POP))
+            c.emit(I0(OP_CONST_UNDEF))
+            let end_pc = c.pc()
+            c.patch(jend, end_pc)
+            if mem_optional {
+                // this path had obj null: stack [obj] duplicated? JIF popped dup, left obj
+                let jend2 = c.pc()
+                c.emit(IA(OP_JUMP, 0u32))
+                let null_pc = c.pc()
+                c.patch(null_patch, null_pc)
+                c.emit(I0(OP_POP))
+                c.emit(I0(OP_CONST_UNDEF))
+                let end2 = c.pc()
+                c.patch(jend2, end2)
+            }
+            return
+        }
+        let spread = c.compile_args(e.b)
+        if spread {
+            c.emit(I0(OP_CALL_SPREAD))
+        } else {
+            let argc = c.list_items(e.b).len().to_u32()
+            c.emit(IA(OP_CALL, argc))
+        }
+        if mem_optional {
+            let jend = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            let null_pc = c.pc()
+            c.patch(null_patch, null_pc)
+            c.emit(I0(OP_POP))
+            c.emit(I0(OP_CONST_UNDEF))
+            let end_pc = c.pc()
+            c.patch(jend, end_pc)
+        }
+        return
+    }
+    if callee.kind == NK_INDEX {
+        c.compile_expr(callee.a)
+        c.compile_expr(callee.b)
+        // stack: this, key -> need fn; duplicate both and GET_ELEM leaves this,key,fn
+        c.emit(I0(OP_DUP2))
+        c.emit(I0(OP_GET_ELEM))
+        // stack: this, key, fn -> need drop key while keep this,fn; use temps
+        let kt = c.alloc_temp()
+        let ft = c.alloc_temp()
+        let tt = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, ft)) // fn
+        c.emit(IA(OP_TEMP_SET, kt)) // key
+        c.emit(IA(OP_TEMP_SET, tt)) // this
+        c.emit(IA(OP_TEMP_GET, tt))
+        c.emit(IA(OP_TEMP_GET, ft))
+        let spread = c.compile_args(e.b)
+        if spread {
+            c.emit(I0(OP_CALL_SPREAD))
+        } else {
+            let argc = c.list_items(e.b).len().to_u32()
+            c.emit(IA(OP_CALL, argc))
+        }
+        return
+    }
+    if optional_call {
+        // evaluate callee into temp; null check before args
+        c.compile_expr(e.a)
+        c.emit(I0(OP_DUP))
+        let jnull = c.pc()
+        c.emit(IA(OP_JIF_NULLISH, 0u32))
+        let ft = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, ft))
+        c.emit(I0(OP_CONST_UNDEF))
+        c.emit(IA(OP_TEMP_GET, ft))
+        let spread = c.compile_args(e.b)
+        if spread {
+            c.emit(I0(OP_CALL_SPREAD))
+        } else {
+            let argc = c.list_items(e.b).len().to_u32()
+            c.emit(IA(OP_CALL, argc))
+        }
+        let jend = c.pc()
+        c.emit(IA(OP_JUMP, 0u32))
+        let null_pc = c.pc()
+        c.patch(jnull, null_pc)
+        c.emit(I0(OP_POP))
+        c.emit(I0(OP_CONST_UNDEF))
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+        return
+    }
+    c.emit(I0(OP_CONST_UNDEF))
+    c.compile_expr(e.a)
+    let spread = c.compile_args(e.b)
+    if spread {
+        c.emit(I0(OP_CALL_SPREAD))
+    } else {
+        let argc = c.list_items(e.b).len().to_u32()
+        c.emit(IA(OP_CALL, argc))
+    }
+}
+
+fn Compiler.compile_new(mut c: Compiler, e: Node) {
+    c.compile_expr(e.a)
+    let spread = c.compile_args(e.b)
+    if spread {
+        c.emit(I0(OP_NEW_SPREAD))
+    } else {
+        let argc = c.list_items(e.b).len().to_u32()
+        c.emit(IA(OP_NEW, argc))
+    }
+}
+
+fn assign_bin(op: u32) -> u32 {
+    if op == A_ADD { return B_ADD }
+    if op == A_SUB { return B_SUB }
+    if op == A_MUL { return B_MUL }
+    if op == A_DIV { return B_DIV }
+    if op == A_MOD { return B_MOD }
+    if op == A_POW { return B_POW }
+    if op == A_BAND { return B_BAND }
+    if op == A_BOR { return B_BOR }
+    if op == A_BXOR { return B_BXOR }
+    if op == A_SHL { return B_SHL }
+    if op == A_SHR { return B_SHR }
+    if op == A_USHR { return B_USHR }
+    255u32
+}
+
+fn Compiler.compile_assign(mut c: Compiler, e: Node) {
+    let op: u32 = e.a
+    let target = c.node(e.b)
+    let rhs = e.c
+    if op >= A_AND {
+        c.compile_logical_assign(target, rhs, op)
+        return
+    }
+    if target.kind == NK_IDENT {
+        let nm = c.src_text(target.a, target.b)
+        if op == A_SET {
+            c.compile_expr(rhs)
+            c.emit_store_name(nm)
+            return
+        }
+        c.emit_load_name(nm)
+        c.compile_expr(rhs)
+        c.emit(IA(OP_BINARY, assign_bin(op)))
+        c.emit_store_name(nm)
+        return
+    }
+    if target.kind == NK_MEMBER {
+        c.compile_expr(target.a)
+        let nm = c.src_text(target.b, target.c)
+        let kidx = c.intern(nm)
+        c.emit(IA(OP_CONST_STR, kidx))
+        if op == A_SET {
+            c.compile_expr(rhs)
+            c.emit(I0(OP_SET_PROP))
+            return
+        }
+        c.emit(I0(OP_DUP2))
+        c.emit(I0(OP_GET_PROP))
+        c.compile_expr(rhs)
+        c.emit(IA(OP_BINARY, assign_bin(op)))
+        c.emit(I0(OP_SET_PROP))
+        return
+    }
+    if target.kind == NK_INDEX {
+        c.compile_expr(target.a)
+        c.compile_expr(target.b)
+        if op == A_SET {
+            c.compile_expr(rhs)
+            c.emit(I0(OP_SET_ELEM))
+            return
+        }
+        c.emit(I0(OP_DUP2))
+        c.emit(I0(OP_GET_ELEM))
+        c.compile_expr(rhs)
+        c.emit(IA(OP_BINARY, assign_bin(op)))
+        c.emit(I0(OP_SET_ELEM))
+        return
+    }
+    // invalid target: evaluate rhs for side effects and discard
+    c.compile_expr(rhs)
+}
+
+fn Compiler.compile_logical_assign(mut c: Compiler, target: Node, rhs: u32, op: u32) {
+    if target.kind == NK_IDENT {
+        let nm = c.src_text(target.a, target.b)
+        c.emit_load_name(nm)
+        c.emit(I0(OP_DUP))
+        if op == A_NULLISH {
+            let jrhs = c.pc()
+            c.emit(IA(OP_JIF_NULLISH, 0u32))
+            let jend = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            let rhs_pc = c.pc()
+            c.patch(jrhs, rhs_pc)
+            c.emit(I0(OP_POP))
+            c.compile_expr(rhs)
+            c.emit_store_name(nm)
+            let end_pc = c.pc()
+            c.patch(jend, end_pc)
+            return
+        }
+        let jend = c.pc()
+        if op == A_AND {
+            c.emit(IA(OP_JIF_FALSE, 0u32))
+        } else {
+            c.emit(IA(OP_JIF_TRUE, 0u32))
+        }
+        c.emit(I0(OP_POP))
+        c.compile_expr(rhs)
+        c.emit_store_name(nm)
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+        return
+    }
+    if target.kind == NK_MEMBER || target.kind == NK_INDEX {
+        if target.kind == NK_MEMBER {
+            c.compile_expr(target.a)
+            let nm = c.src_text(target.b, target.c)
+            let kidx = c.intern(nm)
+            c.emit(IA(OP_CONST_STR, kidx))
+        } else {
+            c.compile_expr(target.a)
+            c.compile_expr(target.b)
+        }
+        c.emit(I0(OP_DUP2))
+        if target.kind == NK_MEMBER {
+            c.emit(I0(OP_GET_PROP))
+        } else {
+            c.emit(I0(OP_GET_ELEM))
+        }
+        c.emit(I0(OP_DUP))
+        if op == A_NULLISH {
+            let jrhs = c.pc()
+            c.emit(IA(OP_JIF_NULLISH, 0u32))
+            let sv = c.alloc_temp()
+            c.emit(IA(OP_TEMP_SET, sv))
+            c.emit(I0(OP_POP))
+            c.emit(I0(OP_POP))
+            c.emit(IA(OP_TEMP_GET, sv))
+            let jend = c.pc()
+            c.emit(IA(OP_JUMP, 0u32))
+            let rhs_pc = c.pc()
+            c.patch(jrhs, rhs_pc)
+            c.emit(I0(OP_POP))
+            c.compile_expr(rhs)
+            if target.kind == NK_MEMBER {
+                c.emit(I0(OP_SET_PROP))
+            } else {
+                c.emit(I0(OP_SET_ELEM))
+            }
+            let end_pc = c.pc()
+            c.patch(jend, end_pc)
+            return
+        }
+        let jskip = c.pc()
+        if op == A_AND {
+            c.emit(IA(OP_JIF_FALSE, 0u32))
+        } else {
+            c.emit(IA(OP_JIF_TRUE, 0u32))
+        }
+        c.emit(I0(OP_POP))
+        c.compile_expr(rhs)
+        if target.kind == NK_MEMBER {
+            c.emit(I0(OP_SET_PROP))
+        } else {
+            c.emit(I0(OP_SET_ELEM))
+        }
+        let jend = c.pc()
+        c.emit(IA(OP_JUMP, 0u32))
+        let short_pc = c.pc()
+        c.patch(jskip, short_pc)
+        let sv = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, sv))
+        c.emit(I0(OP_POP))
+        c.emit(I0(OP_POP))
+        c.emit(IA(OP_TEMP_GET, sv))
+        let end_pc = c.pc()
+        c.patch(jend, end_pc)
+        return
+    }
+    c.compile_expr(rhs)
+}
+
+fn Compiler.compile_update(mut c: Compiler, e: Node) {
+    let delta: f64 = if e.a == 0u32 { 1.0 } else { -1.0 }
+    let is_prefix: bool = e.c != 0u32
+    let target = c.node(e.b)
+    if target.kind == NK_IDENT {
+        let nm = c.src_text(target.a, target.b)
+        c.emit_load_name(nm)
+        if is_prefix {
+            c.emit(INum(delta))
+            c.emit(IA(OP_BINARY, B_ADD))
+            c.emit_store_name(nm)
+            return
+        }
+        let oldt = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, oldt))
+        c.emit(IA(OP_TEMP_GET, oldt))
+        c.emit(INum(delta))
+        c.emit(IA(OP_BINARY, B_ADD))
+        c.emit_store_name(nm)
+        c.emit(I0(OP_POP))
+        c.emit(IA(OP_TEMP_GET, oldt))
+        return
+    }
+    if target.kind == NK_MEMBER {
+        c.compile_expr(target.a)
+        let nm = c.src_text(target.b, target.c)
+        let kidx = c.intern(nm)
+        c.emit(IA(OP_CONST_STR, kidx))
+        c.emit(I0(OP_DUP2))
+        c.emit(I0(OP_GET_PROP))
+        if is_prefix {
+            c.emit(INum(delta))
+            c.emit(IA(OP_BINARY, B_ADD))
+            c.emit(I0(OP_SET_PROP))
+            return
+        }
+        let oldt = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, oldt))
+        c.emit(IA(OP_TEMP_GET, oldt))
+        c.emit(INum(delta))
+        c.emit(IA(OP_BINARY, B_ADD))
+        c.emit(I0(OP_SET_PROP))
+        c.emit(I0(OP_POP))
+        c.emit(IA(OP_TEMP_GET, oldt))
+        return
+    }
+    if target.kind == NK_INDEX {
+        c.compile_expr(target.a)
+        c.compile_expr(target.b)
+        c.emit(I0(OP_DUP2))
+        c.emit(I0(OP_GET_ELEM))
+        if is_prefix {
+            c.emit(INum(delta))
+            c.emit(IA(OP_BINARY, B_ADD))
+            c.emit(I0(OP_SET_ELEM))
+            return
+        }
+        let oldt = c.alloc_temp()
+        c.emit(IA(OP_TEMP_SET, oldt))
+        c.emit(IA(OP_TEMP_GET, oldt))
+        c.emit(INum(delta))
+        c.emit(IA(OP_BINARY, B_ADD))
+        c.emit(I0(OP_SET_ELEM))
+        c.emit(I0(OP_POP))
+        c.emit(IA(OP_TEMP_GET, oldt))
+        return
+    }
+    c.compile_expr(e.b)
+}

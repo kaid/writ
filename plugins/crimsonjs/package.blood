@@ -1,0 +1,7 @@
+/// `crimsonjs`: a Blood-native JavaScript subset engine (crimsonjs). v0.1 is an arena-based
+/// bytecode VM with async/await, Promises and a small ES subset; see SCOPE.md.
+Package {
+    name: "crimsonjs"
+    version: "0.1.0"
+    deps: []
+}

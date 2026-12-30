@@ -33,8 +33,8 @@ priv fn run_code(code: str) -> str needs { writ.core.Tools } {
     res.content
 }
 
-test "quickjs sandbox executes async code and basic output" {
-    provide { QuickJsSys } {
+test "crimsonjs sandbox executes async code and basic output" {
+    provide { std.sys.Clock = std.sys.Clock.Live } {
         let out: str = run_script("return 1 + 2", 64u64 * 1024u64 * 1024u64, 1000u64, { (_op: str, _payload: str) -> str => "{}" })
         assert out.contains("Script completed")
         assert out.contains("3")
@@ -52,7 +52,7 @@ test "quickjs sandbox executes async code and basic output" {
 }
 
 test "codemode hides MCP schemas from provider specs and calls base tools through JS" {
-    provide { QuickJsSys, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let specs = writ.core.Tools.specs()
         let has_codemode = false
         for s in specs {
@@ -68,7 +68,7 @@ test "codemode hides MCP schemas from provider specs and calls base tools throug
 }
 
 test "codemode discovers MCP tools lazily with compact signatures" {
-    provide { QuickJsSys, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let hits: str = run_code("const hits = await searchTools('invoices'); return hits.map(h => h.name + '|' + h.signature).join('\\n');")
         assert hits.contains("mcp__virtual__list_invoices")
         assert hits.contains("list_invoices(account_slug: string") || hits.contains("mcp__virtual__list_invoices(account_slug: string")
@@ -89,7 +89,7 @@ test "codemode discovers MCP tools lazily with compact signatures" {
 }
 
 test "codemode host store persists across script calls" {
-    provide { QuickJsSys, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let first: str = run_code("await store('k', {n: 7}); return (await load('k')).n;")
         assert first.contains("7")
         let second: str = run_code("return await load('k');")
@@ -98,7 +98,7 @@ test "codemode host store persists across script calls" {
 }
 
 test "codemode inner-call allowlist blocks unlisted tools while allowing listed ones" {
-    provide { QuickJsSys, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true, allowlist: "echo,mcp__virtual__get_*" }) } {
+    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true, allowlist: "echo,mcp__virtual__get_*" }) } {
         let ok: str = run_code("return await tools.echo({text: 'yes'});")
         assert ok.contains("echo:")
         let denied: str = run_code("try { await tools.mcp__virtual__list_invoices({account_slug: 'x'}); return 'unexpected'; } catch (e) { return String(e.message || e); }")

@@ -1,0 +1,159 @@
+/// Flat AST arena for crimsonjs. Nodes are fixed-size records referenced by id (0 = none).
+namespace crimsonjs
+
+// Node kinds: expressions
+pub const NK_NIL: u32 = 0u32
+pub const NK_NUM: u32 = 1u32
+pub const NK_STR: u32 = 2u32
+pub const NK_BOOL: u32 = 3u32
+pub const NK_NULL: u32 = 4u32
+pub const NK_UNDEF: u32 = 5u32
+pub const NK_THIS: u32 = 6u32
+pub const NK_IDENT: u32 = 7u32
+pub const NK_ARRAY: u32 = 8u32
+pub const NK_OBJECT: u32 = 9u32
+pub const NK_PROP: u32 = 10u32
+pub const NK_SPREAD: u32 = 11u32
+pub const NK_FUNC: u32 = 12u32
+pub const NK_PARAM: u32 = 13u32
+pub const NK_UNARY: u32 = 14u32
+pub const NK_UPDATE: u32 = 15u32
+pub const NK_BINARY: u32 = 16u32
+pub const NK_LOGICAL: u32 = 17u32
+pub const NK_ASSIGN: u32 = 18u32
+pub const NK_COND: u32 = 19u32
+pub const NK_CALL: u32 = 20u32
+pub const NK_MEMBER: u32 = 21u32
+pub const NK_INDEX: u32 = 22u32
+pub const NK_AWAIT: u32 = 23u32
+pub const NK_NEW: u32 = 24u32
+pub const NK_SEQ: u32 = 25u32
+pub const NK_TEMPLATE: u32 = 26u32
+pub const NK_PAT_IDENT: u32 = 27u32
+pub const NK_PAT_ARRAY: u32 = 28u32
+pub const NK_PAT_OBJECT: u32 = 29u32
+pub const NK_PAT_PROP: u32 = 30u32
+pub const NK_PAT_DEFAULT: u32 = 31u32
+pub const NK_PAT_REST: u32 = 32u32
+pub const NK_LIST: u32 = 33u32
+
+// Node kinds: statements
+pub const NK_PROGRAM: u32 = 50u32
+pub const NK_EXPRSTMT: u32 = 51u32
+pub const NK_DECL: u32 = 52u32
+pub const NK_DECL_NODE: u32 = 53u32
+pub const NK_BLOCK: u32 = 54u32
+pub const NK_IF: u32 = 55u32
+pub const NK_WHILE: u32 = 56u32
+pub const NK_DOWHILE: u32 = 57u32
+pub const NK_FOR: u32 = 58u32
+pub const NK_FOROF: u32 = 59u32
+pub const NK_RETURN: u32 = 60u32
+pub const NK_BREAK: u32 = 61u32
+pub const NK_CONTINUE: u32 = 62u32
+pub const NK_THROW: u32 = 63u32
+pub const NK_TRY: u32 = 64u32
+pub const NK_FUNCDECL: u32 = 65u32
+pub const NK_EMPTY: u32 = 66u32
+pub const NK_LABEL: u32 = 67u32
+pub const NK_SWITCH: u32 = 68u32
+pub const NK_CASE: u32 = 69u32
+
+// Binary operators
+pub const B_ADD: u32 = 0u32
+pub const B_SUB: u32 = 1u32
+pub const B_MUL: u32 = 2u32
+pub const B_DIV: u32 = 3u32
+pub const B_MOD: u32 = 4u32
+pub const B_POW: u32 = 5u32
+pub const B_LT: u32 = 6u32
+pub const B_GT: u32 = 7u32
+pub const B_LE: u32 = 8u32
+pub const B_GE: u32 = 9u32
+pub const B_EQ: u32 = 10u32
+pub const B_NE: u32 = 11u32
+pub const B_SEQ: u32 = 12u32
+pub const B_SNE: u32 = 13u32
+pub const B_BAND: u32 = 14u32
+pub const B_BOR: u32 = 15u32
+pub const B_BXOR: u32 = 16u32
+pub const B_SHL: u32 = 17u32
+pub const B_SHR: u32 = 18u32
+pub const B_USHR: u32 = 19u32
+pub const B_IN: u32 = 20u32
+pub const B_INSTANCEOF: u32 = 21u32
+
+// Unary operators
+pub const U_NEG: u32 = 0u32
+pub const U_POS: u32 = 1u32
+pub const U_NOT: u32 = 2u32
+pub const U_BNOT: u32 = 3u32
+pub const U_TYPEOF: u32 = 4u32
+pub const U_VOID: u32 = 5u32
+
+// Assignment operators
+pub const A_SET: u32 = 0u32
+pub const A_ADD: u32 = 1u32
+pub const A_SUB: u32 = 2u32
+pub const A_MUL: u32 = 3u32
+pub const A_DIV: u32 = 4u32
+pub const A_MOD: u32 = 5u32
+pub const A_POW: u32 = 6u32
+pub const A_BAND: u32 = 7u32
+pub const A_BOR: u32 = 8u32
+pub const A_BXOR: u32 = 9u32
+pub const A_SHL: u32 = 10u32
+pub const A_SHR: u32 = 11u32
+pub const A_USHR: u32 = 12u32
+pub const A_AND: u32 = 13u32
+pub const A_OR: u32 = 14u32
+pub const A_NULLISH: u32 = 15u32
+
+// Logical short-circuit operators
+pub const L_AND: u32 = 0u32
+pub const L_OR: u32 = 1u32
+pub const L_NULLISH: u32 = 2u32
+
+// Function flags (NK_FUNC.c)
+pub const FN_ASYNC: u32 = 1u32
+pub const FN_ARROW: u32 = 2u32
+
+// Parameter flags (NK_PARAM.d)
+pub const PARAM_REST: u32 = 1u32
+
+// Declaration kinds (NK_DECL.a, NK_FOROF.d high bits)
+pub const DECL_LET: u32 = 0u32
+pub const DECL_CONST: u32 = 1u32
+pub const DECL_VAR: u32 = 2u32
+/// NK_FOROF.d low bits: 0 for-of, 1 for-in, 2 for-await-of.
+pub const FOR_OF: u32 = 0u32
+pub const FOR_IN: u32 = 1u32
+pub const FOR_AWAIT: u32 = 2u32
+
+// Optional-chain flags
+pub const OPTIONAL: u32 = 1u32
+
+@derive(Copy, Show, Eq)
+pub struct Node {
+    pub kind: u32 = 0u32,
+    pub a: u32 = 0u32,
+    pub b: u32 = 0u32,
+    pub c: u32 = 0u32,
+    pub d: u32 = 0u32,
+    pub num: f64 = 0.0,
+}
+
+pub struct Program {
+    pub nodes: Vec<Node>,
+    pub root: u32 = 0u32,
+}
+
+pub fn Program.new() -> Program {
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(128u64)
+    nodes.push(Node { kind: NK_NIL })
+    Program { nodes: nodes, root: 0u32 }
+}
+
+pub fn Node.is_list(n: Node) -> bool {
+    n.kind == NK_LIST
+}

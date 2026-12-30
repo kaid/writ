@@ -1,6 +1,7 @@
-/// QuickJS Code Mode: one fixed `codemode` tool plus an on-demand catalog over the underlying
-/// Tool registry. Provider-facing schemas stay constant even when MCP servers expose hundreds of
-/// tools; discovery/search/description render compact TypeScript-style signatures lazily.
+/// Code Mode: one fixed `codemode` tool plus an on-demand catalog over the underlying Tool
+/// registry, backed by Blood's native `crimsonjs` JavaScript subset engine. Provider-facing
+/// schemas stay constant even when MCP servers expose hundreds of tools;
+/// discovery/search/description render compact TypeScript-style signatures lazily.
 namespace writ.codemode
 
 @derive(std.Eq)
@@ -115,19 +116,49 @@ pub struct CatalogEntry {
     pub description: str = "",
 }
 
-pub shareable extern service QuickJsSys {
-    fn start(code: [u8], mem_limit: u64, timeout_ms: u64) -> u64 = "writ_cm_start";
-    fn step(handle: u64) -> i64 = "writ_cm_step";
-    fn op_len(handle: u64) -> u64 = "writ_cm_op_len";
-    fn payload_len(handle: u64) -> u64 = "writ_cm_payload_len";
-    fn op_copy(handle: u64, mut out: [u8]) -> u64 = "writ_cm_op_copy";
-    fn payload_copy(handle: u64, mut out: [u8]) -> u64 = "writ_cm_payload_copy";
-    fn resolve(handle: u64, resp: [u8]) = "writ_cm_resolve";
-    fn result_copy(handle: u64, mut out: [u8]) -> u64 = "writ_cm_result_copy";
-    fn free(handle: u64) = "writ_cm_free";
-}
+priv const CRIMSON_PRELUDE: str = r##"(async () => {
+const __w = { texts: [], logs: [] };
+const __fmt = (v) => typeof v === 'string' ? v : JSON.stringify(v);
+const __host = async (op, payload) => await __writ_host(op, JSON.stringify(payload ?? {}));
+const text = (v) => { __w.texts.push(__fmt(v)); };
+const exit = () => { const e = new Error('exit'); e.__writ_exit = true; throw e; };
+const __log = (...a) => __w.logs.push(a.map(__fmt).join(' '));
+const console = { log: __log, info: __log, warn: __log, error: __log, debug: __log };
+const tools = new Proxy({}, { get: (_, name) => {
+  if (typeof name !== 'string') return undefined;
+  return async (...args) => {
+    const a = args.length === 0 ? {} : (args.length === 1 ? args[0] : args);
+    const raw = await __host('call', { name, args: JSON.stringify(a) });
+    const r = JSON.parse(raw);
+    if (r.error) throw new Error(r.error);
+    return r.value;
+  };
+} });
+const searchTools = async (query, opts) => JSON.parse(await __host('search', { query: String(query ?? ''), namespace: (opts && opts.namespace) ?? '', limit: (opts && opts.limit) ?? 8 }));
+const describeTool = async (name, opts) => { const r = JSON.parse(await __host('describe', { name: String(name), full: !!(opts && opts.full) })); return r.error ? undefined : r; };
+const describeNamespace = async (name, opts) => { const r = JSON.parse(await __host('namespace', { name: String(name), query: (opts && opts.query) ?? '', limit: (opts && opts.limit) ?? 40 })); return r.error ? undefined : r; };
+const api = async (...args) => await __host('api', { args });
+let __allCache = null;
+const loadAllTools = async () => { if (__allCache === null) __allCache = JSON.parse(await __host('list', {})); return __allCache; };
+const ALL_TOOLS = await loadAllTools();
+const store = async (k, v) => { await __host('store_set', { key: String(k), value: JSON.stringify(v) }); };
+const load = async (k) => { const r = JSON.parse(await __host('store_get', { key: String(k) })); return r.value === null ? undefined : JSON.parse(r.value); };
+let __ret;
+try { __ret = await (async () => {
+"##
 
-pub const CODEMODE_DESC: str = "Run JavaScript in a QuickJS sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. Only script output reaches the model."
+priv const CRIMSON_TAIL: str = r##"
+})(); } catch (e) { if (e && e.__writ_exit) { __ret = undefined; } else { throw e; } }
+if (__ret !== undefined) __w.texts.push(__fmt(__ret));
+const __out = [];
+if (__w.texts.length === 1) __out.push(__w.texts[0]);
+else for (let i = 0; i < __w.texts.length; i++) __out.push('==> text ' + (i + 1) + '/' + __w.texts.length + ' <==\n' + __w.texts[i]);
+if (__w.logs.length) __out.push('<console_output>\n' + __w.logs.join('\n') + '\n</console_output>');
+return __out.join('\n');
+})()
+"##
+
+pub const CODEMODE_DESC: str = "Run JavaScript in a crimsonjs sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. Only script output reaches the model."
 pub const CODEMODE_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"JavaScript async function body; use await tools.<name>(args), searchTools, describeTool, return/text/console."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."}},"required":["code"]}"#
 
 priv fn compact_one_line(text: str, max_chars: u64) -> str {
@@ -484,54 +515,101 @@ priv fn encode_error(msg: str) -> str {
     std.json.encode<ErrorResp>(ErrorResp { error: msg.clone() })
 }
 
-priv fn read_c_buf(handle: u64, is_payload: bool, mut scratch: [u8]) -> (str, bool) needs { QuickJsSys } {
-    let n: u64 = if is_payload { QuickJsSys.payload_len(handle) } else { QuickJsSys.op_len(handle) }
-    if n > scratch.len() {
-        return ("", false)
-    }
-    if n > 0u64 {
-        if is_payload {
-            let _ = QuickJsSys.payload_copy(handle, mut scratch[0u64..n])
-        } else {
-            let _ = QuickJsSys.op_copy(handle, mut scratch[0u64..n])
-        }
-    }
-    (std.text.from_utf8_lossy(scratch[0u64..n]), true)
+fn script_elapsed(started: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - started) / 1_000_000u64
 }
 
-fn read_string(buf: [u8], n: u64) -> str {
-    std.text.from_utf8_lossy(buf[0u64..std.num.min<u64>(n, buf.len())])
+fn script_fail(body: str, elapsed_ms: u64) -> str {
+    "Script failed in ${elapsed_ms}ms\nScript error: ${body}"
 }
 
-pub fn run_script(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, str| -> str) -> str needs { QuickJsSys } {
-    let code_bytes: Vec<u8> = std.bytes.of_str(code)
-    let handle: u64 = QuickJsSys.start(code_bytes, mem_limit, timeout_ms)
-    if handle == 0u64 { return "Script failed\nScript error: cannot start QuickJS" }
-    let scratch: [u8; 65536] = [0u8; 65536]
-    let result: str = ""
-    let done = false
-    while !done {
-        let status: i64 = QuickJsSys.step(handle)
-        if status == 0i64 {
-            let op_res = read_c_buf(handle, false, mut scratch)
-            let payload_res = read_c_buf(handle, true, mut scratch)
-            let (op, op_ok) = op_res
-            let (payload, payload_ok) = payload_res
-            let resp: str = if !op_ok || !payload_ok {
-                encode_error("host request too large")
-            } else {
-                dispatch(op, payload)
+fn cap_script_result(head: str, body: str, elapsed_ms: u64, ok: bool) -> str {
+    let prefix: str = if ok { "Script completed" } else { "Script failed" }
+    let full: str = "${prefix} in ${elapsed_ms}ms\n${body}"
+    if full.len() <= 32768u64 {
+        return full
+    }
+    let head_keep = 16384u64
+    let tail_keep = 16384u64
+    let cut_head: u64 = full.floor_char_boundary(head_keep)
+    let cut_tail_start: u64 = full.floor_char_boundary(full.len() - tail_keep)
+    "${full[0u64..cut_head]}\n[... ${full.len() - head_keep - tail_keep} bytes omitted ...]\n${full[cut_tail_start..full.len()]}"
+}
+
+pub fn run_script(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, str| -> str) -> str needs { std.sys.Clock } {
+    let started: u64 = std.sys.Clock.now()
+    let src: str = "${CRIMSON_PRELUDE}${code}${CRIMSON_TAIL}"
+    let pr = try {
+        crimsonjs.parse(src)?
+    } catch {
+        crimsonjs.LexErr.BadChar => return script_fail("lex error: bad character", script_elapsed(started)),
+        crimsonjs.LexErr.BadString => return script_fail("lex error: bad string", script_elapsed(started)),
+        crimsonjs.LexErr.BadNumber => return script_fail("lex error: bad number", script_elapsed(started)),
+        crimsonjs.LexErr.UnterminatedComment => return script_fail("lex error: unterminated comment", script_elapsed(started)),
+        crimsonjs.ParseErr.Token => return script_fail("parse error: unexpected token", script_elapsed(started)),
+        crimsonjs.ParseErr.Eof => return script_fail("parse error: unexpected end of input", script_elapsed(started)),
+    }
+    let compiled = crimsonjs.compile(pr)
+    let max_steps: u64 = if timeout_ms == 0u64 { 0u64 } else if timeout_ms > 5_000_000u64 { 100_000_000_000u64 } else { timeout_ms * 20_000u64 }
+    let engine = try {
+        crimsonjs.Engine.new(compiled, mem_limit, max_steps)?
+    } catch {
+        crimsonjs.Fault.Oom => return script_fail("out of memory", script_elapsed(started)),
+    }
+    let status = 0u32
+    let oom = false
+    let timed = false
+    let running = true
+    while running {
+        let step_status = try {
+            crimsonjs.Engine.run_step(mut engine)?
+        } catch {
+            crimsonjs.Fault.Oom => {
+                oom = true
+                running = false
+                2u32
             }
-            let rb: Vec<u8> = std.bytes.of_str(resp)
-            QuickJsSys.resolve(handle, rb)
-        } else {
-            let got: u64 = QuickJsSys.result_copy(handle, mut scratch)
-            result = read_string(scratch, got)
-            done = true
         }
+        if !running { break }
+        if step_status == 0u32 {
+            if crimsonjs.Engine.host_has_pending(engine) {
+                while crimsonjs.Engine.host_has_pending(engine) {
+                    let req = crimsonjs.Engine.host_take(mut engine) ?? crimsonjs.HostReq {}
+                    let resp: str = dispatch(req.op, req.payload)
+                    let failed = try {
+                        crimsonjs.Engine.host_resolve(mut engine, req.pid, resp)?
+                        false
+                    } catch {
+                        crimsonjs.Fault.Oom => true,
+                    }
+                    if failed {
+                        oom = true
+                        running = false
+                        break
+                    }
+                }
+                if !running { break }
+                continue
+            }
+            // No host work and the root promise still has not settled.
+            timed = true
+            running = false
+            break
+        }
+        status = step_status
+        running = false
     }
-    QuickJsSys.free(handle)
-    result
+    if oom { return script_fail("out of memory", script_elapsed(started)) }
+    if timed { return script_fail("timed out", script_elapsed(started)) }
+    let result_val = crimsonjs.Engine.root_result(engine)
+    let body = try { engine.eval_value(result_val)? } catch { crimsonjs.Fault.Oom => "" }
+    if status == 2u32 {
+        if body.contains("execution step limit exceeded") {
+            return script_fail("timed out", script_elapsed(started))
+        }
+        return cap_script_result("", body, script_elapsed(started), false)
+    }
+    cap_script_result("", body, script_elapsed(started), true)
 }
 
 priv fn clip_chars(text: str, max_chars: u64) -> str {
@@ -579,7 +657,7 @@ priv fn tool_allowed(allowlist: str, name: str) -> bool {
     false
 }
 
-pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, QuickJsSys } {
+pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, std.sys.Clock } {
     let store_state: std.sync.Shared<std.sync.Mutex<Vec<StoreKv>>> = std.sync.Shared.new_mutex<Vec<StoreKv>>([])
 
     fn specs() -> Vec<writ.core.ToolSpec> {

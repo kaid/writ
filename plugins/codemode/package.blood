@@ -1,4 +1,4 @@
-/// `writ.codemode`: QuickJS Code Mode plugin. Vendors quickjs-ng core sources and exposes a
+/// `writ.codemode`: Code Mode plugin backed by the Blood-native `crimsonjs` engine. Exposes a
 /// single `codemode` tool backed by a fixed host API (`tools`, `searchTools`, `describeTool`,
 /// `describeNamespace`, `api`, `store/load`) over the active Tool registry.
 Package {
@@ -8,12 +8,6 @@ Package {
     test_caps: [.Fs, .Process, .Clock]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
+        Dep { name: "crimsonjs" }
     ]
-    ffi: Ffi {
-        symbols: ["writ_cm_*"]
-        common: Link {
-            lib_dirs: ["vendor/lib"]
-            libs: ["writ_codemode", "m"]
-        }
-    }
 }

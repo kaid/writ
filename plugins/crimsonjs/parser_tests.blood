@@ -1,0 +1,170 @@
+namespace crimsonjs
+
+fn dump(pr: Parsed, id: u32, mut out: Vec<u8>) -> () {
+    let n = pr.prog.nodes[id.to_u64()]
+    out.push_str("(")
+    if n.kind == NK_LIST {
+        let cur = id
+        while cur != 0u32 {
+            let ln = pr.prog.nodes[cur.to_u64()]
+            dump(pr, ln.a, mut out)
+            out.push_str(" ")
+            cur = ln.b
+        }
+    } else {
+        out.push_str("k${n.kind}")
+    }
+    out.push_str(")")
+}
+
+test "parse arithmetic precedence" {
+    let pr = parse("1 + 2 * 3")?
+    let root = pr.prog.nodes[pr.prog.root.to_u64()]
+    let list = pr.prog.nodes[root.a.to_u64()]
+    let stmt = pr.prog.nodes[list.a.to_u64()]
+    assert stmt.kind == NK_EXPRSTMT
+    let bin = pr.prog.nodes[stmt.a.to_u64()]
+    assert bin.kind == NK_BINARY
+    assert bin.a == B_ADD
+    let rhs = pr.prog.nodes[bin.c.to_u64()]
+    assert rhs.kind == NK_BINARY
+    assert rhs.a == B_MUL
+}
+
+test "parse program shape" {
+    let pr = parse("const f = async (a, ...r) => { await a; return r.length; }; f(1, 2);")?
+    let root = pr.prog.nodes[pr.prog.root.to_u64()]
+    assert root.kind == NK_PROGRAM
+    assert root.a != 0u32
+    let src = "const x = (a, b) => a + b; let o = { a: 1, b }; o.a; x(1, 2);"
+    let p2 = parse(src)?
+    let r2 = p2.prog.nodes[p2.prog.root.to_u64()]
+    let count = 0u64
+    let kinds: Vec<u32> = []
+    let cur = r2.a
+    while cur != 0u32 {
+        let ln = p2.prog.nodes[cur.to_u64()]
+        kinds.push(p2.prog.nodes[ln.a.to_u64()].kind)
+        count += 1u64
+        cur = ln.b
+    }
+    assert count == 4u64
+    assert kinds.len() == 4u64
+    assert kinds[0u64] == NK_DECL
+    assert kinds[1u64] == NK_DECL
+    assert kinds[2u64] == NK_EXPRSTMT
+    assert kinds[3u64] == NK_EXPRSTMT
+}
+
+test "parse control flow and try" {
+    let src = "for (let i = 0; i < 3; i++) { if (i === 1) continue; } for (const x of xs) {} for await (const y of ys) {} try { throw 1; } catch (e) { e; } finally { }"
+    let pr = parse(src)?
+    let r = pr.prog.nodes[pr.prog.root.to_u64()]
+    let count = 0u64
+    let kinds: Vec<u32> = []
+    let for_kinds: Vec<u32> = []
+    let cur = r.a
+    while cur != 0u32 {
+        let ln = pr.prog.nodes[cur.to_u64()]
+        let st = pr.prog.nodes[ln.a.to_u64()]
+        kinds.push(st.kind)
+        if st.kind == NK_FOROF {
+            for_kinds.push(st.d & 15u32)
+        }
+        count += 1u64
+        cur = ln.b
+    }
+    assert count == 4u64
+    assert kinds[0u64] == NK_FOR
+    assert kinds[1u64] == NK_FOROF
+    assert kinds[2u64] == NK_FOROF
+    assert kinds[3u64] == NK_TRY
+    assert for_kinds.len() == 2u64
+    assert for_kinds[0u64] == FOR_OF
+    assert for_kinds[1u64] == FOR_AWAIT
+}
+
+test "parse ternary and async arrows" {
+    let pr = parse("a ? b : c ? d : e; const f = async x => await x; const g = async (a, ...r) => r;")?
+    let root = pr.prog.nodes[pr.prog.root.to_u64()]
+    let l0 = pr.prog.nodes[root.a.to_u64()]
+    let stmt0 = pr.prog.nodes[l0.a.to_u64()]
+    assert stmt0.kind == NK_EXPRSTMT
+    let e0 = pr.prog.nodes[stmt0.a.to_u64()]
+    assert e0.kind == NK_COND
+    let alt = pr.prog.nodes[e0.c.to_u64()]
+    assert alt.kind == NK_COND
+    let l1 = pr.prog.nodes[l0.b.to_u64()]
+    let stmt1 = pr.prog.nodes[l1.a.to_u64()]
+    assert stmt1.kind == NK_DECL
+    let dn1 = pr.prog.nodes[pr.prog.nodes[stmt1.b.to_u64()].a.to_u64()]
+    let f1 = pr.prog.nodes[dn1.b.to_u64()]
+    assert f1.kind == NK_FUNC
+    assert f1.c == (FN_ARROW | FN_ASYNC)
+    let l2 = pr.prog.nodes[l1.b.to_u64()]
+    let stmt2 = pr.prog.nodes[l2.a.to_u64()]
+    let dn2 = pr.prog.nodes[pr.prog.nodes[stmt2.b.to_u64()].a.to_u64()]
+    let f2 = pr.prog.nodes[dn2.b.to_u64()]
+    assert f2.kind == NK_FUNC
+    assert f2.c == (FN_ARROW | FN_ASYNC)
+    let plist = pr.prog.nodes[f2.a.to_u64()]
+    let pfirst = pr.prog.nodes[plist.a.to_u64()]
+    assert pfirst.kind == NK_PARAM
+    assert pfirst.d == 0u32
+    let prest = pr.prog.nodes[pr.prog.nodes[plist.b.to_u64()].a.to_u64()]
+    assert prest.kind == NK_PARAM
+    assert prest.d == PARAM_REST
+}
+
+test "parse patterns and object shorthand" {
+    let pr = parse("const { a, b: c = 1, ...rest } = o; const [x, ...ys] = arr; let f = (p = 2) => p;")?
+    let root = pr.prog.nodes[pr.prog.root.to_u64()]
+    let l0 = pr.prog.nodes[root.a.to_u64()]
+    let stmt0 = pr.prog.nodes[l0.a.to_u64()]
+    assert stmt0.kind == NK_DECL
+    let dn0 = pr.prog.nodes[pr.prog.nodes[stmt0.b.to_u64()].a.to_u64()]
+    let pat0 = pr.prog.nodes[dn0.a.to_u64()]
+    assert pat0.kind == NK_PAT_OBJECT
+    let l1 = pr.prog.nodes[l0.b.to_u64()]
+    let stmt1 = pr.prog.nodes[l1.a.to_u64()]
+    let dn1 = pr.prog.nodes[pr.prog.nodes[stmt1.b.to_u64()].a.to_u64()]
+    let pat1 = pr.prog.nodes[dn1.a.to_u64()]
+    assert pat1.kind == NK_PAT_ARRAY
+    let l2 = pr.prog.nodes[l1.b.to_u64()]
+    let stmt2 = pr.prog.nodes[l2.a.to_u64()]
+    let dn2 = pr.prog.nodes[pr.prog.nodes[stmt2.b.to_u64()].a.to_u64()]
+    let f2 = pr.prog.nodes[dn2.b.to_u64()]
+    assert f2.kind == NK_FUNC
+    let prm = pr.prog.nodes[pr.prog.nodes[f2.a.to_u64()].a.to_u64()]
+    assert prm.kind == NK_PARAM
+    assert prm.b != 0u32
+}
+
+test "parse new, postfix and optional chains" {
+    let pr = parse("new Proxy({}, { get }); new Error('x').message; a?.b?.(1, ...r)[i]++; typeof x === 'string';")?
+    let root = pr.prog.nodes[pr.prog.root.to_u64()]
+    let l0 = pr.prog.nodes[root.a.to_u64()]
+    let s0 = pr.prog.nodes[l0.a.to_u64()]
+    let e0 = pr.prog.nodes[s0.a.to_u64()]
+    assert e0.kind == NK_NEW
+    let l1 = pr.prog.nodes[l0.b.to_u64()]
+    let s1 = pr.prog.nodes[l1.a.to_u64()]
+    let e1 = pr.prog.nodes[s1.a.to_u64()]
+    assert e1.kind == NK_MEMBER
+    assert pr.prog.nodes[e1.a.to_u64()].kind == NK_NEW
+    let l2 = pr.prog.nodes[l1.b.to_u64()]
+    let s2 = pr.prog.nodes[l2.a.to_u64()]
+    let e2 = pr.prog.nodes[s2.a.to_u64()]
+    assert e2.kind == NK_UPDATE
+    assert e2.c == 0u32
+    let l3 = pr.prog.nodes[l2.b.to_u64()]
+    let s3 = pr.prog.nodes[l3.a.to_u64()]
+    let e3 = pr.prog.nodes[s3.a.to_u64()]
+    assert e3.kind == NK_BINARY
+    assert e3.a == B_SEQ
+}
+
+test "parse rejects garbage" {
+    let bad = try { parse("let = ;")? ; false } catch { ParseErr.Token => true, _ => false }
+    assert bad
+}

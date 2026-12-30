@@ -1,0 +1,8 @@
+namespace probe
+
+test "probe basics" {
+    assert probe() == 6u32
+    assert (fails_probe(1u64) ?? 0u32) == 1u32
+    let r: u32 = try { fails_probe(5u64)? } catch { Fault.Oom => 99u32 }
+    assert r == 99u32
+}

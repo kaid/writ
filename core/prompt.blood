@@ -35,7 +35,7 @@ pub layer MinimalPrompt: Prompt {
                 } else if t.name == "write" {
                     section.push("\n- write: create or overwrite a file.")
                 } else if t.name == "codemode" {
-                    section.push("\n- codemode: run JavaScript (QuickJS) to call tools/MCP lazily; use await tools.<name>(args), searchTools/describeTool/describeNamespace/api, return/text/console; only script output reaches the model.")
+                    section.push("\n- codemode: run JavaScript (crimsonjs) to call tools/MCP lazily; use await tools.<name>(args), searchTools/describeTool/describeNamespace/api, return/text/console; only script output reaches the model.")
                 } else {
                     let desc: str = if t.description.len() > 0u64 { t.description.clone() } else { "no description" }
                     section.push("\n- ${t.name}: ${desc}")

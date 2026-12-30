@@ -1,0 +1,84 @@
+namespace crimsonjs
+
+priv fn probe_parse(src: str) -> str {
+  let p = try { parse(src)? } catch {
+    LexErr.BadChar => return "lex:badchar",
+    LexErr.BadString => return "lex:badstring",
+    LexErr.BadNumber => return "lex:badnumber",
+    LexErr.UnterminatedComment => return "lex:comment",
+    ParseErr.Token => return "parse:token",
+    ParseErr.Eof => return "parse:eof",
+  }
+  "parse:ok nodes=${p.prog.nodes.len()}"
+}
+
+priv fn probe_run(src: str) -> str {
+  let pr = try { parse(src)? } catch {
+    LexErr.BadChar => return "lex:badchar",
+    LexErr.BadString => return "lex:badstring",
+    LexErr.BadNumber => return "lex:badnumber",
+    LexErr.UnterminatedComment => return "lex:comment",
+    ParseErr.Token => return "parse:token",
+    ParseErr.Eof => return "parse:eof",
+  }
+  let c = compile(pr)
+  let e = try { Engine.new(c, 64u64 * 1024u64 * 1024u64, 100_000_000u64)? } catch { Fault.Oom => return "oom:new" }
+  let v = try { Engine.run(mut e)? } catch {
+    Fault.Oom => return "oom:run",
+    JsThrow.Thrown(tv) => {
+      let s: str = e.eval_value(tv) ?? "<unprintable>"
+      return "throw:${s}"
+    }
+  }
+  let out: str = e.eval_value(v) ?? "<unprintable>"
+  return "run:ok:${out}"
+}
+
+test "zz replace probe" {
+  let src = r##"const __writ_host = async (op, payload) => {
+  if (op === 'list') return '[]';
+  if (op === 'store_get') return '{"value":null}';
+  return '{}';
+};
+(async () => {
+const __w = { texts: [], logs: [] };
+const __fmt = (v) => typeof v === 'string' ? v : JSON.stringify(v);
+const __host = async (op, payload) => await __writ_host(op, JSON.stringify(payload ?? {}));
+const text = (v) => { __w.texts.push(__fmt(v)); };
+const exit = () => { const e = new Error('exit'); e.__writ_exit = true; throw e; };
+const __log = (...a) => __w.logs.push(a.map(__fmt).join(' '));
+const console = { log: __log, info: __log, warn: __log, error: __log, debug: __log };
+const tools = new Proxy({}, { get: (_, name) => {
+  if (typeof name !== 'string') return undefined;
+  return async (...args) => {
+    const a = args.length === 0 ? {} : (args.length === 1 ? args[0] : args);
+    const raw = await __host('call', { name, args: JSON.stringify(a) });
+    const r = JSON.parse(raw);
+    if (r.error) throw new Error(r.error);
+    return r.value;
+  };
+} });
+const searchTools = async (query, opts) => JSON.parse(await __host('search', { query: String(query ?? ''), namespace: (opts && opts.namespace) ?? '', limit: (opts && opts.limit) ?? 8 }));
+const describeTool = async (name, opts) => { const r = JSON.parse(await __host('describe', { name: String(name), full: !!(opts && opts.full) })); return r.error ? undefined : r; };
+const describeNamespace = async (name, opts) => { const r = JSON.parse(await __host('namespace', { name: String(name), query: (opts && opts.query) ?? '', limit: (opts && opts.limit) ?? 40 })); return r.error ? undefined : r; };
+const api = async (...args) => await __host('api', { args });
+let __allCache = null;
+const loadAllTools = async () => { if (__allCache === null) __allCache = JSON.parse(await __host('list', {})); return __allCache; };
+const ALL_TOOLS = await loadAllTools();
+const store = async (k, v) => { await __host('store_set', { key: String(k), value: JSON.stringify(v) }); };
+const load = async (k) => { const r = JSON.parse(await __host('store_get', { key: String(k) })); return r.value === null ? undefined : JSON.parse(r.value); };
+let __ret;
+try { __ret = await (async () => {
+const x = 1 + 2; text(x);
+})(); } catch (e) { if (e && e.__writ_exit) { __ret = undefined; } else { throw e; } }
+if (__ret !== undefined) __w.texts.push(__fmt(__ret));
+const __out = [];
+if (__w.texts.length === 1) __out.push(__w.texts[0]);
+else for (let i = 0; i < __w.texts.length; i++) __out.push('==> text ' + (i + 1) + '/' + __w.texts.length + ' <==\n' + __w.texts[i]);
+if (__w.logs.length) __out.push('<console_output>\n' + __w.logs.join('\n') + '\n</console_output>');
+return __out.join('\n');
+})()
+"##
+  let _ = dbg(probe_parse(src))
+  let _ = dbg(probe_run(src))
+}

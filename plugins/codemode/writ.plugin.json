@@ -1,10 +1,10 @@
 {
   "id": "writ.codemode",
-  "name": "QuickJS Code Mode",
+  "name": "CrimsonJS Code Mode",
   "version": "0.1.0",
   "kind": "tools",
   "entry": "",
-  "description": "Runs JavaScript in a vendored quickjs-ng sandbox with tools/MCP discovery, compact signatures and on-demand descriptions.",
+  "description": "Runs JavaScript in the Blood-native crimsonjs sandbox with tools/MCP discovery, compact signatures and on-demand descriptions.",
   "provides": ["tools.codemode"],
   "requires": ["writ.core"],
   "capabilities": ["fs", "process"],

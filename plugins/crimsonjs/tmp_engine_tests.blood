@@ -1,0 +1,148 @@
+namespace crimsonjs
+
+fn runjs(src: str) -> str fails { Fault, JsThrow, ParseErr, LexErr } {
+    let pr = parse(src)?
+    let c = compile(pr)
+    let e = Engine.new(c, 8u64 * 1024u64 * 1024u64, 10_000_000u64)?
+    let v = Engine.run(mut e)?
+    let s = e.eval_value(v)?
+    s
+}
+
+test "engine basics" {
+    assert runjs("1 + 2 * 3")? == "7"
+    assert runjs("let a = [1,2,3]; a.map(x => x * 2).join('-')")? == "2-4-6"
+    assert runjs("'hello'.toUpperCase()")? == "HELLO"
+    assert runjs("let o = {a:1,b:2}; Object.keys(o).join(',')")? == "a,b"
+    assert runjs("let o = {a:1,b:2}; Object.entries(o).map(e => e[0] + '=' + e[1]).join(',')")? == "a=1,b=2"
+    assert runjs("let s = 0; for (let x of [1,2,3]) s += x; s")? == "6"
+    assert runjs("function f(...a){ return a.length + a[0]; } f(1,2,3)")? == "4"
+    assert runjs("const f = (a, b = 5) => a + b; f(2)")? == "7"
+    assert runjs("const {a, b: c = 3} = {a: 1}; a + c")? == "4"
+    assert runjs("const [x,,y] = [1,2,3]; x + y")? == "4"
+    assert runjs("function fib(n){ return n < 2 ? n : fib(n-1) + fib(n-2); } fib(10)")? == "55"
+    assert runjs("[1,2,3].reduce((a,b) => a + b, 0)")? == "6"
+}
+
+test "engine json" {
+    assert runjs("JSON.stringify({a:1,b:[true,null,'x']})")? == "{\"a\":1,\"b\":[true,null,\"x\"]}"
+    assert runjs("JSON.parse('{\"a\":[1,2]}').a[1]")? == "2"
+    assert runjs("JSON.stringify('a\\nb\\t\\\"c')")? == "\"a\\nb\\t\\\"c\""
+    assert runjs("JSON.parse('\"a\\\\nb\"')")? == "a\nb"
+    assert runjs("JSON.stringify({a:1,b:2}, null, 2)")? == "{\n  \"a\": 1,\n  \"b\": 2\n}"
+    assert runjs("let u = JSON.parse('\"\\\\u0041\\\\u00e9\"'); u")? == "Aé"
+    assert runjs("JSON.parse('\"\\\\ud83d\\\\ude00\"')")? == "😀"
+    assert runjs("JSON.stringify({a:undefined,b:function(){},c:1})")? == "{\"c\":1}"
+    assert runjs("JSON.stringify([undefined,function(){},1])")? == "[null,null,1]"
+}
+
+test "engine errors" {
+    assert runjs("let x = ''; try { throw new Error('boom'); } catch (e) { x = e.message + ':' + e.name; } finally { x += '!'; } x")? == "boom:Error!"
+    assert runjs("try { null.x } catch (e) { e.name }")? == "TypeError"
+    assert runjs("let e = new Error('exit'); e.__writ_exit = true; e.__writ_exit")? == "true"
+    assert runjs("function f(){ try { return 1; } finally { return 2; } } f()")? == "2"
+    assert runjs("function f(){ try { throw 2; } catch(e) { return e + 1; } finally { } } f()")? == "3"
+    assert runjs("typeof undefined + ',' + typeof function(){}")? == "undefined,function"
+}
+
+test "engine promises" {
+    assert runjs("let x = 0; Promise.resolve(5).then(v => { x = v; }); x")? == "0"
+    assert runjs("let r; Promise.resolve(5).then(v => v * 2).then(v => { r = v; }); await Promise.resolve(); await Promise.resolve(); r")? == "10"
+    assert runjs("await new Promise((res, rej) => res(7))")? == "7"
+    assert runjs("let r = ''; new Promise((res, rej) => rej(new Error('no'))).catch(e => { r = e.message; }); await Promise.resolve(); r")? == "no"
+    assert runjs("await Promise.resolve(1).finally(() => 9)")? == "1"
+    assert runjs("let r = ''; Promise.reject(new Error('x')).finally(() => {}).catch(e => { r = e.message; }); await Promise.resolve(); await Promise.resolve(); r")? == "x"
+    assert runjs("await Promise.all([Promise.resolve(1), 2, Promise.resolve(3)])")? == "1,2,3"
+    assert runjs("await Promise.race([new Promise(r => {}), Promise.resolve(4)])")? == "4"
+    assert runjs("await Promise.allSettled([Promise.resolve(1), Promise.reject('e')]).then(a => a.map(x => x.status).join(','))")? == "fulfilled,rejected"
+    assert runjs("await Promise.any([Promise.reject('e'), Promise.resolve(8)])")? == "8"
+    assert runjs("await Promise.try(() => 42)")? == "42"
+    assert runjs("let w = Promise.withResolvers(); w.resolve(3); await w.promise")? == "3"
+    assert runjs("await Promise.resolve({ then(res) { res(11); } })")? == "11"
+}
+
+test "engine async" {
+    assert runjs("async function f(){ return 42; } f()")? == "42"
+    assert runjs("let x = await Promise.resolve(3); x + 1")? == "4"
+    assert runjs("async function f(){ let a = await Promise.resolve(2); let b = await Promise.resolve(3); return a * b; } f()")? == "6"
+    assert runjs("async function f(){ try { await Promise.reject(new Error('bad')); return 'no'; } catch(e) { return e.message; } } f()")? == "bad"
+    assert runjs("async function f(){ throw new Error('z'); } let s = ''; try { await f(); } catch(e) { s = e.message; } s")? == "z"
+}
+
+test "engine proxy and symbols" {
+    assert runjs("const p = new Proxy({a:1}, { get: (t, k) => k === 'b' ? 2 : t[k] }); p.a + p.b")? == "3"
+    assert runjs("let s = 0; for (const x of [1,2,3]) s += x; s")? == "6"
+    assert runjs("let s = ''; for (const c of 'abc') s += c; s")? == "abc"
+}
+
+test "zz debug" {
+    let r1 = runjs("let [x,,y]=[1,2,3]; x + ',' + y") ?? "ERR"
+    let _ = dbg(r1)
+    let r2 = runjs("try { null.x } catch (e) { e.name }") ?? "ERR"
+    let _ = dbg(r2)
+    let r3 = runjs("let r; Promise.resolve(5).then(v => v * 2).then(v => { r = v; }); await Promise.resolve(); await Promise.resolve(); r") ?? "ERR"
+    let _ = dbg(r3)
+}
+
+test "zz debug2" {
+    let a = runjs("let [x,,y]=[1,2,3]; typeof x + ',' + x + ',' + typeof y + ',' + y") ?? "ERR"
+    let _ = dbg(a)
+    let b = runjs("let [x,,y]=[1,2,3]; [x,y].length") ?? "ERR"
+    let _ = dbg(b)
+}
+
+test "zz debug3" {
+    let a = runjs("let [x,y]=[1,2,3]; x + ',' + y") ?? "ERR"
+    let _ = dbg(a)
+    let b = runjs("let [x,,y,,z]=[1,2,3,4,5]; x + ',' + y + ',' + z") ?? "ERR"
+    let _ = dbg(b)
+    let c = runjs("let a = [1,,3]; a[0] + ',' + a[1] + ',' + a[2]") ?? "ERR"
+    let _ = dbg(c)
+}
+
+test "zz debug4" {
+    let a = runjs("function f(){ try { return 1; } finally { return 2; } } f()") ?? "ERR"
+    let _ = dbg(a)
+    let b = runjs("function f(){ try { throw 2; } catch(e) { return e + 1; } finally { } } f()") ?? "ERR"
+    let _ = dbg(b)
+    let c = runjs("let s=''; function f(){ try { return 1; } finally { s += 'f'; } } let r=f(); r + s") ?? "ERR"
+    let _ = dbg(c)
+    let d = runjs("let s=''; for (let i=0;i<3;i++){ try { if(i==1) break; } finally { s += i; } } s") ?? "ERR"
+    let _ = dbg(d)
+    let e = runjs("let s=''; function f(){ try { try { return 'a'; } finally { s += '1'; } } finally { s += '2'; } } f() + s") ?? "ERR"
+    let _ = dbg(e)
+    let f = runjs("let s=''; try { throw 'x'; } catch(e) { s += 'c'; throw 'y'; } finally { s += 'f'; }") ?? "ERR"
+    let _ = dbg(f)
+}
+
+test "engine async iteration" {
+    let r0: str = runjs("async function f(){ const it = { [Symbol.asyncIterator]() { let i = 0; return { next() { return Promise.resolve(i < 3 ? { value: i++, done: false } : { value: 9, done: true }); } }; } }; let s = ''; for await (const x of it) s += x; return s; } f()") ?? "ERR"
+    assert r0 == "012"
+    let r1: str = runjs("async function f(){ let i = 0; const it = { [Symbol.asyncIterator]() { return { next() { i++; return Promise.resolve(i <= 3 ? { value: i, done: false } : { done: true }); } }; } }; let s = 0; for await (const x of it) s += x; return s; } f()") ?? "ERR"
+    assert r1 == "6"
+    let r2: str = runjs("async function f(){ const it = { [Symbol.iterator]() { let i = 0; return { next() { i++; return i <= 3 ? { value: Promise.resolve(i), done: false } : { done: true }; } }; } }; let s = 0; for await (const x of it) s += x; return s; } f()") ?? "ERR"
+    assert r2 == "6"
+    let r3: str = runjs("async function f(){ const it = { [Symbol.asyncIterator]() { let i = 0; return { next() { i++; return Promise.resolve(i <= 2 ? { value: Promise.resolve(i * 10), done: false } : { done: true }); } }; } }; let s = 0; for await (const x of it) s += x; return s; } f()") ?? "ERR"
+    assert r3 == "30"
+    let r4: str = runjs("async function f(){ try { for await (const x of { [Symbol.asyncIterator]() { return { next() { return Promise.reject(new Error('bad')); } }; } }) {} } catch (e) { return e.message; } } f()") ?? "ERR"
+    assert r4 == "bad"
+    let r5: str = runjs("async function f(){ let s = ''; for await (const x of 'ab') s += x; return s; } f()") ?? "ERR"
+    assert r5 == "ab"
+    let r6: str = runjs("async function f(){ let s = 0; for await (const x of [Promise.resolve(1), 2]) s += x; return s; } f()") ?? "ERR"
+    assert r6 == "3"
+    let r7: str = runjs("async function f(){ let n = 0; const it = { [Symbol.asyncIterator]() { return { next() { n++; return Promise.resolve({ value: n, done: n > 5 }); } }; } }; let s = 0; for await (const x of it) { s += x; if (x === 2) break; } return s; } f()") ?? "ERR"
+    assert r7 == "3"
+}
+
+test "engine expression stack discipline" {
+    assert runjs("let i = 0; let o = { value: i++, done: false }; o.value + ',' + i")? == "0,1"
+    assert runjs("let i = 0; let o = { value: ++i, done: false }; o.value + ',' + i")? == "1,1"
+    assert runjs("let i = 0; let o = { v: i++ }; let p = { v: i++ }; o.v + ',' + p.v + ',' + i")? == "0,1,2"
+    assert runjs("let x = 0; let o = { a: (x = 5), b: (x += 2), c: ++x }; o.a + ',' + o.b + ',' + o.c + ',' + x")? == "5,7,8,8"
+    assert runjs("let a = null, b = 0, c = 1; let o = { x: (a ??= 9), y: (b ||= 8), z: (c &&= 7) }; o.x + ',' + o.y + ',' + o.z")? == "9,8,7"
+    assert runjs("let i = 0; let a = [i++, ++i, (i += 2)]; a.join(',') + ':' + i")? == "0,2,4:4"
+    assert runjs("function f(a,b,c){ return a + ':' + b + ':' + c } let i = 0; f(i++, i++, ++i)")? == "0:1:3"
+    assert runjs("let i = 0; let o = {}; o[i++] = i; o['0'] + ',' + i")? == "1,1"
+    assert runjs("let i = 0; let s = ''; for (let j = 0; j < 3; j++) s += j; s")? == "012"
+    assert runjs("let i = 0; let a = { x: i++ }; let b = { y: a.x++, z: ++a.x }; b.y + ',' + b.z + ',' + a.x")? == "0,2,2"
+}
