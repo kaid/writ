@@ -255,6 +255,7 @@ test "worker task runs the core loop and reports through the ui channel" {
             .JobFinished { .. } => false,
             .EffortsLoaded { .. } => false,
             .EffortChanged { .. } => false,
+            .EffortCycled { .. } => false,
             .Reasoning { .. } => false,
             .AssistantEnd { .. } => false,
             .Retrying { .. } => false,
@@ -785,12 +786,13 @@ test "effort panel selects effort and Ctrl-T cycles it" {
     assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
     assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
     assert state.panel is .None
+    let before_cycle_entries: u64 = state.entries.len()
     let ctrl_t = terminal.Event.Key { code: 't', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
     assert on_event(mut state, ctrl_t, b"", sink) is .Redraw
-    assert on_ui(mut state, UiMsg.EffortChanged { effort: "high", label: "deepseek-v4.1-flash · high", message: "effort set to high" }) is .Redraw
+    assert on_ui(mut state, UiMsg.EffortCycled { effort: "high", label: "deepseek-v4.1-flash · high" }) is .Redraw
     assert state.current_effort == "high"
     assert state.model == "deepseek-v4.1-flash · high"
-    assert state.entries[state.entries.len() - 1u64].text == "effort set to high"
+    assert state.entries.len() == before_cycle_entries
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     assert queued.len() == 3u64

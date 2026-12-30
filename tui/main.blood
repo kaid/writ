@@ -55,6 +55,7 @@ pub enum UiMsg {
     ProvidersLoaded { providers: Vec<str> },
     EffortsLoaded { efforts: Vec<str>, current: str },
     EffortChanged { effort: str, label: str, message: str },
+    EffortCycled { effort: str, label: str },
     JobFinished { id: str, command: str },
     Reasoning { text: str },
     AssistantEnd { text: str },
@@ -2759,8 +2760,6 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<
                 return .Redraw
             }
             if ctrl_only && rl_key_is_letter(code, 't') && s.input.is_empty() {
-                s.status = tr(s.lang, "status.cycling_effort")
-                s.busy = true
                 let _ = sink.send(Job.CycleEffort)
                 return .Redraw
             }
@@ -3421,6 +3420,12 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.busy = false
             .Redraw
         },
+        .EffortCycled { effort, label } => {
+            s.current_effort = effort
+            s.model = label
+            if !s.busy { s.status = tr(s.lang, "status.ready") }
+            .Redraw
+        },
         .JobFinished { id, command } => {
             let cmd_brief: str = clip_line(command, 60u64)
             s.entries.push(Entry { who: "info", text: tf(s.lang, "notice.job_finished", [id, cmd_brief]) })
@@ -3775,10 +3780,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     },
                     .CycleEffort => {
                         let efforts = writ.core.ModelSwitch.efforts()
-                        if efforts.len() == 0u64 {
-                            let label: str = writ.core.ModelSwitch.current()
-                            let _ = ui_sink.send(UiMsg.EffortChanged { effort: "", label, message: tr(lang, "notice.no_efforts") })
-                        } else {
+                        if efforts.len() > 0u64 {
                             let current: str = writ.core.ModelSwitch.current_effort()
                             let idx = 0u64
                             for i in 0..efforts.len() {
@@ -3787,10 +3789,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             let next: str = efforts[(idx + 1u64) % efforts.len()].clone()
                             let _ = writ.core.ModelSwitch.select_effort(next)
                             writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
-                            let label: str = writ.core.ModelSwitch.current()
-                            let actual: str = writ.core.ModelSwitch.current_effort()
-                            let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message: tf1(lang, "notice.effort_set", actual) })
                         }
+                        let label: str = writ.core.ModelSwitch.current()
+                        let actual: str = writ.core.ModelSwitch.current_effort()
+                        let _ = ui_sink.send(UiMsg.EffortCycled { effort: actual, label })
                         let _ = waker.wake()
                     },
                     .Resume { id } => {

@@ -60,7 +60,6 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "status.rewinding" { return pick(zh, "rewinding history...", "正在回退历史...") }
     if key == "status.killing" { return pick(zh, "killing {1}...", "正在终止 {1}...") }
     if key == "status.setting_effort" { return pick(zh, "setting effort {1}...", "正在设置 effort {1}...") }
-    if key == "status.cycling_effort" { return pick(zh, "cycling effort...", "正在切换 effort...") }
     if key == "status.jobs" { return pick(zh, "jobs", "任务") }
     if key == "status.sessions" { return pick(zh, "sessions", "会话") }
     if key == "status.models" { return pick(zh, "models", "模型") }
@@ -132,7 +131,6 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "notice.model_unknown" { return pick(zh, "unknown model or effort: {1}. Try /model <id> [off|minimal|low|medium|high|xhigh|max]", "未知模型或 effort：{1}。试试 /model <id> [off|minimal|low|medium|high|xhigh|max]") }
     if key == "notice.effort_set" { return pick(zh, "effort set to {1}", "effort 已设置为 {1}") }
     if key == "notice.effort_unknown" { return pick(zh, "unknown effort: {1}. Try off, minimal, low, medium, high, xhigh or max.", "未知 effort：{1}。可选 off、minimal、low、medium、high、xhigh 或 max。") }
-    if key == "notice.no_efforts" { return pick(zh, "this model has no selectable effort", "这个模型没有可选的 effort") }
     if key == "failure.auth" { return pick(zh, "authentication/forbidden", "认证/权限失败") }
     if key == "failure.rate_limit" { return pick(zh, "rate limited", "触发限流") }
     if key == "failure.quota" { return pick(zh, "quota/balance exhausted", "额度/余额耗尽") }
