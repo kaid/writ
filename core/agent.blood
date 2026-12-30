@@ -7,6 +7,10 @@ pub struct TurnReport {
     pub steps: u64,
     pub tool_calls: u64,
     pub model_calls: u64,
+    /// Provider-reported prompt tokens from the last successful model call (for budget reuse).
+    pub last_prompt_tokens: Option<u64> = .None,
+    /// Event seq cutoff corresponding to that provider usage snapshot.
+    pub last_prompt_cut_seq: u64 = 0u64,
 }
 
 @derive(std.Show, std.Eq)
@@ -66,8 +70,6 @@ pub enum LoopEvent {
 /// Default per-turn tool-step safety cap. `0` means unlimited (pi/DSH-style: stop on a reply
 /// without tool calls, model error, or cancellation; set `WRIT_MAX_STEPS` to impose a cap).
 pub const MAX_STEPS: u64 = 0u64
-/// Default token threshold for automatic compaction between model steps (0 disables).
-pub const DEFAULT_COMPACT_TOKENS: u64 = 60_000u64
 
 pub service AgentLoop {
     fn run_turn(user: str, cwd: str) -> TurnReport fails { LoopError }
@@ -88,118 +90,88 @@ pub service AgentLoop {
     fn set_retry_policy(policy: RetryPolicy)
     /// Configures the per-turn tool-step safety cap (default unlimited).
     fn set_max_steps(max_steps: u64)
-    /// Configures the token threshold for automatic mid-turn compaction (0 disables).
+    /// Explicit auto-compaction threshold override: 0 disables, N uses N tokens; unset uses
+    /// the model-window-aware budget policy (system prompt + tools + output reserve).
     fn set_compact_limit(tokens: u64)
+    /// Model context window in tokens (0 resets to the core default).
+    fn set_context_window(tokens: u64)
+    /// Output token reserve kept free for the reply (0 resets to the core default).
+    fn set_output_reserve(tokens: u64)
+    /// Optional recent-tail token budget override (0 uses the window-scaled Pi default).
+    fn set_keep_recent_tokens(tokens: u64)
+    /// Drop cached provider-usage budget snapshots (e.g. after session switch/rewind).
+    fn reset_usage()
 }
 
 /// Minimal default loop: prompt + session -> model -> tools (if any) -> model until a reply
 /// has no tool calls or `MAX_STEPS` is reached.
-pub fn estimate_messages_tokens(msgs: Vec<Message>) -> u64 {
-    let total = 0u64
-    for m in msgs {
-        total += 8u64 + m.content.len() / 4u64
-        total += m.name.len() / 4u64 + m.tool_call_id.len() / 4u64
-        total += m.reasoning.len() / 4u64
-        for tc in m.tool_calls {
-            total += 8u64 + (tc.name.len() + tc.arguments.len()) / 4u64
-        }
-    }
-    total
+@derive(Copy, std.Show, std.Eq)
+struct CompactionConfig {
+    pub context_window: u64 = 0u64,
+    pub output_reserve: u64 = 0u64,
+    pub keep_recent_tokens: u64 = 0u64,
+    pub compact_limit: Option<u64> = .None,
 }
 
-priv fn role_name(r: Role) -> str {
-    match r {
-        .System => "system",
-        .User => "user",
-        .Assistant => "assistant",
-        .Tool => "tool",
-    }
-}
-
-/// Reasoning included per message in a compaction transcript (kept long enough for plans/decisions).
-pub const COMPACT_REASONING_CHARS: u64 = 4_000u64;
-
-priv fn transcript_text(msgs: Vec<Message>) -> str {
-    let out: str = ""
-    for m in msgs {
-        out.push(role_name(m.role))
-        out.push(": ")
-        out.push(m.content)
-        if m.reasoning.len() > 0u64 {
-            let end: u64 = if m.reasoning.len() > COMPACT_REASONING_CHARS {
-                m.reasoning.floor_char_boundary(COMPACT_REASONING_CHARS)
-            } else {
-                m.reasoning.len()
-            }
-            out.push(" [reasoning: ")
-            out.push(m.reasoning[0..end])
-            out.push("]")
-        }
-        if m.tool_calls.len() > 0u64 {
-            out.push(" [tool calls: ")
-            for tc in m.tool_calls {
-                out.push(tc.name)
-                out.push(" ")
-                out.push(tc.arguments)
-                out.push("; ")
-            }
-            out.push("]")
-        }
-        out.push("\n")
-    }
-    out
-}
-
-/// Messages kept verbatim after compaction (the most recent turn or two).
-pub const COMPACT_KEEP_RECENT: u64 = 4u64;
-
-/// Picks a safe compaction split. User boundaries are preferred in multi-turn sessions; for a
-/// long single turn (no later user boundary) an assistant boundary is also safe: recent messages
-/// start at a complete assistant step (assistant(tool_calls) -> tool group included), never with
-/// an orphan tool result. Prefers the newest safe boundary that still keeps at least
-/// `COMPACT_KEEP_RECENT` recent messages; falls back to the next safe boundary after it.
-/// Returns `.None` when the session is too small to benefit.
-priv fn compact_split(msgs: Vec<Message>) -> Option<u64> {
-    let count = msgs.len()
-    if count <= COMPACT_KEEP_RECENT + 1u64 { return Option.None }
-    let desired: u64 = count - COMPACT_KEEP_RECENT
-    let has_user_boundary = false
-    let before: Option<u64> = Option.None
-    let after: Option<u64> = Option.None
-    for i in 1..count {
-        let role = msgs[i].role
-        if role is .User { has_user_boundary = true }
-        if role is .User || role is .Assistant {
-            if i <= desired {
-                before = Option.Some(i)
-            } else if after is .None {
-                after = Option.Some(i)
-            }
-        }
-    }
-    if !has_user_boundary && count <= COMPACT_KEEP_RECENT + 4u64 {
-        return Option.None
-    }
-    match before {
-        .Some(i) => Option.Some(i),
-        .None => match after {
-            .Some(i) => Option.Some(i),
-            .None => Option.None,
-        },
-    }
-}
-
-priv fn compact_loop() -> CompactionReport needs { Model, SessionStore } fails { LoopError } {
+priv fn build_compaction_view(cwd: str) -> CompactionView needs { Tools, Prompt, SessionStore } {
     let events: Vec<SessionEvent> = SessionStore.events()
     let entries: Vec<ProjectedMessage> = project_log(events)
+    let previous_summary: str = match active_checkpoint(events) {
+        .Some(cp) => cp.summary.clone(),
+        .None => "",
+    }
+    let specs: Vec<ToolSpec> = Tools.specs()
+    let system: str = Prompt.build(PromptInput {
+        cwd: cwd.clone(),
+        tools: specs.clone(),
+        context_files: [],
+    })
+    CompactionView {
+        entries,
+        system,
+        tools: specs,
+        previous_summary,
+    }
+}
+
+priv fn build_budget_for_view(
+    config: CompactionConfig,
+    view: CompactionView,
+    actual_prompt: Option<u64>,
+    tail_tokens: u64,
+) -> CompactionBudget {
     let msgs: Vec<Message> = []
-    for e in entries {
+    for e in view.entries {
+        msgs.push(e.message.clone())
+    }
+    let system_tokens: u64 = estimate_text_tokens(view.system)
+    let tools_tokens: u64 = estimate_tools_tokens(view.tools)
+    let message_tokens: u64 = estimate_messages_tokens(msgs)
+    build_compaction_budget(
+        config.context_window,
+        config.output_reserve,
+        config.keep_recent_tokens,
+        config.compact_limit,
+        system_tokens,
+        tools_tokens,
+        message_tokens,
+        actual_prompt,
+        tail_tokens,
+    )
+}
+
+priv fn compact_loop_with(
+    trigger: CompactionTrigger,
+    view: CompactionView,
+    budget: CompactionBudget,
+) -> CompactionReport needs { CompactionStrategy, Summarizer, SessionStore } fails { LoopError } {
+    let msgs: Vec<Message> = []
+    for e in view.entries {
         msgs.push(e.message.clone())
     }
     let before: u64 = estimate_messages_tokens(msgs)
-    let count_before: u64 = msgs.len()
-    let split_opt: Option<u64> = compact_split(msgs)
-    if split_opt is .None {
+    let count_before: u64 = view.entries.len()
+    if !CompactionStrategy.should_compact(view, budget, trigger) {
         return CompactionReport {
             compacted: false,
             before_tokens: before,
@@ -208,22 +180,47 @@ priv fn compact_loop() -> CompactionReport needs { Model, SessionStore } fails {
             after_messages: count_before,
         }
     }
-    let split: u64 = match split_opt {
-        .Some(i) => i,
-        .None => 0u64,
+    let plan_opt: Option<CompactionPlan> = CompactionStrategy.plan(view, budget)
+    if plan_opt is .None {
+        return CompactionReport {
+            compacted: false,
+            before_tokens: before,
+            after_tokens: before,
+            before_messages: count_before,
+            after_messages: count_before,
+        }
     }
-    let older: Vec<Message> = msgs.slice(0u64, split)
-    let transcript: str = transcript_text(older)
-    let reply: ModelReply = try {
-        Model.complete(ModelRequest {
-            system: "Produce a compact structured summary of the earlier conversation so work can continue. Use short sections: Goal; User instructions/constraints; Decisions; Files/paths (exact); Commands/results; Errors/fixes; Open tasks. Preserve exact paths, identifiers, command lines and user promises; do not invent facts or drop unresolved tasks.",
-            messages: [Message { role: .User, content: transcript }],
-            tools: [],
+    let plan: CompactionPlan = match plan_opt {
+        .Some(p) => p,
+        .None => return CompactionReport {
+            compacted: false,
+            before_tokens: before,
+            after_tokens: before,
+            before_messages: count_before,
+            after_messages: count_before,
+        },
+    }
+    let older: Vec<Message> = []
+    for i in 0..plan.split_index {
+        if i < view.entries.len() && !view.entries[i].synthetic {
+            older.push(view.entries[i].message.clone())
+        }
+    }
+    let strategy_name: str = CompactionStrategy.name()
+    let summary: SummaryResult = try {
+        Summarizer.summarize(SummaryRequest {
+            older_messages: older,
+            previous_summary: plan.previous_summary.clone(),
+            strategy: strategy_name.clone(),
         })?
     } catch {
-        ModelError { message, kind, retryable, .. } => fail LoopError { message: "compact model: ${message}", kind, retryable },
+        CompactionError { message, kind, retryable } => fail LoopError {
+            message: "compact model: ${message}",
+            kind,
+            retryable,
+        },
     }
-    if reply.text.trim().len() == 0u64 {
+    if summary.text.trim().len() == 0u64 {
         return CompactionReport {
             compacted: false,
             before_tokens: before,
@@ -232,39 +229,21 @@ priv fn compact_loop() -> CompactionReport needs { Model, SessionStore } fails {
             after_messages: count_before,
         }
     }
-    let recent_starts_assistant: bool = split < entries.len() && entries[split].message.role is .Assistant
-    let kept_from_seq: u64 = if split < entries.len() { entries[split].seq } else { next_event_seq(events) }
-    let anchor_seq: Option<u64> = Option.None
-    if recent_starts_assistant {
-        // Single-turn split: keep the user's exact goal verbatim after the summary.
-        let last_user: Option<u64> = Option.None
-        for i in 0..split {
-            if entries[i].message.role is .User {
-                last_user = Option.Some(entries[i].seq)
-            }
-        }
-        if last_user is .Some(a) {
-            if a < kept_from_seq {
-                anchor_seq = Option.Some(a)
-            }
-        }
-    }
-    let shadow_from: u64 = if entries.len() > 0u64 { entries[0].seq } else { 0u64 }
-    let shadow_through: u64 = if split > 0u64 { entries[split - 1u64].seq } else { shadow_from }
+    let events: Vec<SessionEvent> = SessionStore.events()
+    let candidate_seq: u64 = next_event_seq(events)
     let candidate_cp: CompactionCheckpoint = CompactionCheckpoint {
-        shadow_from_seq: shadow_from,
-        shadow_through_seq: shadow_through,
-        summary: reply.text.clone(),
-        kept_from_seq,
-        anchor_seq,
-        strategy: "pi-default",
+        shadow_from_seq: plan.shadow_from_seq,
+        shadow_through_seq: plan.shadow_through_seq,
+        summary: summary.text.clone(),
+        kept_from_seq: plan.kept_from_seq,
+        anchor_seq: plan.anchor_seq,
+        strategy: strategy_name.clone(),
         tokens_before: before,
         tokens_after: before,
         before_messages: count_before,
         after_messages: count_before,
     }
     // Validate that the projected checkpoint view is strictly smaller before committing.
-    let candidate_seq: u64 = next_event_seq(events)
     let candidate_events: Vec<SessionEvent> = events.clone()
     candidate_events.push(compaction_event(candidate_seq, candidate_cp))
     let projected_after: Vec<Message> = project_messages(candidate_events)
@@ -279,12 +258,12 @@ priv fn compact_loop() -> CompactionReport needs { Model, SessionStore } fails {
         }
     }
     let committed: CompactionCheckpoint = CompactionCheckpoint {
-        shadow_from_seq: shadow_from,
-        shadow_through_seq: shadow_through,
-        summary: reply.text.clone(),
-        kept_from_seq,
-        anchor_seq,
-        strategy: "pi-default",
+        shadow_from_seq: plan.shadow_from_seq,
+        shadow_through_seq: plan.shadow_through_seq,
+        summary: summary.text.clone(),
+        kept_from_seq: plan.kept_from_seq,
+        anchor_seq: plan.anchor_seq,
+        strategy: strategy_name,
         tokens_before: before,
         tokens_after: after,
         before_messages: count_before,
@@ -334,8 +313,10 @@ priv fn run_loop_inner(
     approve: |ToolRequest| -> bool,
     policy: RetryPolicy,
     max_steps: u64,
-    compact_limit: u64,
-) -> TurnReport needs { Model, Tools, Prompt, SessionStore, std.sys.Clock } fails { LoopError } {
+    config: CompactionConfig,
+    initial_prompt: Option<u64>,
+    initial_cut_seq: u64,
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, std.sys.Clock } fails { LoopError } {
     let prompt: str = user.trim().clone()
     if prompt.len() == 0 {
         fail LoopError { message: "prompt is empty" }
@@ -350,42 +331,48 @@ priv fn run_loop_inner(
     let tool_calls = 0u64
     let final_text = ""
     let finished = false
+    let actual_prompt: Option<u64> = initial_prompt
+    let actual_cut_seq: u64 = initial_cut_seq
     while !finished && (max_steps == 0u64 || steps < max_steps) {
         if cancelled() {
             fail LoopError { message: "cancelled", cancelled: true }
         }
-        if compact_limit > 0u64 && SessionStore.len() > COMPACT_KEEP_RECENT + 4u64 {
-            let before_compact: u64 = estimate_messages_tokens(SessionStore.messages())
-            if before_compact >= compact_limit {
-                let compact_res: Result<CompactionReport, LoopError> = try {
-                    Result.Ok(compact_loop()?)
-                } catch {
-                    LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
-                        message,
-                        cancelled: was_cancelled,
-                        kind,
-                        retryable,
-                    }),
-                }
-                if compact_res is .Ok(rep) {
-                    if rep.compacted && rep.after_tokens < rep.before_tokens {
-                        on_event(LoopEvent.Compacted {
-                            before_tokens: rep.before_tokens,
-                            after_tokens: rep.after_tokens,
-                            before_messages: rep.before_messages,
-                            after_messages: rep.after_messages,
-                        })
-                        on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
-                    }
-                }
+        let view: CompactionView = build_compaction_view(cwd)
+        let tail: u64 = if actual_prompt is .Some(_) {
+            estimate_tail_tokens(view.entries, actual_cut_seq)
+        } else {
+            0u64
+        }
+        let budget: CompactionBudget = build_budget_for_view(config, view, actual_prompt, tail)
+        let compact_res: Result<CompactionReport, LoopError> = try {
+            Result.Ok(compact_loop_with(CompactionTrigger.Auto, view, budget)?)
+        } catch {
+            LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
+                message,
+                cancelled: was_cancelled,
+                kind,
+                retryable,
+            }),
+        }
+        if compact_res is .Ok(rep) {
+            if rep.compacted && rep.after_tokens < rep.before_tokens {
+                on_event(LoopEvent.Compacted {
+                    before_tokens: rep.before_tokens,
+                    after_tokens: rep.after_tokens,
+                    before_messages: rep.before_messages,
+                    after_messages: rep.after_messages,
+                })
+                on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+                actual_prompt = Option.None
+                actual_cut_seq = 0u64
             }
         }
-        let specs = Tools.specs()
-        let system = Prompt.build(PromptInput {
-            cwd: cwd.clone(),
-            tools: specs.clone(),
-            context_files: [],
-        })
+        let specs: Vec<ToolSpec> = view.tools.clone()
+        let system: str = view.system.clone()
+        let request_cut_seq: u64 = match max_event_seq(SessionStore.events()) {
+            .Some(m) => m,
+            .None => 0u64,
+        }
         let retries = 0u64
         let reply: ModelReply = ModelReply {}
         let got_reply = false
@@ -411,6 +398,13 @@ priv fn run_loop_inner(
                 .Ok(r) => {
                     reply = r
                     got_reply = true
+                    if reply.usage is .Some(usage) {
+                        actual_prompt = Option.Some(usage.prompt_tokens)
+                        actual_cut_seq = request_cut_seq
+                    } else {
+                        actual_prompt = Option.None
+                        actual_cut_seq = 0u64
+                    }
                 },
                 .Err(err) => {
                     if cancelled() || err.kind is .Cancelled {
@@ -510,7 +504,47 @@ priv fn run_loop_inner(
     if !finished {
         fail LoopError { message: "tool loop reached the ${max_steps}-step limit (set WRIT_MAX_STEPS=0 for unlimited)" }
     }
-    TurnReport { text: final_text, steps, tool_calls, model_calls }
+    // Post-turn auto-compaction check (same budget policy as mid-turn checks).
+    let final_view: CompactionView = build_compaction_view(cwd)
+    let final_tail: u64 = if actual_prompt is .Some(_) {
+        estimate_tail_tokens(final_view.entries, actual_cut_seq)
+    } else {
+        0u64
+    }
+    let final_budget: CompactionBudget = build_budget_for_view(config, final_view, actual_prompt, final_tail)
+    let post_res: Result<CompactionReport, LoopError> = try {
+        Result.Ok(compact_loop_with(CompactionTrigger.Auto, final_view, final_budget)?)
+    } catch {
+        LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
+            message,
+            cancelled: was_cancelled,
+            kind,
+            retryable,
+        }),
+    }
+    let final_prompt: Option<u64> = actual_prompt
+    let final_cut_seq: u64 = actual_cut_seq
+    let clear_prompt = false
+    if post_res is .Ok(rep) {
+        if rep.compacted && rep.after_tokens < rep.before_tokens {
+            on_event(LoopEvent.Compacted {
+                before_tokens: rep.before_tokens,
+                after_tokens: rep.after_tokens,
+                before_messages: rep.before_messages,
+                after_messages: rep.after_messages,
+            })
+            on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+            clear_prompt = true
+        }
+    }
+    TurnReport {
+        text: final_text,
+        steps,
+        tool_calls,
+        model_calls,
+        last_prompt_tokens: if clear_prompt { Option.None } else { final_prompt },
+        last_prompt_cut_seq: if clear_prompt { 0u64 } else { final_cut_seq },
+    }
 }
 
 /// Transactional wrapper: a failed or cancelled turn restores the session snapshot, so no
@@ -523,11 +557,13 @@ priv fn run_loop(
     approve: |ToolRequest| -> bool,
     policy: RetryPolicy,
     max_steps: u64,
-    compact_limit: u64,
-) -> TurnReport needs { Model, Tools, Prompt, SessionStore, std.sys.Clock } fails { LoopError } {
+    config: CompactionConfig,
+    initial_prompt: Option<u64>,
+    initial_cut_seq: u64,
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, std.sys.Clock } fails { LoopError } {
     let baseline_seq: u64 = next_event_seq(SessionStore.events())
     let outcome: Result<TurnReport, LoopError> = try {
-        Result.Ok(run_loop_inner(user, cwd, on_event, cancelled, approve, policy, max_steps, compact_limit)?)
+        Result.Ok(run_loop_inner(user, cwd, on_event, cancelled, approve, policy, max_steps, config, initial_prompt, initial_cut_seq)?)
     } catch {
         LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
             message,
@@ -562,16 +598,44 @@ priv fn run_loop(
     }
 }
 
-pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, std.sys.Clock } {
+pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, std.sys.Clock } {
     let retry_policy_state: std.sync.Shared<std.sync.Mutex<RetryPolicy>> = std.sync.Shared.new_mutex<RetryPolicy>(RetryPolicy {})
     let max_steps_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(MAX_STEPS)
-    let compact_limit_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(DEFAULT_COMPACT_TOKENS)
+    let compact_limit_state: std.sync.Shared<std.sync.Mutex<Option<u64>>> = std.sync.Shared.new_mutex<Option<u64>>(Option.None)
+    let context_window_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let output_reserve_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let keep_recent_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let last_prompt_state: std.sync.Shared<std.sync.Mutex<Option<u64>>> = std.sync.Shared.new_mutex<Option<u64>>(Option.None)
+    let last_cut_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
 
     fn run_turn(user: str, cwd: str) -> TurnReport fails { LoopError } {
         let policy: RetryPolicy = std.sync.Shared.with_mutex(retry_policy_state, { p => p })
         let max_steps: u64 = std.sync.Shared.with_mutex(max_steps_state, { v => v })
-        let compact_limit: u64 = std.sync.Shared.with_mutex(compact_limit_state, { v => v })
-        run_loop(user, cwd, { _ev => () }, { => false }, { _req => true }, policy, max_steps, compact_limit)?
+        let config: CompactionConfig = CompactionConfig {
+            context_window: std.sync.Shared.with_mutex(context_window_state, { v => v }),
+            output_reserve: std.sync.Shared.with_mutex(output_reserve_state, { v => v }),
+            keep_recent_tokens: std.sync.Shared.with_mutex(keep_recent_state, { v => v }),
+            compact_limit: std.sync.Shared.with_mutex(compact_limit_state, { v => v }),
+        }
+        let init_prompt: Option<u64> = std.sync.Shared.with_mutex(last_prompt_state, { v => v })
+        let init_cut: u64 = std.sync.Shared.with_mutex(last_cut_state, { v => v })
+        let outcome: Result<TurnReport, LoopError> = try {
+            Result.Ok(run_loop(user, cwd, { _ev => () }, { => false }, { _req => true }, policy, max_steps, config, init_prompt, init_cut)?)
+        } catch {
+            LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError { message, cancelled: was_cancelled, kind, retryable }),
+        }
+        match outcome {
+            .Ok(report) => {
+                std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = report.last_prompt_tokens })
+                std.sync.Shared.with_mutex(last_cut_state, { mut v => v = report.last_prompt_cut_seq })
+                report
+            },
+            .Err(err) => {
+                std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+                std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
+                fail LoopError { message: err.message, cancelled: err.cancelled, kind: err.kind, retryable: err.retryable }
+            },
+        }
     }
 
     fn run_turn_stream(
@@ -583,8 +647,31 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, std
     ) -> TurnReport fails { LoopError } {
         let policy: RetryPolicy = std.sync.Shared.with_mutex(retry_policy_state, { p => p })
         let max_steps: u64 = std.sync.Shared.with_mutex(max_steps_state, { v => v })
-        let compact_limit: u64 = std.sync.Shared.with_mutex(compact_limit_state, { v => v })
-        run_loop(user, cwd, on_event, cancelled, approve, policy, max_steps, compact_limit)?
+        let config: CompactionConfig = CompactionConfig {
+            context_window: std.sync.Shared.with_mutex(context_window_state, { v => v }),
+            output_reserve: std.sync.Shared.with_mutex(output_reserve_state, { v => v }),
+            keep_recent_tokens: std.sync.Shared.with_mutex(keep_recent_state, { v => v }),
+            compact_limit: std.sync.Shared.with_mutex(compact_limit_state, { v => v }),
+        }
+        let init_prompt: Option<u64> = std.sync.Shared.with_mutex(last_prompt_state, { v => v })
+        let init_cut: u64 = std.sync.Shared.with_mutex(last_cut_state, { v => v })
+        let outcome: Result<TurnReport, LoopError> = try {
+            Result.Ok(run_loop(user, cwd, on_event, cancelled, approve, policy, max_steps, config, init_prompt, init_cut)?)
+        } catch {
+            LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError { message, cancelled: was_cancelled, kind, retryable }),
+        }
+        match outcome {
+            .Ok(report) => {
+                std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = report.last_prompt_tokens })
+                std.sync.Shared.with_mutex(last_cut_state, { mut v => v = report.last_prompt_cut_seq })
+                report
+            },
+            .Err(err) => {
+                std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+                std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
+                fail LoopError { message: err.message, cancelled: err.cancelled, kind: err.kind, retryable: err.retryable }
+            },
+        }
     }
 
     fn set_retry_policy(policy: RetryPolicy) {
@@ -596,11 +683,38 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, std
     }
 
     fn set_compact_limit(tokens: u64) {
-        std.sync.Shared.with_mutex(compact_limit_state, { mut v => v = tokens })
+        std.sync.Shared.with_mutex(compact_limit_state, { mut v => v = Option.Some(tokens) })
+        std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+        std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
+    }
+
+    fn set_context_window(tokens: u64) {
+        std.sync.Shared.with_mutex(context_window_state, { mut v => v = tokens })
+        std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+        std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
+    }
+
+    fn set_output_reserve(tokens: u64) {
+        std.sync.Shared.with_mutex(output_reserve_state, { mut v => v = tokens })
+        std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+        std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
+    }
+
+    fn set_keep_recent_tokens(tokens: u64) {
+        std.sync.Shared.with_mutex(keep_recent_state, { mut v => v = tokens })
+        std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+        std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
     }
 
     fn reset() {
         SessionStore.clear()
+        std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+        std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
+    }
+
+    fn reset_usage() {
+        std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+        std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
     }
 
     fn usage_tokens() -> u64 {
@@ -608,6 +722,19 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, std
     }
 
     fn compact() -> CompactionReport fails { LoopError } {
-        compact_loop()?
+        let config: CompactionConfig = CompactionConfig {
+            context_window: std.sync.Shared.with_mutex(context_window_state, { v => v }),
+            output_reserve: std.sync.Shared.with_mutex(output_reserve_state, { v => v }),
+            keep_recent_tokens: std.sync.Shared.with_mutex(keep_recent_state, { v => v }),
+            compact_limit: std.sync.Shared.with_mutex(compact_limit_state, { v => v }),
+        }
+        let view: CompactionView = build_compaction_view(".")
+        let budget: CompactionBudget = build_budget_for_view(config, view, Option.None, 0u64)
+        let rep: CompactionReport = compact_loop_with(CompactionTrigger.Manual, view, budget)?
+        if rep.compacted {
+            std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+            std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
+        }
+        rep
     }
 }

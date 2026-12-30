@@ -390,6 +390,8 @@ pub struct OpenAiConfig {
     pub effort: str = DEFAULT_EFFORT,
     pub session_id: str = "",
     pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+    /// Model context window in tokens (0 uses the core default).
+    pub context_window: u64 = 0u64,
     /// Extra model ids merged into `/model`.
     pub models: Vec<str> = [],
     /// Persistent disk cache path for the model catalog (empty disables).
@@ -1154,6 +1156,18 @@ pub fn stream(
         }
         writ.core.ModelReply { text: full_text.clone(), tool_calls: out_calls, reasoning: full_reasoning.clone(), effort: cfg.effort.clone(), finish_reason: finish_reason.clone(), usage }
     }
+
+pub fn context_window(engine: Engine) -> u64 {
+    std.sync.Shared.with_mutex(engine.state, { c =>
+        if c.context_window == 0u64 { writ.core.DEFAULT_CONTEXT_WINDOW } else { c.context_window }
+    })
+}
+
+pub fn output_reserve(engine: Engine) -> u64 {
+    std.sync.Shared.with_mutex(engine.state, { c =>
+        if c.max_tokens == 0u64 { writ.core.DEFAULT_OUTPUT_RESERVE } else { c.max_tokens }
+    })
+}
 
 pub fn current(engine: Engine) -> str {
         std.sync.Shared.with_mutex(engine.state, { c => "${c.model} · ${c.effort}" })

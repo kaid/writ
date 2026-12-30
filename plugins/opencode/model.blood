@@ -44,6 +44,8 @@ pub struct OpenCodeConfig {
     pub effort: str = DEFAULT_EFFORT,
     pub session_id: str = "writ-opencode-session",
     pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+    /// Model context window in tokens for compaction budgeting.
+    pub context_window: u64 = 128_000u64,
     /// Extra model ids shown in `/model` (from WRIT_MODELS or config `models`).
     pub models: Vec<str> = [],
     /// Persistent disk cache for the provider `/models` catalog (empty disables disk caching).
@@ -59,6 +61,7 @@ struct FileConfig {
     pub base_url: Option<str> = .None,
     pub session_id: Option<str> = .None,
     pub max_tokens: Option<u64> = .None,
+    pub context_window: Option<u64> = .None,
     pub models: Option<Vec<str>> = .None,
     pub efforts: Option<std.Map<str, Vec<str>>> = .None,
 }
@@ -103,6 +106,24 @@ priv fn choose_u64(primary: str, from_file: Option<u64>, fallback: u64) -> u64 n
     }
     if from_file is .Some(v) {
         if v >= 256u64 && v <= 131072u64 { return v }
+    }
+    fallback
+}
+
+priv fn choose_context_window(primary: str, from_file: Option<u64>, fallback: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(raw) {
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64(raw)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        }
+        if parsed is .Some(v) {
+            if v >= 4096u64 && v <= 16_000_000u64 { return v }
+        }
+    }
+    if from_file is .Some(v) {
+        if v >= 4096u64 && v <= 16_000_000u64 { return v }
     }
     fallback
 }
@@ -154,6 +175,7 @@ pub fn load_config() -> OpenCodeConfig needs { std.sys.Env, std.sys.Fs } {
         effort: choose("WRIT_EFFORT", "OPENCODE_EFFORT", file.effort, DEFAULT_EFFORT),
         session_id: choose("WRIT_SESSION_ID", "", file.session_id, "writ-opencode-session"),
         max_tokens: choose_u64("WRIT_MAX_TOKENS", file.max_tokens, DEFAULT_MAX_TOKENS),
+        context_window: choose_context_window("WRIT_CONTEXT_WINDOW", file.context_window, 128_000u64),
         models: configured_models(file),
         cache_path: default_models_cache_path(),
         effort_rules: if file.efforts is .Some(map) { writ.openai.rules_from_map(map) } else { [] },
@@ -276,6 +298,7 @@ pub fn engine_config(cfg: OpenCodeConfig) -> writ.openai.OpenAiConfig {
         effort: cfg.effort.clone(),
         session_id: cfg.session_id.clone(),
         max_tokens: cfg.max_tokens,
+        context_window: cfg.context_window,
         models: cfg.models.clone(),
         cache_path: cfg.cache_path.clone(),
         org_header: "x-opencode-org-id",
@@ -345,5 +368,13 @@ pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.Mo
 
     fn efforts() -> Vec<str> {
         writ.openai.efforts(engine)
+    }
+
+    fn context_window() -> u64 {
+        writ.openai.context_window(engine)
+    }
+
+    fn output_reserve() -> u64 {
+        writ.openai.output_reserve(engine)
     }
 }

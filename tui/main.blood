@@ -3294,7 +3294,7 @@ pub struct Startup {
     pub cwd: str,
     pub session: writ.session.SessionConfig,
     pub profile: writ.core.Profile,
-    pub compact_limit: u64,
+    pub compact_limit: Option<u64>,
     pub jobs_dir: str,
     pub mcp_path: str,
     pub codemode_allow: str = "",
@@ -3323,7 +3323,7 @@ fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, compact_limit: u64) -> u8 needs {
+fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, compact_limit: Option<u64>) -> u8 needs {
     writ.core.AgentLoop,
     writ.core.SessionStore,
     writ.core.SessionControl,
@@ -3366,7 +3366,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         },
     }
     if !registered { return 2 }
-    writ.core.AgentLoop.set_compact_limit(compact_limit)
+    if compact_limit is .Some(limit) {
+        writ.core.AgentLoop.set_compact_limit(limit)
+    }
     let default_max_steps: u64 = 0u64
     let env_max_steps: u64 = if std.sys.Env.var("WRIT_MAX_STEPS") is .Some(v) {
         try {
@@ -3402,6 +3404,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let prefs: writ.core.ModelPrefs = writ.core.SessionPrefs.load()
     if prefs.model.len() > 0u64 { let _ = writ.core.ModelSwitch.select_model(prefs.model) }
     if prefs.effort.len() > 0u64 { let _ = writ.core.ModelSwitch.select_effort(prefs.effort) }
+    writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
+    writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
     let current_label: str = writ.core.ModelSwitch.current()
     let active_model: str = if current_label.len() > 0u64 { current_label } else { model.clone() }
     let state = State {
@@ -3446,6 +3450,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         match res {
                             .Ok(rep) => {
                                 let id: str = writ.core.SessionControl.current_id()
+                                writ.core.AgentLoop.reset_usage()
                                 writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                                 let msgs = writ.core.SessionStore.messages()
                                 let _ = ui_sink.send(UiMsg.SessionLoaded { id: id.clone(), messages: msgs })
@@ -3536,6 +3541,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             let prefs = writ.core.SessionPrefs.load()
                             if prefs.model.len() > 0u64 { let _ = writ.core.ModelSwitch.select_model(prefs.model) }
                             if prefs.effort.len() > 0u64 { let _ = writ.core.ModelSwitch.select_effort(prefs.effort) }
+                            writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
+                            writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
                             let msgs = writ.core.SessionStore.messages()
                             let _ = ui_sink.send(UiMsg.SessionLoaded { id: current, messages: msgs })
                             let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort() })
@@ -3547,6 +3554,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     },
                     .NewSession => {
                         let id: str = writ.core.SessionControl.new_session()
+                        writ.core.AgentLoop.reset_usage()
                         writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                         let _ = ui_sink.send(UiMsg.SessionLoaded { id, messages: [] })
                         let _ = ui_sink.send(UiMsg.Usage { tokens: 0u64, messages: 0u64 })
@@ -3582,6 +3590,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     .SetModel { spec } => {
                         let ok: bool = writ.core.ModelSwitch.select(spec)
                         if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
+                        writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
+                        writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
                         let label: str = writ.core.ModelSwitch.current()
                         let msg: str = if ok {
                             tf1(lang, "notice.model_set", label)
@@ -3676,30 +3686,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                 }
                             },
                         }
-                        if was_ok {
-                            let tokens: u64 = writ.core.AgentLoop.usage_tokens()
-                            if compact_limit > 0u64 && tokens >= compact_limit {
-                                let res: Result<writ.core.CompactionReport, writ.core.LoopError> = try {
-                                    Result.Ok(writ.core.AgentLoop.compact()?)
-                                } catch {
-                                    writ.core.LoopError { message, cancelled: _, kind, retryable } => Result.Err(writ.core.LoopError { message, kind, retryable }),
-                                }
-                                match res {
-                                    .Ok(rep) => {
-                                        if rep.compacted {
-                                            let bt: str = "${rep.before_tokens}"
-                                            let at: str = "${rep.after_tokens}"
-                                            let bm: str = "${rep.before_messages}"
-                                            let am: str = "${rep.after_messages}"
-                                            let _ = ui_sink.send(UiMsg.Notice { text: tf(lang, "notice.auto_compacted", [bt, at, bm, am]) })
-                                        }
-                                    },
-                                    .Err(err) => {
-                                        let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.auto_compact_failed", err.message) })
-                                    },
-                                }
-                            }
-                        }
+                        let _ = was_ok
                         let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
                         let _ = waker.wake()
                     },
@@ -3882,7 +3869,7 @@ pub fn main() -> u8 {
             return if ok { 0 } else { 1 }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_COMPACT_TOKENS, WRIT_MODEL_BASE_URL,\n  AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_COMPACT_TOKENS, WRIT_CONTEXT_WINDOW,\n  WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true
@@ -3909,16 +3896,15 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("writ: profile model is vercel but no Vercel AI Gateway credential is available (set AI_GATEWAY_API_KEY)")
             return 2
         }
-        let default_compact: u64 = 60_000u64
-        let compact_limit: u64 = if std.sys.Env.var("WRIT_COMPACT_TOKENS") is .Some(v) {
+        let compact_limit: Option<u64> = if std.sys.Env.var("WRIT_COMPACT_TOKENS") is .Some(v) {
             try {
-                std.num.parse_u64(v)?
+                Option.Some(std.num.parse_u64(v)?)
             } catch {
-                std.Malformed { .. } => default_compact,
-                std.Overflow { .. } => default_compact,
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
             }
         } else {
-            default_compact
+            Option.None
         }
         Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "" }
     }
@@ -3967,6 +3953,8 @@ pub fn main() -> u8 {
             writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,
+            writ.core.PiCompactionStrategy,
+            writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
         } {
@@ -3991,6 +3979,8 @@ pub fn main() -> u8 {
             writ.core.NoJobs,
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,
+            writ.core.PiCompactionStrategy,
+            writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
         } {
@@ -4018,6 +4008,8 @@ pub fn main() -> u8 {
             writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,
+            writ.core.PiCompactionStrategy,
+            writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
         } {
@@ -4042,6 +4034,8 @@ pub fn main() -> u8 {
             writ.core.NoJobs,
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,
+            writ.core.PiCompactionStrategy,
+            writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
         } {
@@ -4064,6 +4058,8 @@ pub fn main() -> u8 {
             writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,
+            writ.core.PiCompactionStrategy,
+            writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
         } {
@@ -4083,6 +4079,8 @@ pub fn main() -> u8 {
             writ.core.NoJobs,
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,
+            writ.core.PiCompactionStrategy,
+            writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
         } {

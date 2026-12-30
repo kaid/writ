@@ -189,6 +189,25 @@ pub struct ProjectionOptions {
     pub through_seq: Option<u64> = .None,
 }
 
+/// Latest compaction checkpoint not hidden by any shadow marker (for previousSummary chaining).
+pub fn active_checkpoint(events: Vec<SessionEvent>) -> Option<CompactionCheckpoint> {
+    let ranges: Vec<ShadowMark> = []
+    for ev in events {
+        if ev.kind == EVENT_SHADOW && ev.shadow is .Some(m) {
+            ranges.push(m.clone())
+        }
+    }
+    let found: Option<CompactionCheckpoint> = Option.None
+    for ev in events {
+        if ev.kind == EVENT_COMPACTION && ev.compaction is .Some(cp) {
+            if !seq_hidden(ev.seq, ranges) {
+                found = Option.Some(cp.clone())
+            }
+        }
+    }
+    found
+}
+
 /// Pure projection: apply shadow markers and the latest active compaction checkpoint, then
 /// repair tool-call/result pairing. Does not mutate or delete log events.
 pub fn project_log(events: Vec<SessionEvent>) -> Vec<ProjectedMessage> {

@@ -187,6 +187,8 @@ test "worker task runs the core loop and reports through the ui channel" {
         writ.core.NoTools,
         writ.core.MinimalPrompt,
         writ.core.EchoModel,
+        writ.core.PiCompactionStrategy,
+        writ.core.PiSummarizer,
         writ.core.DefaultLoop,
     } {
         let jobs = std.sync.Channel.new<Job>(4)

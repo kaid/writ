@@ -13,6 +13,7 @@ pub struct VercelConfig {
     pub model: str = DEFAULT_MODEL,
     pub effort: str = DEFAULT_EFFORT,
     pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+    pub context_window: u64 = 128_000u64,
     pub models: Vec<str> = [],
     pub cache_path: str = "",
     /// Optional per-model effort capability overrides from the config file `efforts` map.
@@ -25,6 +26,7 @@ struct FileConfig {
     pub effort: Option<str> = .None,
     pub base_url: Option<str> = .None,
     pub max_tokens: Option<u64> = .None,
+    pub context_window: Option<u64> = .None,
     pub models: Option<Vec<str>> = .None,
     pub efforts: Option<std.Map<str, Vec<str>>> = .None,
 }
@@ -120,6 +122,27 @@ priv fn choose_u64(primary: str, secondary: str, from_file: Option<u64>, fallbac
     fallback
 }
 
+priv fn choose_context_window(primary: str, secondary: str, from_file: Option<u64>, fallback: u64) -> u64 needs { std.sys.Env } {
+    let pairs: Vec<Option<str>> = [std.sys.Env.var(primary), if secondary.len() > 0u64 { std.sys.Env.var(secondary) } else { Option.None }]
+    for raw_opt in pairs {
+        if raw_opt is .Some(raw) {
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(raw)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            if parsed is .Some(v) {
+                if v >= 4096u64 && v <= 16_000_000u64 { return v }
+            }
+        }
+    }
+    if from_file is .Some(v) {
+        if v >= 4096u64 && v <= 16_000_000u64 { return v }
+    }
+    fallback
+}
+
 priv fn parse_positive_u64(raw_opt: Option<str>) -> Option<u64> {
     if raw_opt is .Some(raw) {
         let parsed: Option<u64> = try {
@@ -184,6 +207,7 @@ pub fn load_config() -> VercelConfig needs { std.sys.Env, std.sys.Fs } {
         model: choose("WRIT_VERCEL_MODEL", "WRIT_MODEL", file.model, DEFAULT_MODEL),
         effort: choose("WRIT_VERCEL_EFFORT", "WRIT_EFFORT", file.effort, DEFAULT_EFFORT),
         max_tokens: choose_u64("WRIT_VERCEL_MAX_TOKENS", "WRIT_MAX_TOKENS", file.max_tokens, DEFAULT_MAX_TOKENS),
+        context_window: choose_context_window("WRIT_VERCEL_CONTEXT_WINDOW", "WRIT_CONTEXT_WINDOW", file.context_window, 128_000u64),
         models: configured_models(file),
         cache_path: default_cache_path(),
         effort_rules: if file.efforts is .Some(map) { writ.openai.rules_from_map(map) } else { [] },
@@ -207,6 +231,7 @@ pub fn engine_config(cfg: VercelConfig) -> writ.openai.OpenAiConfig {
         effort: cfg.effort.clone(),
         session_id: "",
         max_tokens: cfg.max_tokens,
+        context_window: cfg.context_window,
         models: cfg.models.clone(),
         cache_path: cfg.cache_path.clone(),
         org_header: "",
@@ -276,5 +301,13 @@ pub layer VercelModel(move cfg: VercelConfig): writ.core.Model, writ.core.ModelS
 
     fn efforts() -> Vec<str> {
         writ.openai.efforts(engine)
+    }
+
+    fn context_window() -> u64 {
+        writ.openai.context_window(engine)
+    }
+
+    fn output_reserve() -> u64 {
+        writ.openai.output_reserve(engine)
     }
 }

@@ -660,3 +660,20 @@ test "opencode caches the model catalog on disk and refreshes stale cache" {
         assert !updated.contains("old-model")
     }
 }
+
+
+test "opencode config exposes context window and output reserve to the core budget" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "env-key")
+        let cfg_default = load_config()
+        assert cfg_default.context_window == 128_000u64
+        assert cfg_default.max_tokens == 16_384u64
+        std.sys.Env.Test.set("WRIT_CONTEXT_WINDOW", "32000")
+        let cfg = load_config()
+        assert cfg.context_window == 32_000u64
+        provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+            assert writ.core.ModelSwitch.context_window() == 32_000u64
+            assert writ.core.ModelSwitch.output_reserve() == 16_384u64
+        }
+    }
+}

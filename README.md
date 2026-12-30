@@ -133,16 +133,17 @@ Configuration (environment, read once at startup by `writ.opencode.load_config`)
 | `WRIT_SESSION_ID` | `writ-opencode-session` | `x-opencode-session` header |
 | `WRIT_MODELS` | empty | comma-separated extra model ids merged into the live `/model` catalog (also config `models`) |
 | `WRIT_MODELS_CACHE` | `~/.cache/writ/models.json` | on-disk cache of the provider model list (TTL 5 minutes) |
-| `WRIT_CONFIG` | `~/.writ/config.json` | JSON config file for model/effort/efforts/base_url/session_id/max_tokens |
+| `WRIT_CONFIG` | `~/.writ/config.json` | JSON config file for model/effort/efforts/base_url/session_id/max_tokens/context_window |
 | `WRIT_MAX_STEPS` | `0` (unlimited) | optional per-turn tool-step safety cap; `0` = unlimited like pi/DSH, `N` stops after N model steps |
 | `WRIT_MAX_TOKENS` | `16384` | max output tokens per model reply (also config file `max_tokens`); 4096 was too low for reasoning models and could return reasoning-only/empty replies |
-| `WRIT_COMPACT_TOKENS` | `60000` | auto-compaction token threshold, checked between model steps during a turn and after a turn; `0` disables auto-compaction |
+| `WRIT_COMPACT_TOKENS` | unset (model-window policy) | explicit auto-compaction threshold override in tokens; `0` disables auto-compaction; unset computes `window - reserve` from the active provider context window |
+| `WRIT_CONTEXT_WINDOW` / `WRIT_VERCEL_CONTEXT_WINDOW` | `128000` | model context window used for compaction budgeting (also config file `context_window`) |
 | `WRIT_CODEMODE_ALLOW` | empty (allow all) | comma-separated inner-call allowlist for `codemode` (`echo,mcp__server__*`); unlisted calls return a script error |
 | `WRIT_PROGRAM_STATUS` | `1` | terminal activity integration: OSC 7501 program status + OSC 9;4 progress + title (`0` disables) |
 | `WRIT_LANG` | `en` | UI language: `en` (default) or `zh` (Simplified Chinese); overrides profile `lang` |
 
-Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens`, `models`, `efforts`
-(all optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
+Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens`, `context_window`,
+`models`, `efforts` (all optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
 switches the active model at runtime (provider layer holds the config in a shared mutex;
 `ModelSwitch.current()` drives the header and `/model` output). `ModelSwitch` also exposes
 `choices()` (unique models), `current_model()`, `select_model()`, `current_effort()`,
@@ -220,9 +221,10 @@ Credentials are resolved in order:
 
 Configuration (`~/.writ/vercel.json` or `WRIT_VERCEL_CONFIG`; environment overrides config):
 `WRIT_VERCEL_BASE_URL` / `WRIT_MODEL_BASE_URL`, `WRIT_VERCEL_MODEL` / `WRIT_MODEL`,
-`WRIT_VERCEL_EFFORT` / `WRIT_EFFORT`, `WRIT_VERCEL_MAX_TOKENS` / `WRIT_MAX_TOKENS`, and
-`WRIT_VERCEL_MODELS` / `WRIT_MODELS` (comma-separated extras) plus config `models` and `efforts`
-(the same per-model effort-capability map described above). The model
+`WRIT_VERCEL_EFFORT` / `WRIT_EFFORT`, `WRIT_VERCEL_MAX_TOKENS` / `WRIT_MAX_TOKENS`,
+`WRIT_VERCEL_CONTEXT_WINDOW` / `WRIT_CONTEXT_WINDOW`, and `WRIT_VERCEL_MODELS` / `WRIT_MODELS`
+(comma-separated extras) plus config `models`, `context_window` and `efforts` (the same
+per-model effort-capability map described above). The model
 catalog is cached at `~/.cache/writ/vercel-models.json` (`WRIT_VERCEL_MODELS_CACHE` /
 `WRIT_MODELS_CACHE`), with the same 5-minute memory/disk cache behavior as OpenCode. If `/models`
 discovery fails, it falls back to built-in DeepSeek/GLM choices. Use `WRIT_VERCEL_*` to avoid
@@ -345,12 +347,24 @@ The session architecture is intentionally split into three layers:
 2. **Context projection** (`project_log` / `project_messages`): a pure function from the log (and
    current shadow/checkpoint markers) to the messages sent to the model, including tool-pair
    repair.
-3. **Compaction strategy/executor** (`core/agent.blood`): selects the safe split, builds the
-   summary request, validates that the candidate projection is strictly smaller, and only then
-   appends the checkpoint. The current default strategy is `pi-default` (safe user/assistant
-   splits, token-independent 4-message keep floor, goal anchor for single-turn splits, structured
-   summary prompt); pluggable strategies/summarizers and model-window-aware budgets are the next
-   step, layered on top of the immutable log + projection.
+3. **Compaction strategy/executor** (`core/compaction.blood` + `core/agent.blood`): pluggable
+   `CompactionStrategy` (`should_compact(view, budget, trigger)` + `plan(view, budget)`;
+   selection-only) and `Summarizer` (`summarize(SummaryRequest)`) seams. The executor validates
+   that the candidate projection is strictly smaller and only then appends the checkpoint;
+   failure or a non-shrinking result leaves the log/projection untouched.
+   - Default `PiCompactionStrategy` (`pi-default`): safe user/assistant cuts (tool groups intact),
+     token-budget recent tail with a 4-message protection floor, verbatim goal anchor for
+     single-turn splits, and previous-summary chaining on repeated compactions.
+   - Default `PiSummarizer`: independent summary request (Pi-style), carrying the previous
+     summary forward when recompacting; replace either layer in `provide { ... }` while keeping
+     the immutable log and executor invariants.
+   - Budgets are model-window aware: providers expose `ModelSwitch.context_window()` /
+     `output_reserve()` (config/env, default 128000/16384). `reserve = max(output reserve,
+     min(16384, window/4))`, `keepRecent = min(20000, floor(window * 16%))`, and auto threshold =
+     `window - reserve` unless `WRIT_COMPACT_TOKENS` is set (0 disables). Usage counts the system
+     prompt, tool schemas and messages; when the provider reports real `usage.prompt_tokens`,
+     that is preferred and only messages appended after the request are estimated as tail.
+     Auto/manual/overflow triggers are explicit.
 
 `writ.core.MinimalPrompt` follows OPPI's classic, minimal prompt almost verbatim: one identity
 line ("no one will answer questions: work until the task is fully done, verify, then summarize"),
@@ -514,15 +528,19 @@ channel, so model and tool calls do not block rendering.
   OSC 52 fallback for terminals that support it.
 - **Context usage & compaction**: the status row shows `~N tok · M msg`. `/compact` summarizes
   older turns into one structured system summary (Goal/Decisions/Files/Errors/Open tasks) and
-  keeps at least the last 4 projected messages verbatim. The split uses the newest safe boundary
-  (user turn, or an assistant step for a long single turn, preserving complete
-  `assistant(tool_calls) -> tool` groups and re-anchoring the original user goal). The executor
-  appends a `CompactionCheckpoint` instead of replacing messages; the projection then hides the
-  shadowed range and shows the summary + kept tail, while all raw events stay in the log. A
-  checkpoint is committed only when the projected view is strictly smaller; failure or a
-  non-shrinking result leaves the projection unchanged. When tokens reach `WRIT_COMPACT_TOKENS`
-  (default 60000), the loop auto-compacts **between model steps inside the current turn** as well
-  as after a turn, and the TUI shows an `auto-compacted context: ~before -> ~after tok` notice.
+  keeps a token-budgeted recent tail (at least the last 4 projected messages, safe user/assistant
+  boundaries, complete `assistant(tool_calls) -> tool` groups, and the original user goal
+  anchored verbatim for long single-turn splits). The pluggable `CompactionStrategy` /
+  `Summarizer` seams (defaults: `pi-default` + independent summary request with previous-summary
+  chaining) select and summarize; the executor validates that the projected view is strictly
+  smaller before appending a `CompactionCheckpoint` (raw events stay in the log, projection
+  hides the shadowed range). The default auto threshold is model-window aware
+  (`window - reserve`, with `reserve`/`keepRecent` computed from the window; system prompt,
+  tool schemas and output reserve all count, and provider-reported prompt usage is preferred
+  with only the appended tail estimated), or an explicit `WRIT_COMPACT_TOKENS` override
+  (`0` disables). Auto-compaction runs **between model steps inside the current turn** and after
+  a turn; the TUI shows an `auto-compacted context: ~before -> ~after tok` notice. Failure or a
+  non-shrinking result leaves the projection unchanged.
 - **Collapsible tool output**: cards longer than 8 lines show the first 8 plus a
   `[... N more lines — Ctrl+E or click to expand]` hint. Clicking that hint toggles that card
   individually (and shows `[click or Ctrl+E to collapse]` when open); `Ctrl+E` remains the

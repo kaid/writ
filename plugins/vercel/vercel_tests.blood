@@ -246,3 +246,20 @@ test "shared engine normalizes provider usage aliases" {
     let unknown = writ.openai.normalize_usage(writ.openai.ApiUsage {})
     assert unknown is .None
 }
+
+
+test "vercel config exposes context window and output reserve to the core budget" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gateway-key")
+        std.sys.Env.Test.set("WRIT_VERCEL_CONTEXT_WINDOW", "64000")
+        std.sys.Env.Test.set("WRIT_VERCEL_MAX_TOKENS", "8192")
+        let cfg = load_config()
+        assert cfg.context_window == 64_000u64
+        assert cfg.max_tokens == 8_192u64
+        provide { http.Client.Stub(.empty()), VercelModel(move cfg) } {
+            assert writ.core.ModelSwitch.context_window() == 64_000u64
+            assert writ.core.ModelSwitch.output_reserve() == 8_192u64
+        }
+    }
+}

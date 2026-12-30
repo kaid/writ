@@ -1,0 +1,383 @@
+/// Pluggable compaction seams: strategy selects what to shadow/keep, summarizer builds the
+/// summary request, and the executor in core/agent.blood validates and commits checkpoints.
+namespace writ.core
+
+pub const PI_RESERVE_TOKENS: u64 = 16_384u64;
+pub const PI_KEEP_RECENT_TOKENS: u64 = 20_000u64;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000u64;
+pub const DEFAULT_OUTPUT_RESERVE: u64 = 16_384u64;
+pub const DEFAULT_COMPACT_THRESHOLD: u64 = 112_616u64;
+/// Protected minimum number of recent messages; the token budget is the primary selector.
+pub const COMPACT_KEEP_RECENT: u64 = 4u64;
+/// Reasoning included per message in a compaction transcript.
+pub const COMPACT_REASONING_CHARS: u64 = 4_000u64;
+
+@derive(Copy, std.Show, std.Eq)
+pub enum CompactionTrigger {
+    Auto,
+    Manual,
+    Overflow,
+}
+
+/// Everything a strategy needs to decide: model budget (already accounting for system prompt and
+/// tool schemas), provider usage when available, and the projected view.
+@derive(std.Show, std.Eq)
+pub struct CompactionBudget {
+    pub context_window: u64 = DEFAULT_CONTEXT_WINDOW,
+    pub reserve_tokens: u64 = DEFAULT_OUTPUT_RESERVE,
+    pub keep_recent_tokens: u64 = PI_KEEP_RECENT_TOKENS,
+    pub threshold_tokens: u64 = DEFAULT_COMPACT_THRESHOLD,
+    pub system_tokens: u64 = 0u64,
+    pub tools_tokens: u64 = 0u64,
+    pub message_tokens: u64 = 0u64,
+    /// Provider-reported prompt tokens for the previous request in this turn.
+    pub actual_prompt_tokens: Option<u64> = .None,
+    /// Estimated tokens appended after that request (assistant reply, tool results, next user).
+    pub tail_tokens: u64 = 0u64,
+    /// Explicit override: `.None` = model-window policy, `.Some(0)` = disabled, `.Some(n)` = n.
+    pub explicit_limit: Option<u64> = .None,
+}
+
+pub struct CompactionView {
+    pub entries: Vec<ProjectedMessage>,
+    pub system: str = "",
+    pub tools: Vec<ToolSpec> = [],
+    /// Summary from the latest active checkpoint (for previousSummary chaining).
+    pub previous_summary: str = "",
+}
+
+/// Pure selection result: where to split the projected view and what to keep verbatim.
+pub struct CompactionPlan {
+    pub split_index: u64 = 0u64,
+    pub shadow_from_seq: u64 = 0u64,
+    pub shadow_through_seq: u64 = 0u64,
+    pub kept_from_seq: u64 = 0u64,
+    pub anchor_seq: Option<u64> = .None,
+    pub previous_summary: str = "",
+}
+
+pub service CompactionStrategy {
+    fn name() -> str
+    /// True when the current view/budget/trigger should attempt a checkpoint.
+    fn should_compact(view: CompactionView, budget: CompactionBudget, trigger: CompactionTrigger) -> bool
+    /// Pure selection only; never mutates the log. `.None` means no safe/beneficial split.
+    fn plan(view: CompactionView, budget: CompactionBudget) -> Option<CompactionPlan>
+}
+
+@derive(std.Show, std.Eq)
+pub struct CompactionError {
+    pub message: str = "",
+    pub kind: ModelErrorKind = .Unknown,
+    pub retryable: bool = false,
+}
+
+pub struct SummaryRequest {
+    pub older_messages: Vec<Message> = [],
+    pub previous_summary: str = "",
+    pub strategy: str = "",
+}
+
+pub struct SummaryResult {
+    pub text: str = "",
+}
+
+pub service Summarizer {
+    fn summarize(req: SummaryRequest) -> SummaryResult fails { CompactionError }
+}
+
+pub fn estimate_text_tokens(text: str) -> u64 {
+    if text.len() == 0u64 { return 0u64 }
+    8u64 + text.len() / 4u64
+}
+
+pub fn estimate_message_tokens(m: Message) -> u64 {
+    let total: u64 = 8u64 + m.content.len() / 4u64
+    total += m.name.len() / 4u64 + m.tool_call_id.len() / 4u64
+    total += m.reasoning.len() / 4u64
+    for tc in m.tool_calls {
+        total += 8u64 + (tc.name.len() + tc.arguments.len()) / 4u64
+    }
+    total
+}
+
+pub fn estimate_messages_tokens(msgs: Vec<Message>) -> u64 {
+    let total = 0u64
+    for m in msgs {
+        total += estimate_message_tokens(m)
+    }
+    total
+}
+
+pub fn estimate_tools_tokens(tools: Vec<ToolSpec>) -> u64 {
+    let total = 0u64
+    for t in tools {
+        total += 8u64 + (t.name.len() + t.description.len() + t.parameters.len()) / 4u64
+    }
+    total
+}
+
+pub fn estimate_request_tokens(system: str, tools: Vec<ToolSpec>, messages: Vec<Message>) -> u64 {
+    estimate_text_tokens(system) + estimate_tools_tokens(tools) + estimate_messages_tokens(messages)
+}
+
+/// Estimates tokens added to the request after the provider usage snapshot at `cutoff_seq`.
+pub fn estimate_tail_tokens(entries: Vec<ProjectedMessage>, cutoff_seq: u64) -> u64 {
+    let total = 0u64
+    for e in entries {
+        if e.synthetic || e.seq <= cutoff_seq { continue }
+        total += estimate_message_tokens(e.message)
+    }
+    total
+}
+
+pub fn CompactionBudget.used_tokens(b: CompactionBudget) -> u64 {
+    if b.actual_prompt_tokens is .Some(prompt) {
+        prompt + b.tail_tokens
+    } else {
+        b.system_tokens + b.tools_tokens + b.message_tokens
+    }
+}
+
+/// Computes model-window-aware Pi defaults:
+/// keepRecent = min(20000, floor(window * 16%)); reserve = max(output reserve, min(16384, window/4));
+/// threshold = window - reserve (unless an explicit WRIT_COMPACT_TOKENS / setter overrides it).
+pub fn build_compaction_budget(
+    context_window: u64,
+    output_reserve: u64,
+    keep_recent_override: u64,
+    explicit_limit: Option<u64>,
+    system_tokens: u64,
+    tools_tokens: u64,
+    message_tokens: u64,
+    actual_prompt_tokens: Option<u64>,
+    tail_tokens: u64,
+) -> CompactionBudget {
+    let window: u64 = if context_window == 0u64 { DEFAULT_CONTEXT_WINDOW } else { context_window }
+    let reserve_cap: u64 = window / 4u64
+    let out_raw: u64 = if output_reserve == 0u64 { DEFAULT_OUTPUT_RESERVE } else { output_reserve }
+    let out_capped: u64 = std.num.min<u64>(out_raw, reserve_cap)
+    let pi_capped: u64 = std.num.min<u64>(PI_RESERVE_TOKENS, reserve_cap)
+    let reserve: u64 = std.num.max<u64>(out_capped, pi_capped)
+    let keep_default: u64 = std.num.min<u64>(PI_KEEP_RECENT_TOKENS, window * 16u64 / 100u64)
+    let keep_recent: u64 = if keep_recent_override > 0u64 { keep_recent_override } else { keep_default }
+    let auto_threshold: u64 = if window > reserve { window - reserve } else { window / 2u64 }
+    let threshold: u64 = match explicit_limit {
+        .Some(v) => v,
+        .None => auto_threshold,
+    }
+    CompactionBudget {
+        context_window: window,
+        reserve_tokens: reserve,
+        keep_recent_tokens: keep_recent,
+        threshold_tokens: threshold,
+        system_tokens,
+        tools_tokens,
+        message_tokens,
+        actual_prompt_tokens,
+        tail_tokens,
+        explicit_limit,
+    }
+}
+
+/// Pi-style strategy: token budget chooses the recent tail, with a 4-message protection floor;
+/// safe boundaries are user/assistant entries (never tool results); long single turns anchor the
+/// original user goal verbatim.
+pub layer PiCompactionStrategy: CompactionStrategy {
+    fn name() -> str {
+        "pi-default"
+    }
+
+    fn should_compact(view: CompactionView, budget: CompactionBudget, trigger: CompactionTrigger) -> bool {
+        let _ = view
+        match trigger {
+            .Manual => true,
+            .Auto | .Overflow => {
+                if budget.threshold_tokens == 0u64 { return false }
+                CompactionBudget.used_tokens(budget) >= budget.threshold_tokens
+            },
+        }
+    }
+
+    fn plan(view: CompactionView, budget: CompactionBudget) -> Option<CompactionPlan> {
+        plan_pi(view, budget)
+    }
+}
+
+pub fn plan_pi(view: CompactionView, budget: CompactionBudget) -> Option<CompactionPlan> {
+    let entries = view.entries
+    let count: u64 = entries.len()
+    if count <= COMPACT_KEEP_RECENT + 1u64 { return Option.None }
+    let has_user_boundary = false
+    for i in 1..count {
+        if entries[i].message.role is .User { has_user_boundary = true }
+    }
+    if !has_user_boundary && count <= COMPACT_KEEP_RECENT + 4u64 {
+        return Option.None
+    }
+
+    // Token-budget cut: walk backwards until accumulated recent tokens reach keepRecentTokens,
+    // then choose the closest safe boundary at or after that point (Pi findCutPoint style).
+    let keep_budget: u64 = budget.keep_recent_tokens
+    let min_keep: u64 = std.num.min<u64>(COMPACT_KEEP_RECENT, count - 1u64)
+    let max_cut: u64 = count - min_keep
+    let accumulated = 0u64
+    let i = count
+    let cut_by_budget: Option<u64> = Option.None
+    let scanned = true
+    while i > 1u64 && scanned {
+        i -= 1u64
+        accumulated += estimate_message_tokens(entries[i].message)
+        if accumulated >= keep_budget {
+            let j = i
+            let found = false
+            while j < count && !found {
+                let role = entries[j].message.role
+                if role is .User || role is .Assistant {
+                    cut_by_budget = Option.Some(j)
+                    found = true
+                }
+                j += 1u64
+            }
+            // If no boundary after the threshold, fall through to the protected floor split.
+            break
+        }
+    }
+
+    // Message-count protection/fallback: keep at least COMPACT_KEEP_RECENT recent messages.
+    let desired: u64 = count - COMPACT_KEEP_RECENT
+    let before: Option<u64> = Option.None
+    let after: Option<u64> = Option.None
+    for i in 1..count {
+        let role = entries[i].message.role
+        if role is .User || role is .Assistant {
+            if i <= desired {
+                before = Option.Some(i)
+            } else if after is .None {
+                after = Option.Some(i)
+            }
+        }
+    }
+    let floor_cut: Option<u64> = match before {
+        .Some(i) => Option.Some(i),
+        .None => after,
+    }
+    let split_opt: Option<u64> = if cut_by_budget is .Some(c) {
+        if c <= max_cut {
+            Option.Some(c)
+        } else {
+            // Token cut would keep fewer than the protected floor; clamp to newest safe boundary
+            // that keeps at least COMPACT_KEEP_RECENT messages.
+            let clamped: Option<u64> = Option.None
+            for i in 1..count {
+                let role = entries[i].message.role
+                if i <= max_cut && (role is .User || role is .Assistant) {
+                    clamped = Option.Some(i)
+                }
+            }
+            match clamped {
+                .Some(v) => Option.Some(v),
+                .None => floor_cut,
+            }
+        }
+    } else {
+        floor_cut
+    }
+    let split: u64 = match split_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if split == 0u64 || split >= count { return Option.None }
+    let kept_from_seq: u64 = entries[split].seq
+    let anchor_seq: Option<u64> = Option.None
+    if entries[split].message.role is .Assistant {
+        let last_user: Option<u64> = Option.None
+        for i in 0..split {
+            if entries[i].message.role is .User {
+                last_user = Option.Some(entries[i].seq)
+            }
+        }
+        if last_user is .Some(a) {
+            if a < kept_from_seq { anchor_seq = Option.Some(a) }
+        }
+    }
+    let shadow_from_seq: u64 = entries[0].seq
+    let shadow_through_seq: u64 = entries[split - 1u64].seq
+    Option.Some(CompactionPlan {
+        split_index: split,
+        shadow_from_seq,
+        shadow_through_seq,
+        kept_from_seq,
+        anchor_seq,
+        previous_summary: view.previous_summary.clone(),
+    })
+}
+
+priv fn role_name(r: Role) -> str {
+    match r {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+pub fn compaction_transcript(msgs: Vec<Message>) -> str {
+    let out: str = ""
+    for m in msgs {
+        out.push(role_name(m.role))
+        out.push(": ")
+        out.push(m.content)
+        if m.reasoning.len() > 0u64 {
+            let end: u64 = if m.reasoning.len() > COMPACT_REASONING_CHARS {
+                m.reasoning.floor_char_boundary(COMPACT_REASONING_CHARS)
+            } else {
+                m.reasoning.len()
+            }
+            out.push(" [reasoning: ")
+            out.push(m.reasoning[0..end])
+            out.push("]")
+        }
+        if m.tool_calls.len() > 0u64 {
+            out.push(" [tool calls: ")
+            for tc in m.tool_calls {
+                out.push(tc.name)
+                out.push(" ")
+                out.push(tc.arguments)
+                out.push("; ")
+            }
+            out.push("]")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub const PI_SUMMARY_SYSTEM: str = "Produce a compact structured summary of the earlier conversation so work can continue. Use short sections: Goal; User instructions/constraints; Decisions; Files/paths (exact); Commands/results; Errors/fixes; Open tasks. Preserve exact paths, identifiers, command lines and user promises; do not invent facts or drop unresolved tasks. If a previous summary is provided, carry forward its still-relevant details and cumulative files/paths instead of starting over.";
+
+/// Default summarizer: an independent summary request (Pi-style) over the shadowed messages,
+/// chained with the previous summary when recompacting.
+pub layer PiSummarizer: Summarizer needs { Model } {
+    fn summarize(req: SummaryRequest) -> SummaryResult fails { CompactionError } {
+        let body: str = ""
+        if req.previous_summary.len() > 0u64 {
+            body.push("Previous summary (carry forward still-relevant details, files and open tasks):\n")
+            body.push(req.previous_summary)
+            body.push("\n\nNewer messages to incorporate:\n")
+        }
+        body.push(compaction_transcript(req.older_messages))
+        let reply: ModelReply = try {
+            Model.complete(ModelRequest {
+                system: PI_SUMMARY_SYSTEM,
+                messages: [Message { role: .User, content: body }],
+                tools: [],
+            })?
+        } catch {
+            ModelError { message, kind, retryable, .. } => fail CompactionError {
+                message,
+                kind,
+                retryable,
+            },
+        }
+        SummaryResult { text: reply.text }
+    }
+}

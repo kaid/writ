@@ -1,0 +1,268 @@
+namespace writ.core
+
+test "compaction budget scales keep recent, reserve and threshold with the model window" {
+    let b128 = build_compaction_budget(128_000u64, 0u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
+    assert b128.context_window == 128_000u64
+    assert b128.reserve_tokens == 16_384u64
+    assert b128.keep_recent_tokens == 20_000u64
+    assert b128.threshold_tokens == 111_616u64
+
+    let b32 = build_compaction_budget(32_000u64, 0u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
+    assert b32.keep_recent_tokens == 5_120u64
+    assert b32.reserve_tokens == 8_000u64
+    assert b32.threshold_tokens == 24_000u64
+
+    // Output reserve wins when larger, but never exceeds window/4.
+    let b_out = build_compaction_budget(128_000u64, 50_000u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
+    assert b_out.reserve_tokens == 32_000u64
+    assert b_out.threshold_tokens == 96_000u64
+
+    let b_override = build_compaction_budget(128_000u64, 0u64, 500u64, Option.Some(40_000u64), 10u64, 20u64, 30u64, Option.Some(700u64), 50u64)
+    assert b_override.keep_recent_tokens == 500u64
+    assert b_override.threshold_tokens == 40_000u64
+    assert b_override.system_tokens == 10u64
+    assert b_override.tools_tokens == 20u64
+    assert b_override.message_tokens == 30u64
+    assert CompactionBudget.used_tokens(b_override) == 750u64
+
+    // Explicit 0 disables the auto threshold; provider usage is preferred when present.
+    let b_none = build_compaction_budget(128_000u64, 0u64, 0u64, Option.Some(0u64), 10u64, 20u64, 30u64, Option.None, 0u64)
+    assert b_none.threshold_tokens == 0u64
+    assert CompactionBudget.used_tokens(b_none) == 60u64
+}
+
+test "pi strategy threshold counts system prompt, tool schemas and provider usage" {
+    let events: Vec<SessionEvent> = [meta_event(0u64)]
+    for i in 0..9u64 {
+        let role: Role = if i % 2u64 == 0u64 { .User } else { .Assistant }
+        events.push(message_event(i + 1u64, Message { role, content: "msg ${i}" }, SESSION_LOG_VERSION))
+    }
+    let view = CompactionView {
+        entries: project_log(events),
+        system: "You are writ. This system prompt has enough text to count toward the budget.",
+        tools: [ToolSpec { name: "bash", description: "Run a command.", parameters: r#"{"type":"object","properties":{"command":{"type":"string"}}}"# }],
+        previous_summary: "",
+    }
+    let sys_tokens = estimate_text_tokens(view.system)
+    let tools_tokens = estimate_tools_tokens(view.tools)
+    let mut_msgs: Vec<Message> = []
+    for e in view.entries { mut_msgs.push(e.message.clone()) }
+    let msg_tokens = estimate_messages_tokens(mut_msgs)
+    assert sys_tokens > 0u64
+    assert tools_tokens > 0u64
+    let estimated = build_compaction_budget(10_000u64, 1_000u64, 0u64, Option.None, sys_tokens, tools_tokens, msg_tokens, Option.None, 0u64)
+    assert CompactionBudget.used_tokens(estimated) == sys_tokens + tools_tokens + msg_tokens
+    assert CompactionBudget.used_tokens(estimated) > msg_tokens
+
+    provide { PiCompactionStrategy } {
+        assert CompactionStrategy.should_compact(view, estimated, CompactionTrigger.Manual)
+        let used = CompactionBudget.used_tokens(estimated)
+        let below = build_compaction_budget(10_000u64, 1_000u64, 0u64, Option.Some(used + 1u64), sys_tokens, tools_tokens, msg_tokens, Option.None, 0u64)
+        assert !CompactionStrategy.should_compact(view, below, CompactionTrigger.Auto)
+        let hit = build_compaction_budget(10_000u64, 1_000u64, 0u64, Option.Some(used), sys_tokens, tools_tokens, msg_tokens, Option.None, 0u64)
+        assert CompactionStrategy.should_compact(view, hit, CompactionTrigger.Auto)
+
+        // Provider actual prompt usage + estimated tail overrides the local estimate.
+        let actual_hit = build_compaction_budget(10_000u64, 1_000u64, 0u64, Option.Some(1_500u64), 0u64, 0u64, 0u64, Option.Some(1_480u64), 30u64)
+        assert CompactionStrategy.should_compact(view, actual_hit, CompactionTrigger.Auto)
+        let actual_low = build_compaction_budget(10_000u64, 1_000u64, 0u64, Option.Some(1_600u64), 0u64, 0u64, 0u64, Option.Some(1_480u64), 30u64)
+        assert !CompactionStrategy.should_compact(view, actual_low, CompactionTrigger.Auto)
+
+        let disabled = build_compaction_budget(10_000u64, 1_000u64, 0u64, Option.Some(0u64), 0u64, 0u64, 0u64, Option.Some(9_999u64), 0u64)
+        assert !CompactionStrategy.should_compact(view, disabled, CompactionTrigger.Auto)
+    }
+}
+
+test "pi plan uses token budget while protecting the four-message floor" {
+    let events: Vec<SessionEvent> = [meta_event(0u64)]
+    let filler: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    for i in 0..10u64 {
+        let role: Role = if i % 2u64 == 0u64 { .User } else { .Assistant }
+        events.push(message_event(i + 1u64, Message { role, content: filler.clone() }, SESSION_LOG_VERSION))
+    }
+    let entries = project_log(events)
+    let view = CompactionView { entries, system: "s", tools: [], previous_summary: "" }
+    // Each message is ~20 tokens; keep budget 100 walks back to 5 messages and picks split 5
+    // (newest safe boundary at/after the budget threshold), keeping 5 messages (> 4 floor).
+    let keep5_budget = build_compaction_budget(128_000u64, 0u64, 100u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
+    let keep5: CompactionPlan = match plan_pi(view, keep5_budget) {
+        .Some(p) => p,
+        .None => CompactionPlan {},
+    }
+    assert keep5.split_index == 5u64
+    assert keep5.shadow_from_seq == 1u64
+    assert keep5.shadow_through_seq == 5u64
+    assert keep5.kept_from_seq == 6u64
+    assert keep5.anchor_seq == Option.Some(5u64)
+
+    // Tiny keep budget would keep only 2 messages; clamp to keep at least 4 (split 6).
+    let floor_budget = build_compaction_budget(128_000u64, 0u64, 30u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
+    let floored: CompactionPlan = match plan_pi(view, floor_budget) {
+        .Some(p) => p,
+        .None => CompactionPlan {},
+    }
+    assert floored.split_index == 6u64
+    assert floored.kept_from_seq == 7u64
+    assert floored.anchor_seq is .None
+
+    // When everything fits, the fallback keeps the protected recent floor (split 6).
+    let default_budget = build_compaction_budget(128_000u64, 0u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
+    let default_plan: CompactionPlan = match plan_pi(view, default_budget) {
+        .Some(p) => p,
+        .None => CompactionPlan {},
+    }
+    assert default_plan.split_index == 6u64
+}
+
+layer FixedStrategy: CompactionStrategy {
+    fn name() -> str {
+        "custom-test"
+    }
+
+    fn should_compact(view: CompactionView, budget: CompactionBudget, trigger: CompactionTrigger) -> bool {
+        let _ = view
+        let _ = budget
+        let _ = trigger
+        true
+    }
+
+    fn plan(view: CompactionView, budget: CompactionBudget) -> Option<CompactionPlan> {
+        let _ = budget
+        let entries = view.entries
+        if entries.len() < 4u64 { return Option.None }
+        let split = 2u64
+        Option.Some(CompactionPlan {
+            split_index: split,
+            shadow_from_seq: entries[0].seq,
+            shadow_through_seq: entries[split - 1u64].seq,
+            kept_from_seq: entries[split].seq,
+            anchor_seq: Option.None,
+            previous_summary: view.previous_summary.clone(),
+        })
+    }
+}
+
+layer FixedSummarizer: Summarizer {
+    fn summarize(req: SummaryRequest) -> SummaryResult fails { CompactionError } {
+        let _ = req
+        SummaryResult { text: "CUSTOM" }
+    }
+}
+
+test "pluggable strategy and summarizer seams replace the pi defaults" {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, FixedStrategy, FixedSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "u1" })
+        SessionStore.append(Message { role: Role.Assistant, content: "a1" })
+        SessionStore.append(Message { role: Role.User, content: "u2" })
+        SessionStore.append(Message { role: Role.Assistant, content: "a2" })
+        SessionStore.append(Message { role: Role.User, content: "u3" })
+        SessionStore.append(Message { role: Role.Assistant, content: "a3" })
+        let report = AgentLoop.compact()?
+        assert report.compacted
+        let msgs = SessionStore.messages()
+        assert msgs[0].content.contains("CUSTOM")
+        let events = SessionStore.events()
+        let saw = false
+        for ev in events {
+            if ev.kind == "compaction" && ev.compaction is .Some(cp) {
+                saw = true
+                assert cp.strategy == "custom-test"
+                assert cp.summary == "CUSTOM"
+            }
+        }
+        assert saw
+    }
+}
+
+layer ChainCheckModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let content: str = req.messages[0].content.clone()
+        if !content.contains("OLD SUMMARY") || !content.contains("newer question") {
+            fail ModelError { message: "summarizer did not chain previous summary and older messages" }
+        }
+        ModelReply { text: "MERGED SUMMARY" }
+    }
+
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "MERGED SUMMARY" })
+        ModelReply { text: "MERGED SUMMARY" }
+    }
+}
+
+test "pi summarizer chains the previous summary and older messages" {
+    provide { ChainCheckModel, PiSummarizer } {
+        let res = Summarizer.summarize(SummaryRequest {
+            older_messages: [Message { role: .User, content: "newer question" }],
+            previous_summary: "OLD SUMMARY",
+            strategy: "pi-default",
+        })?
+        assert res.text == "MERGED SUMMARY"
+    }
+}
+
+layer HighUsageModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "SUMMARY OK" }
+    }
+
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "done" })
+        ModelReply {
+            text: "done",
+            usage: .Some(TokenUsage { prompt_tokens: 1_000u64, completion_tokens: 1u64, total_tokens: 1_001u64 }),
+        }
+    }
+}
+
+test "provider usage drives auto-compaction using actual prompt plus tail" {
+    provide { MemorySession, NoTools, MinimalPrompt, HighUsageModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_context_window(1_200u64)
+        AgentLoop.set_output_reserve(100u64)
+        for i in 0..8u64 {
+            let role: Role = if i % 2u64 == 0u64 { .User } else { .Assistant }
+            SessionStore.append(Message { role, content: "m${i}" })
+        }
+        let compacted: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "hi",
+            "/work",
+            { ev => match ev {
+                .Compacted { before_tokens, after_tokens, .. } => compacted.push("${before_tokens}->${after_tokens}"),
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "done"
+        assert compacted.len() == 1u64
+        let events = SessionStore.events()
+        let saw = false
+        for ev in events {
+            if ev.kind == "compaction" && ev.compaction is .Some(cp) {
+                saw = true
+                assert cp.strategy == "pi-default"
+                assert cp.tokens_before > cp.tokens_after
+            }
+        }
+        assert saw
+    }
+}
+
+
+test "turn report carries provider usage snapshot for the next turn budget" {
+    provide { MemorySession, NoTools, MinimalPrompt, HighUsageModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_context_window(128_000u64)
+        AgentLoop.set_output_reserve(16_384u64)
+        let first = AgentLoop.run_turn("hello", "/work")?
+        assert first.text == "done"
+        assert first.last_prompt_tokens == Option.Some(1_000u64)
+        assert first.last_prompt_cut_seq > 0u64
+        let second = AgentLoop.run_turn("again", "/work")?
+        assert second.last_prompt_tokens == Option.Some(1_000u64)
+    }
+}

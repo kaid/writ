@@ -112,7 +112,7 @@ test "memory session keeps messages across appends and clears" {
 }
 
 test "default loop runs an echo turn and remembers the conversation" {
-    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let first = AgentLoop.run_turn("hello", "/work")?
         assert first.text == "Echo: hello"
         assert first.steps == 1u64
@@ -211,7 +211,7 @@ layer EchoToolOnly: Tools {
 }
 
 test "default loop executes tool calls and feeds results back to the model" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let report = AgentLoop.run_turn("use the tool", "/work")?
         assert report.text == "tool said: echo(from-model)"
         assert report.tool_calls == 1u64
@@ -230,7 +230,7 @@ test "default loop executes tool calls and feeds results back to the model" {
 }
 
 test "default loop rejects an empty prompt" {
-    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let refused: bool = try {
             let _ = AgentLoop.run_turn("   ", "/work")?
             false
@@ -264,7 +264,7 @@ test "echo model streams one text delta" {
 }
 
 test "default loop streams text and tool events" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let texts: Vec<str> = []
         let assistant_ends: Vec<str> = []
         let starts: Vec<str> = []
@@ -299,7 +299,7 @@ test "default loop streams text and tool events" {
 }
 
 test "default loop stops before starting when already cancelled" {
-    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let stop = true
         let cancelled: bool = try {
             let _ = AgentLoop.run_turn_stream("hi", "/work", { _ev => () }, { => stop }, { _req => true })?
@@ -313,7 +313,7 @@ test "default loop stops before starting when already cancelled" {
 }
 
 test "default loop reports a denied tool without executing it" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let ends: Vec<str> = []
         let report = AgentLoop.run_turn_stream(
             "use the tool",
@@ -503,7 +503,7 @@ layer FailSecondModel: Model {
 }
 
 test "usage grows with messages and compaction summarizes older turns while keeping recent ones" {
-    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let _ = AgentLoop.run_turn("first question about the project", "/work")?
         let _ = AgentLoop.run_turn("second question with more details", "/work")?
         let _ = AgentLoop.run_turn("third question to trigger compaction", "/work")?
@@ -525,7 +525,7 @@ test "usage grows with messages and compaction summarizes older turns while keep
 }
 
 test "compaction splits on a user boundary and keeps tool-call groups intact" {
-    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "turn 1" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer 1" })
         SessionStore.append(Message { role: Role.User, content: "turn 2" })
@@ -557,7 +557,7 @@ test "compaction splits on a user boundary and keeps tool-call groups intact" {
 }
 
 test "compaction skips a single turn with no safe user boundary" {
-    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "one long task" })
         SessionStore.append(Message {
             role: Role.Assistant,
@@ -580,7 +580,7 @@ test "compaction skips a single turn with no safe user boundary" {
 }
 
 test "failed turn rolls back partial session messages" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, FailSecondModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, FailSecondModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "previous" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer" })
         let failed: bool = try {
@@ -598,7 +598,7 @@ test "failed turn rolls back partial session messages" {
 }
 
 test "cancelled tool turn rolls back partial session messages" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "before" })
         let stop: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
         let was_cancelled: bool = try {
@@ -625,7 +625,7 @@ test "cancelled tool turn rolls back partial session messages" {
 }
 
 test "first-call provider failure rolls back user message and keeps prior context" {
-    provide { MemorySession, NoTools, MinimalPrompt, FailingModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, FailingModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "earlier" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer" })
         let failed: bool = try {
@@ -657,7 +657,7 @@ test "first-call provider failure rolls back user message and keeps prior contex
 }
 
 test "core retries retryable model failures with backoff and emits Retrying events" {
-    provide { MemorySession, NoTools, MinimalPrompt, FlakyModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, FlakyModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_retry_policy(RetryPolicy { enabled: true, max_retries: 2u64, base_delay_ms: 0u64, max_delay_ms: 0u64 })
         let retries: Vec<str> = []
         let report = AgentLoop.run_turn_stream(
@@ -682,7 +682,7 @@ test "core retries retryable model failures with backoff and emits Retrying even
 }
 
 test "empty model reply fails clearly and rolls back instead of ending silently" {
-    provide { MemorySession, NoTools, MinimalPrompt, EmptyModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, EmptyModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let failed: bool = try {
             let _ = AgentLoop.run_turn("say something", "/work")?
             false
@@ -695,7 +695,7 @@ test "empty model reply fails clearly and rolls back instead of ending silently"
 }
 
 test "assistant reasoning is persisted and replayed to the next model step" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, ReasoningReplayModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ReasoningReplayModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_compact_limit(0u64)
         let report = AgentLoop.run_turn("use reasoning", "/work")?
         assert report.text == "replayed"
@@ -709,7 +709,7 @@ test "assistant reasoning is persisted and replayed to the next model step" {
 }
 
 test "mid-turn auto-compaction summarizes earlier tool steps and keeps the goal" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, MidTurnCompactModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, MidTurnCompactModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_compact_limit(1u64)
         let compacted: Vec<str> = []
         let report = AgentLoop.run_turn_stream(
@@ -803,7 +803,7 @@ test "session history rewinds only at user boundaries" {
 }
 
 test "tool loop stops at configured max steps and rolls back the turn" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_max_steps(1u64)
         let failed: bool = try {
             let _ = AgentLoop.run_turn("loop forever", "/work")?
@@ -818,7 +818,7 @@ test "tool loop stops at configured max steps and rolls back the turn" {
 
 test "default loop step cap is unlimited (pi/DSH style) unless configured" {
     assert MAX_STEPS == 0u64
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_max_steps(0u64)
         let report = AgentLoop.run_turn("use the tool", "/work")?
         assert report.steps == 2u64
@@ -827,7 +827,7 @@ test "default loop step cap is unlimited (pi/DSH style) unless configured" {
 }
 
 test "loop emits progress after user, assistant and tool session appends" {
-    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let counts: Vec<u64> = []
         let last_tokens: u64 = 0u64
         let report = AgentLoop.run_turn_stream(
@@ -856,7 +856,7 @@ test "loop emits progress after user, assistant and tool session appends" {
 
 
 test "loop emits provider token usage and computes cache hit rate" {
-    provide { MemorySession, NoTools, MinimalPrompt, UsageModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, UsageModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         let seen_usage: Vec<u64> = []
         let seen_cached: Vec<u64> = []
         let report = AgentLoop.run_turn_stream(
@@ -967,7 +967,7 @@ test "pure projection applies shadow ranges, compaction checkpoints and goal anc
 }
 
 test "compaction appends checkpoints and keeps raw history recoverable across recompaction" {
-    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "turn 1" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer 1" })
         SessionStore.append(Message { role: Role.User, content: "turn 2" })
@@ -1032,7 +1032,7 @@ test "compaction appends checkpoints and keeps raw history recoverable across re
 }
 
 test "compaction refuses to commit a checkpoint whose projection is not smaller" {
-    provide { MemorySession, NoTools, MinimalPrompt, HugeSummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { MemorySession, NoTools, MinimalPrompt, HugeSummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "turn 1" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer 1" })
         SessionStore.append(Message { role: Role.User, content: "turn 2" })

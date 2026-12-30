@@ -90,6 +90,10 @@ pub service ModelSwitch {
     fn select_model(model: str) -> bool
     fn select_effort(effort: str) -> bool
     fn efforts() -> Vec<str>
+    /// Model context window in tokens (0 means unknown -> core default).
+    fn context_window() -> u64
+    /// Output tokens reserved for the reply (0 means unknown -> core default).
+    fn output_reserve() -> u64
 }
 
 pub service Model {
@@ -162,5 +166,13 @@ pub layer EchoModel: Model, ModelSwitch {
 
     fn efforts() -> Vec<str> {
         []
+    }
+
+    fn context_window() -> u64 {
+        DEFAULT_CONTEXT_WINDOW
+    }
+
+    fn output_reserve() -> u64 {
+        DEFAULT_OUTPUT_RESERVE
     }
 }
