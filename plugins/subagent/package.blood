@@ -1,0 +1,9 @@
+/// `writ.subagent`: one-shot focused subagent tool wrapping `writ.core.Tools` and using `Model`.
+Package {
+    name: "writ.subagent"
+    version: "0.1.0"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+    ]
+}

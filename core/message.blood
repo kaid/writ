@@ -1,0 +1,53 @@
+/// Model-facing message, tool and prompt types shared by the core seams.
+namespace writ.core
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+@derive(std.Json)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str = "",
+}
+
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str = "",
+    /// Extra prompt guidance for this tool, shown verbatim by the prompt builder.
+    pub prompt: str = "",
+    /// JSON Schema object text for the tool parameters, passed to model providers.
+    pub parameters: str = r#"{"type":"object","properties":{}}"#,
+}
+
+@derive(std.Json)
+pub struct ToolResult {
+    pub call_id: str = "",
+    pub name: str = "",
+    pub content: str = "",
+    pub is_error: bool = false,
+}
+
+@derive(std.Json)
+pub struct Message {
+    pub role: Role,
+    pub content: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+    pub tool_call_id: str = "",
+    pub name: str = "",
+    /// Effort used for the assistant/tool message (empty for legacy/user/system messages).
+    @std.Json(omit_empty: true) pub effort: str = "",
+    /// Provider reasoning/thinking text for assistant messages; persisted and replayed to the model.
+    @std.Json(omit_empty: true) pub reasoning: str = "",
+}
+
+/// One context file (AGENTS.md and friends) included by the prompt builder.
+pub struct ContextFile {
+    pub path: str,
+    pub content: str,
+}

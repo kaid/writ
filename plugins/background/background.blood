@@ -1,0 +1,290 @@
+/// Background job tools. Wraps another `writ.core.Tools` layer and appends `bg_start`,
+/// `bg_status`, `bg_kill`. Jobs are detached processes with logs in the jobs directory; metadata
+/// is kept in memory for the current process (the log files outlive it).
+namespace writ.background
+
+pub struct JobsConfig {
+    pub cwd: str = "",
+    pub dir: str = "/tmp/writ-jobs",
+    /// False keeps only the wrapped tools; background tools are opt-in via the profile.
+    pub enabled: bool = true,
+}
+
+@derive(std.Json)
+pub struct BgJob {
+    pub id: str,
+    pub command: str,
+    pub pid: u64,
+    pub log: str,
+    pub cwd: str,
+}
+
+@derive(std.Json)
+struct BgStartArgs {
+    pub command: str,
+}
+
+@derive(std.Json)
+struct BgIdArgs {
+    pub id: Option<str> = .None,
+}
+
+priv fn ok_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
+    writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text.clone(), is_error: false }
+}
+
+priv fn err_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
+    writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text.clone(), is_error: true }
+}
+
+priv fn clip_tail(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let start: u64 = text.len() - max
+    let cut: u64 = text.floor_char_boundary(start)
+    "[... earlier output truncated ...]\n${text[cut..text.len()]}"
+}
+
+pub fn background_specs() -> Vec<writ.core.ToolSpec> {
+    [
+        writ.core.ToolSpec {
+            name: "bg_start",
+            description: "Start a detached shell command in the background and return its job id and log path immediately. Use bg_status to read output and bg_kill to stop it.",
+            parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run in the background"}},"required":["command"]}"#,
+        },
+        writ.core.ToolSpec {
+            name: "bg_status",
+            description: "Show one background job (status and log tail) when id is given, or list all jobs otherwise.",
+            parameters: r#"{"type":"object","properties":{"id":{"type":"string","description":"Job id; omit to list all jobs"}}}"#,
+        },
+        writ.core.ToolSpec {
+            name: "bg_kill",
+            description: "Request termination of a background job by id.",
+            parameters: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        },
+    ]
+}
+
+priv fn initial_jobs() -> std.sync.Shared<std.sync.Mutex<Vec<BgJob>>> {
+    std.sync.Shared.new_mutex<Vec<BgJob>>([])
+}
+
+priv fn initial_reported() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
+    std.sync.Shared.new_mutex<Vec<str>>([])
+}
+
+priv fn snapshot_jobs(jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>) -> Vec<BgJob> {
+    std.sync.Shared.with_mutex(jobs, { js => js.clone() })
+}
+
+priv fn to_info(job: BgJob, running: bool) -> writ.core.JobInfo {
+    writ.core.JobInfo { id: job.id.clone(), command: job.command.clone(), pid: job.pid, running, log: job.log.clone() }
+}
+
+priv fn kill_job(jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>, id: str) -> bool needs { std.sys.Process } {
+    let current: Vec<BgJob> = snapshot_jobs(jobs)
+    for job in current {
+        if job.id == id {
+            return try {
+                std.sys.Process.kill(job.pid, 15)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+        }
+    }
+    false
+}
+
+pub layer BackgroundTools(move config: JobsConfig): writ.core.Tools, writ.core.JobBoard needs { writ.core.Tools, std.sys.Fs, std.sys.Process } {
+    let jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>> = initial_jobs()
+    let reported: std.sync.Shared<std.sync.Mutex<Vec<str>>> = initial_reported()
+
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
+        if !config.enabled { return out }
+        let bg = background_specs()
+        for s in move bg {
+            out.push(s)
+        }
+        out
+    }
+
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        if !config.enabled { return writ.core.Tools.call(call) }
+        if call.name == "bg_start" { return run_start(config, jobs, call) }
+        if call.name == "bg_status" { return run_status(config, jobs, call) }
+        if call.name == "bg_kill" { return run_kill(jobs, call) }
+        writ.core.Tools.call(call)
+    }
+
+    fn list() -> Vec<writ.core.JobInfo> {
+        if !config.enabled { return [] }
+        let current: Vec<BgJob> = snapshot_jobs(jobs)
+        let out: Vec<writ.core.JobInfo> = []
+        for job in current {
+            let running: bool = alive(job.pid)
+            out.push(writ.core.JobInfo { id: job.id.clone(), command: job.command.clone(), pid: job.pid, running, log: job.log.clone() })
+        }
+        out
+    }
+
+    fn kill(id: str) -> bool {
+        if !config.enabled { return false }
+        kill_job(jobs, id)
+    }
+
+    fn poll() -> Vec<writ.core.JobInfo> {
+        if !config.enabled { return [] }
+        let current: Vec<BgJob> = snapshot_jobs(jobs)
+        let out: Vec<writ.core.JobInfo> = []
+        for job in current {
+            if alive(job.pid) { continue }
+            let already: bool = std.sync.Shared.with_mutex(reported, { rs => rs.contains(job.id) })
+            if already { continue }
+            std.sync.Shared.with_mutex(reported, { mut rs => rs.push(job.id.clone()) })
+            out.push(writ.core.JobInfo { id: job.id.clone(), command: job.command.clone(), pid: job.pid, running: false, log: job.log.clone() })
+        }
+        out
+    }
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    // Detached children stay zombies until the parent exits, so kill(pid, 0) alone would report
+    // them alive forever; ask `ps` for the process state and treat Z/X as not running.
+    let cmd: std.sys.Command = std.sys.command("ps")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "${pid}")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "stat=")
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+    if !ok { return false }
+    let stat: str = out.stdout.trim()
+    if stat.len() == 0u64 { return false }
+    !(stat.starts_with("Z") || stat.starts_with("X"))
+}
+
+priv fn run_start(
+    config: JobsConfig,
+    jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>,
+    call: writ.core.ToolCall,
+) -> writ.core.ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let args: BgStartArgs = try {
+        std.json.decode<BgStartArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "bg_start: invalid arguments; expected {\"command\": string}"),
+    }
+    let id: str = "job-${std.perf.now_ns()}"
+    let log_path: str = std.path.join(config.dir, "${id}.log")
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(config.dir)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "bg_start: cannot create job dir ${config.dir} (${kind})"),
+    }
+    let _ = made
+    let cmd: std.sys.Command = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, args.command)
+    if config.cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, config.cwd)
+    }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: log_path.clone() },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "bg_start: could not spawn command (${kind})"),
+    }
+    let pid: u64 = match std.sys.IoChild.detach(move child) {
+        .Ok(value) => value.to_u64(),
+        .Err(e) => {
+            let std.sys.IoDetachError { child: leftover, error } = e
+            std.sys.IoChild.abort(move leftover)
+            return err_result(call, "bg_start: could not detach child (${error})")
+        },
+    }
+    std.sync.Shared.with_mutex(jobs, { mut js =>
+        js.push(BgJob { id: id.clone(), command: args.command.clone(), pid, log: log_path.clone(), cwd: config.cwd.clone() })
+    })
+    ok_result(call, "Started background job ${id} (pid ${pid})\nlog: ${log_path}\nUse bg_status {\"id\":\"${id}\"} to read its output or bg_kill to stop it.")
+}
+
+priv fn run_status(
+    config: JobsConfig,
+    jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>,
+    call: writ.core.ToolCall,
+) -> writ.core.ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let args: BgIdArgs = try {
+        std.json.decode<BgIdArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "bg_status: invalid arguments; expected {\"id\"?: string}"),
+    }
+    let snapshot: Vec<BgJob> = std.sync.Shared.with_mutex(jobs, { js => js.clone() })
+    if args.id is .Some(wanted) {
+        for job in snapshot {
+            if job.id == wanted {
+                let running: bool = alive(job.pid)
+                let state: str = if running { "running" } else { "exited" }
+                let log: str = try { std.sys.Fs.read_text(job.log)? } catch { std.sys.IoError { .. } => "(log unreadable)", std.Malformed { .. } => "(log not UTF-8)" }
+                let tail: str = if log.trim().len() == 0u64 { "(no output)" } else { clip_tail(log.trim_end(), 4000u64) }
+                return ok_result(call, "${job.id}: ${state} (pid ${job.pid})\ncommand: ${job.command}\nlog: ${job.log}\n--- output ---\n${tail}")
+            }
+        }
+        return err_result(call, "bg_status: unknown job ${wanted}")
+    }
+    if snapshot.len() == 0u64 {
+        return ok_result(call, "(no background jobs)")
+    }
+    let out: str = ""
+    for job in snapshot {
+        let state: str = if alive(job.pid) { "running" } else { "exited" }
+        out.push("${job.id}\t${state}\tpid ${job.pid}\t${job.command}\n")
+    }
+    ok_result(call, out.trim_end())
+}
+
+priv fn run_kill(
+    jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>,
+    call: writ.core.ToolCall,
+) -> writ.core.ToolResult needs { std.sys.Process } {
+    let args: BgIdArgs = try {
+        std.json.decode<BgIdArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "bg_kill: invalid arguments; expected {\"id\": string}"),
+    }
+    if args.id is .None {
+        return err_result(call, "bg_kill: missing id")
+    }
+    let wanted: str = args.id ?? ""
+    let snapshot: Vec<BgJob> = std.sync.Shared.with_mutex(jobs, { js => js.clone() })
+    for job in snapshot {
+        if job.id == wanted {
+            let killed: bool = try {
+                std.sys.Process.kill(job.pid, 15)?
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            if killed {
+                return ok_result(call, "SIGTERM sent to ${job.id} (pid ${job.pid})")
+            }
+            return ok_result(call, "${job.id} is not running (pid ${job.pid})")
+        }
+    }
+    err_result(call, "bg_kill: unknown job ${wanted}")
+}

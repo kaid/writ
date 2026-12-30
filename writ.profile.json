@@ -1,0 +1,15 @@
+{
+  "plugins": [
+    "writ.core",
+    "writ.session",
+    "writ.opencode",
+    "writ.tools",
+    "writ.codemode",
+    "writ.tui"
+  ],
+  "model": "auto",
+  "tools": "builtin",
+  "prompt": "minimal",
+  "session": "file",
+  "approval": "off"
+}

@@ -1,0 +1,311 @@
+/// JSONL session persistence. Each message is one JSON line; an empty path means memory-only.
+namespace writ.session
+
+pub struct SessionConfig {
+    pub path: str = "",
+    pub id: str = "",
+    pub dir: str = "",
+}
+
+/// Default session directory from the environment: `WRIT_SESSION_DIR` or `$HOME/.writ/sessions`.
+pub fn session_dir_from_env() -> str needs { std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let default_dir: str = std.path.join(home, ".writ/sessions")
+    std.sys.Env.var("WRIT_SESSION_DIR") ?? default_dir
+}
+
+/// Resolves the session file from CLI flags and environment:
+/// `--resume [id]` resumes the latest or named session, `--session <id>` names a new/resumed one.
+pub fn resolve_session() -> SessionConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let dir: str = session_dir_from_env()
+    let args: Vec<str> = std.os.args()
+    let requested = ""
+    let resume = false
+    let i = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--resume" {
+            resume = true
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                requested = args[i + 1u64].clone()
+                i += 1u64
+            }
+        } else if a == "--session" && i + 1u64 < args.len() {
+            requested = args[i + 1u64].clone()
+            i += 1u64
+        }
+        i += 1u64
+    }
+    if requested.len() > 0u64 {
+        let path: str = if requested.starts_with("/") || requested.contains("/") {
+            if requested.ends_with(".jsonl") { requested.clone() } else { "${requested}.jsonl" }
+        } else {
+            std.path.join(dir, "${requested}.jsonl")
+        }
+        return SessionConfig { path, id: requested.clone(), dir }
+    }
+    if resume {
+        if latest_session_file(dir) is .Some(found) {
+            return SessionConfig { path: found, id: file_id(found), dir }
+        }
+    }
+    let stamp: u64 = std.sys.Clock.now()
+    let id: str = "sess-$stamp"
+    let path: str = std.path.join(dir, "${id}.jsonl")
+    SessionConfig { path, id, dir }
+}
+
+priv fn file_id(path: str) -> str {
+    let slash: u64 = last_slash(path)
+    let start: u64 = if slash > 0u64 { slash + 1u64 } else { slash }
+    let base: str = path[start..path.len()].clone()
+    let stem: str = if base.ends_with(".jsonl") { base[0..base.len() - 6u64].clone() } else { base }
+    stem
+}
+
+priv fn last_slash(path: str) -> u64 {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' { return i }
+    }
+    0u64
+}
+
+priv fn parent_dir(path: str) -> str {
+    let slash: u64 = last_slash(path)
+    if slash == 0u64 {
+        if path.starts_with("/") { "/" } else { "" }
+    } else {
+        path[0..slash].clone()
+    }
+}
+
+priv fn latest_session_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    let best = ""
+    for e in entries {
+        if e.name.ends_with(".jsonl") && e.name > best {
+            best = e.name.clone()
+        }
+    }
+    if best.len() == 0u64 { Option.None } else { Option.Some(std.path.join(dir, best)) }
+}
+
+priv fn encode_line(msg: writ.core.Message) -> str {
+    "${std.json.encode<writ.core.Message>(msg)}\n"
+}
+
+priv fn decode_messages(text: str) -> Vec<writ.core.Message> {
+    let out: Vec<writ.core.Message> = []
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        let msg: writ.core.Message = try {
+            std.json.decode<writ.core.Message>(trimmed)?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        out.push(msg)
+    }
+    out
+}
+
+priv fn load_messages(path: str) -> Vec<writ.core.Message> needs { std.sys.Fs } {
+    if path.len() == 0u64 { return [] }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return [],
+        std.Malformed { .. } => return [],
+    }
+    decode_messages(text)
+}
+
+priv fn scan_sessions(dir: str, current_id: str) -> Vec<writ.core.SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<writ.core.SessionInfo> = []
+    if dir.len() == 0u64 { return out }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for e in entries {
+        if !e.name.ends_with(".jsonl") { continue }
+        let path: str = std.path.join(dir, e.name)
+        let id: str = file_id(path)
+        let msgs: Vec<writ.core.Message> = load_messages(path)
+        out.push(writ.core.SessionInfo {
+            id: id.clone(),
+            path,
+            messages: msgs.len(),
+            current: id == current_id,
+        })
+    }
+    out.sort_by({ (a: writ.core.SessionInfo, b: writ.core.SessionInfo) -> std.Ordering => b.id.cmp(a.id) })
+    out
+}
+
+/// CLI helper: formatted list of sessions in the environment's session directory.
+pub fn cli_list_sessions() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir: str = session_dir_from_env()
+    let infos: Vec<writ.core.SessionInfo> = scan_sessions(dir, "")
+    if infos.len() == 0u64 {
+        return "no sessions in ${dir}\n"
+    }
+    let out: str = ""
+    for info in infos {
+        out.push("${info.id}\t${info.messages} messages\n")
+    }
+    out
+}
+
+priv fn persist_messages(path: str, msgs: Vec<writ.core.Message>) needs { std.sys.Fs } {
+    if path.len() == 0u64 { return }
+    let parent: str = parent_dir(path)
+    if parent.len() > 0u64 {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = made
+    }
+    let out: str = ""
+    for m in msgs {
+        out.push(encode_line(m))
+    }
+    let written: bool = try {
+        std.sys.Fs.write(path, std.bytes.of_str(out))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = written
+}
+
+priv fn initial_state(config: SessionConfig) -> std.sync.Shared<std.sync.Mutex<Vec<writ.core.Message>>> needs { std.sys.Fs } {
+    std.sync.Shared.new_mutex<Vec<writ.core.Message>>(load_messages(config.path))
+}
+
+priv fn config_state(config: SessionConfig) -> std.sync.Shared<std.sync.Mutex<SessionConfig>> {
+    std.sync.Shared.new_mutex<SessionConfig>(config.clone())
+}
+
+priv fn dir_of(config: SessionConfig) -> str {
+    if config.dir.len() > 0u64 { config.dir } else { parent_dir(config.path) }
+}
+
+pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStore, writ.core.SessionControl needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.Message>>> = initial_state(initial_config)
+    let cfg_state: std.sync.Shared<std.sync.Mutex<SessionConfig>> = config_state(initial_config)
+
+    fn messages() -> Vec<writ.core.Message> {
+        std.sync.Shared.with_mutex(state, { ms => ms.clone() })
+    }
+
+    fn append(msg: writ.core.Message) {
+        std.sync.Shared.with_mutex(state, { mut ms => ms.push(msg.clone()) })
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        let msgs: Vec<writ.core.Message> = std.sync.Shared.with_mutex(state, { ms => ms.clone() })
+        persist_messages(cfg.path, msgs)
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex(state, { mut ms => ms.clear() })
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        let msgs: Vec<writ.core.Message> = []
+        persist_messages(cfg.path, msgs)
+    }
+
+    fn replace(msgs: Vec<writ.core.Message>) {
+        std.sync.Shared.with_mutex(state, { mut ms =>
+            ms.clear()
+            for m in msgs { ms.push(m.clone()) }
+        })
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        let saved: Vec<writ.core.Message> = std.sync.Shared.with_mutex(state, { ms => ms.clone() })
+        persist_messages(cfg.path, saved)
+    }
+
+    fn len() -> u64 {
+        std.sync.Shared.with_mutex(state, { ms => ms.len() })
+    }
+
+    fn current_id() -> str {
+        std.sync.Shared.with_mutex(cfg_state, { c => c.id.clone() })
+    }
+
+    fn list() -> Vec<writ.core.SessionInfo> {
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        scan_sessions(dir_of(cfg), cfg.id)
+    }
+
+    fn resume(id: str) -> bool {
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        let dir: str = dir_of(cfg)
+        let path: str = if id.starts_with("/") || id.contains("/") {
+            if id.ends_with(".jsonl") { id.clone() } else { "${id}.jsonl" }
+        } else {
+            std.path.join(dir, "${id}.jsonl")
+        }
+        let exists: bool = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists { return false }
+        let msgs: Vec<writ.core.Message> = load_messages(path)
+        std.sync.Shared.with_mutex(state, { mut ms => { ms.clear(); for m in move msgs { ms.push(m) } } })
+        std.sync.Shared.with_mutex(cfg_state, { mut c =>
+            c.path = path.clone()
+            c.id = id.clone()
+        })
+        true
+    }
+
+    fn new_session() -> str {
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        let dir: str = dir_of(cfg)
+        let id: str = "sess-${std.perf.now_ns()}"
+        let path: str = std.path.join(dir, "${id}.jsonl")
+        std.sync.Shared.with_mutex(state, { mut ms => ms.clear() })
+        std.sync.Shared.with_mutex(cfg_state, { mut c =>
+            c.path = path.clone()
+            c.id = id.clone()
+        })
+        persist_messages(path, [])
+        id
+    }
+
+    fn branch_to(index: u64) -> writ.core.RewindReport fails { writ.core.SessionRewindError } {
+        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+        let msgs: Vec<writ.core.Message> = std.sync.Shared.with_mutex(state, { ms => ms.clone() })
+        if index >= msgs.len() {
+            fail writ.core.SessionRewindError { message: "message index out of range" }
+        }
+        if !(msgs[index].role is .User) {
+            fail writ.core.SessionRewindError { message: "undo must start at a user message" }
+        }
+        let kept: Vec<writ.core.Message> = msgs.slice(0u64, index)
+        let dir: str = dir_of(cfg)
+        let id: str = "${cfg.id}-b-${std.perf.now_ns()}"
+        let path: str = std.path.join(dir, "${id}.jsonl")
+        persist_messages(path, kept)
+        std.sync.Shared.with_mutex(state, { mut ms =>
+            ms.clear()
+            for m in kept { ms.push(m.clone()) }
+        })
+        std.sync.Shared.with_mutex(cfg_state, { mut c =>
+            c.path = path.clone()
+            c.id = id.clone()
+        })
+        writ.core.RewindReport { removed: msgs.len() - index, remaining: index }
+    }
+}

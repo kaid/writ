@@ -1,0 +1,769 @@
+/// OpenCode Go/Zen model layer. Sends an OpenAI-compatible chat-completions request and maps
+/// the reply back to `writ.core.ModelReply` (text + tool calls).
+namespace writ.opencode
+
+pub const DEFAULT_BASE_URL: str = "https://opencode.ai/inference/go/openai/v1"
+/// Free OpenCode Go model; override with `WRIT_MODEL` (for example `deepseek-v4.1-flash`).
+pub const DEFAULT_MODEL: str = "iceman-contributor-free"
+pub const DEFAULT_EFFORT: str = "high"
+pub const DEFAULT_MAX_TOKENS: u64 = 16384u64
+pub const REQUEST_TIMEOUT_MS: u64 = 180_000u64
+
+@derive(std.Json)
+pub struct ApiFunction {
+    pub name: str = "",
+    pub arguments: str = "",
+}
+
+@derive(std.Json)
+pub struct ApiToolCall {
+    pub id: str = "",
+    @std.Json(rename: "type") pub kind: str = "function",
+    @std.Json(rename: "function") pub func: ApiFunction = ApiFunction { name: "", arguments: "" },
+}
+
+@derive(std.Json)
+pub struct ApiMessage {
+    pub role: str,
+    @std.Json(omit_empty: true) pub content: Option<str> = .None,
+    @std.Json(omit_empty: true) pub tool_calls: Vec<ApiToolCall> = [],
+    @std.Json(omit_empty: true, rename: "tool_call_id") pub tool_call: str = "",
+    @std.Json(omit_empty: true) pub name: str = "",
+    @std.Json(omit_empty: true, rename: "reasoning_content") pub reasoning: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ApiToolDef {
+    pub name: str,
+    pub description: str = "",
+    @std.Json(raw: true) pub parameters: str = r#"{"type":"object","properties":{}}"#,
+}
+
+@derive(std.Json)
+pub struct ApiTool {
+    @std.Json(rename: "type") pub kind: str = "function",
+    @std.Json(rename: "function") pub func: ApiToolDef,
+}
+
+@derive(std.Json)
+pub struct ApiRequest {
+    pub model: str,
+    pub messages: Vec<ApiMessage>,
+    @std.Json(omit_empty: true) pub tools: Vec<ApiTool> = [],
+    pub stream: bool = false,
+    pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+    @std.Json(omit_empty: true, rename: "reasoning_effort") pub effort: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ApiError {
+    pub message: str = "",
+}
+
+@derive(std.Json)
+pub struct ApiResponseMessage {
+    pub role: str = "",
+    pub content: Option<str> = .None,
+    @std.Json(rename: "reasoning_content") pub reasoning: Option<str> = .None,
+    pub tool_calls: Vec<ApiToolCall> = [],
+}
+
+@derive(std.Json)
+pub struct ApiChoice {
+    pub message: ApiResponseMessage = ApiResponseMessage {},
+    pub finish_reason: str = "",
+}
+
+@derive(std.Json)
+pub struct ApiResponse {
+    pub choices: Vec<ApiChoice> = [],
+    pub error: Option<ApiError> = .None,
+}
+
+@derive(std.Json)
+pub struct StreamFunction {
+    pub name: str = "",
+    pub arguments: str = "",
+}
+
+@derive(std.Json)
+pub struct StreamToolCall {
+    pub index: u64 = 0,
+    pub id: str = "",
+    @std.Json(rename: "function") pub func: StreamFunction = StreamFunction { name: "", arguments: "" },
+}
+
+@derive(std.Json)
+pub struct StreamDelta {
+    pub content: Option<str> = .None,
+    @std.Json(rename: "reasoning_content") pub reasoning: Option<str> = .None,
+    pub tool_calls: Vec<StreamToolCall> = [],
+}
+
+@derive(std.Json)
+pub struct StreamChoice {
+    pub delta: StreamDelta = StreamDelta {},
+    pub finish_reason: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct StreamChunk {
+    pub choices: Vec<StreamChoice> = [],
+    pub error: Option<ApiError> = .None,
+}
+
+@derive(std.Json)
+struct CredentialEntry {
+    @std.Json(rename: "type") pub kind: str = "",
+    pub key: str = "",
+    pub access: str = "",
+    @std.Json(rename: "orgID") pub org_id: str = "",
+}
+
+@derive(std.Json)
+struct AuthFile {
+    @std.Json(rename: "opencode-go") pub opencode_go: Option<CredentialEntry> = .None,
+    pub opencode: Option<CredentialEntry> = .None,
+}
+
+@derive(std.Json)
+struct ConsoleCredential {
+    @std.Json(rename: "type") pub kind: str = "",
+    pub access: str = "",
+    @std.Json(rename: "orgID") pub org_id: str = "",
+}
+
+pub struct Credential {
+    pub api_key: str = "",
+    pub org_id: str = "",
+}
+
+/// Resolved provider configuration passed into the `OpenCodeModel` layer at composition time.
+/// Reading env/credentials happens on the main thread; the layer and its worker only see this.
+pub struct OpenCodeConfig {
+    pub api_key: str = "",
+    pub org_id: str = "",
+    pub base_url: str = DEFAULT_BASE_URL,
+    pub model: str = DEFAULT_MODEL,
+    pub effort: str = DEFAULT_EFFORT,
+    pub session_id: str = "writ-opencode-session",
+    pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+}
+
+@derive(std.Json)
+struct FileConfig {
+    pub model: Option<str> = .None,
+    pub effort: Option<str> = .None,
+    pub base_url: Option<str> = .None,
+    pub session_id: Option<str> = .None,
+    pub max_tokens: Option<u64> = .None,
+}
+
+priv fn load_file_config() -> FileConfig needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let default_path: str = std.path.join(home, ".writ/config.json")
+    let path: str = std.sys.Env.var("WRIT_CONFIG") ?? default_path
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return FileConfig {},
+        std.Malformed { .. } => return FileConfig {},
+    }
+    try {
+        std.json.decode<FileConfig>(text)?
+    } catch {
+        std.json.Bad { .. } => FileConfig {},
+    }
+}
+
+priv fn choose(primary: str, secondary: str, from_file: Option<str>, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) { return v.clone() }
+    if secondary.len() > 0u64 {
+        if std.sys.Env.var(secondary) is .Some(v) { return v.clone() }
+    }
+    if from_file is .Some(v) { return v.clone() }
+    fallback.clone()
+}
+
+priv fn choose_u64(primary: str, from_file: Option<u64>, fallback: u64) -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(raw) {
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64(raw)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        }
+        if parsed is .Some(v) {
+            if v >= 256u64 && v <= 131072u64 { return v }
+        }
+    }
+    if from_file is .Some(v) {
+        if v >= 256u64 && v <= 131072u64 { return v }
+    }
+    fallback
+}
+
+/// Loads credentials and model settings at startup. Empty `api_key` means no provider.
+/// Precedence: explicit environment variables, then `~/.writ/config.json` (or `WRIT_CONFIG`),
+/// then built-in defaults.
+pub fn load_config() -> OpenCodeConfig needs { std.sys.Env, std.sys.Fs } {
+    let cred = resolve_credential()
+    let file = load_file_config()
+    OpenCodeConfig {
+        api_key: cred.api_key,
+        org_id: cred.org_id,
+        base_url: choose("WRIT_MODEL_BASE_URL", "OPENCODE_BASE_URL", file.base_url, DEFAULT_BASE_URL),
+        model: choose("WRIT_MODEL", "OPENCODE_MODEL", file.model, DEFAULT_MODEL),
+        effort: choose("WRIT_EFFORT", "OPENCODE_EFFORT", file.effort, DEFAULT_EFFORT),
+        session_id: choose("WRIT_SESSION_ID", "", file.session_id, "writ-opencode-session"),
+        max_tokens: choose_u64("WRIT_MAX_TOKENS", file.max_tokens, DEFAULT_MAX_TOKENS),
+    }
+}
+
+/// Whether a credential is reachable from env, pi's auth.json or opencode's console credential.
+pub fn has_credential() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let cred = resolve_credential()
+    cred.api_key.len() > 0
+}
+
+/// Resolves credentials in the same order pi/opencode use: explicit env, pi auth.json, then the
+/// opencode-console OAuth credential.
+pub fn resolve_credential() -> Credential needs { std.sys.Env, std.sys.Fs } {
+    let env_key: str = env_or("WRIT_OPENCODE_API_KEY", "OPENCODE_API_KEY", "")
+    if env_key.len() > 0 {
+        return Credential {
+            api_key: env_key,
+            org_id: env_or("WRIT_OPENCODE_ORG_ID", "OPENCODE_ORG_ID", ""),
+        }
+    }
+    let home: str = env_or("HOME", "USERPROFILE", "")
+    if home.len() == 0 {
+        return Credential {}
+    }
+    let auth_path: str = std.path.join(home, ".pi/agent/auth.json")
+    if read_text_opt(auth_path) is .Some(text) {
+        if parse_pi_auth(text) is .Some(cred) {
+            return cred
+        }
+    }
+    let fallback_data: str = std.path.join(home, ".local/share")
+    let data_home: str = env_or("XDG_DATA_HOME", "", fallback_data)
+    let console_path: str = std.path.join(data_home, "opencode-console/credential.json")
+    if read_text_opt(console_path) is .Some(text) {
+        if parse_console_credential(text) is .Some(cred) {
+            return cred
+        }
+    }
+    Credential {}
+}
+
+priv fn env_or(primary: str, secondary: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(primary) is .Some(v) {
+        return v.clone()
+    }
+    if secondary.len() > 0 {
+        if std.sys.Env.var(secondary) is .Some(v) {
+            return v.clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn cred_from_entry(e: CredentialEntry) -> Option<Credential> {
+    if e.key.len() > 0 {
+        return .Some(Credential { api_key: e.key.clone(), org_id: e.org_id.clone() })
+    }
+    if e.access.len() > 0 {
+        return .Some(Credential { api_key: e.access.clone(), org_id: e.org_id.clone() })
+    }
+    .None
+}
+
+priv fn parse_pi_auth(text: str) -> Option<Credential> {
+    let file: AuthFile = try {
+        std.json.decode<AuthFile>(text)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if file.opencode_go is .Some(e) {
+        if cred_from_entry(e) is .Some(cred) {
+            return .Some(cred)
+        }
+    }
+    if file.opencode is .Some(e) {
+        if cred_from_entry(e) is .Some(cred) {
+            return .Some(cred)
+        }
+    }
+    Option.None
+}
+
+priv fn parse_console_credential(text: str) -> Option<Credential> {
+    let cred: ConsoleCredential = try {
+        std.json.decode<ConsoleCredential>(text)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if cred.access.len() == 0 {
+        return Option.None
+    }
+    Option.Some(Credential { api_key: cred.access.clone(), org_id: cred.org_id.clone() })
+}
+
+priv fn to_api_message(m: writ.core.Message) -> ApiMessage {
+    match m.role {
+        .System => ApiMessage { role: "system", content: .Some(m.content.clone()) },
+        .User => ApiMessage { role: "user", content: .Some(m.content.clone()) },
+        .Assistant => {
+            let calls: Vec<ApiToolCall> = []
+            for tc in m.tool_calls {
+                calls.push(ApiToolCall {
+                    id: tc.id.clone(),
+                    func: ApiFunction { name: tc.name.clone(), arguments: tc.arguments.clone() },
+                })
+            }
+            let content: Option<str> = if m.content.len() > 0 { .Some(m.content.clone()) } else { .None }
+            let reasoning: Option<str> = if m.reasoning.len() > 0 { .Some(m.reasoning.clone()) } else { .None }
+            ApiMessage { role: "assistant", content, reasoning, tool_calls: calls }
+        },
+        .Tool => ApiMessage {
+            role: "tool",
+            content: .Some(m.content.clone()),
+            tool_call: m.tool_call_id.clone(),
+            name: m.name.clone(),
+        },
+    }
+}
+
+priv fn build_api_request(
+    model: str,
+    effort: str,
+    max_tokens: u64,
+    stream: bool,
+    req: writ.core.ModelRequest,
+) -> ApiRequest {
+    let messages: Vec<ApiMessage> = []
+    messages.push(ApiMessage { role: "system", content: .Some(req.system.clone()) })
+    for m in req.messages {
+        messages.push(to_api_message(m))
+    }
+    let tools: Vec<ApiTool> = []
+    for t in req.tools {
+        tools.push(ApiTool {
+            func: ApiToolDef {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters: t.parameters.clone(),
+            },
+        })
+    }
+    let effort_opt: Option<str> = if effort.len() > 0 { .Some(effort.clone()) } else { .None }
+    ApiRequest {
+        model: model.clone(),
+        messages,
+        tools,
+        stream,
+        effort: effort_opt,
+    }
+}
+
+priv fn trim_slash(url: str) -> str {
+    if url.ends_with("/") {
+        url[0..url.len() - 1u64].clone()
+    } else {
+        url.clone()
+    }
+}
+
+priv fn client_error_text(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { url, kind, .. } => "request to ${url}: ${kind}",
+        http.ClientError.Response { status, kind, .. } => "response status ${status}: ${kind}",
+    }
+}
+
+/// Maps an HTTP error status/body to writ.core's structured error class.
+priv fn classify_http(status: u16, detail: str) -> (writ.core.ModelErrorKind, bool) {
+    let lower: str = std.text.lower(detail)
+    let quota: bool = lower.contains("insufficient_quota")
+        || lower.contains("insufficient balance")
+        || lower.contains("insufficient_balance")
+        || lower.contains("available balance")
+        || lower.contains("out of budget")
+        || lower.contains("quota exceeded")
+        || lower.contains("quota")
+        || lower.contains("billing")
+        || lower.contains("monthly usage limit")
+        || lower.contains("usage limit reached")
+        || lower.contains("freeusagelimiterror")
+        || lower.contains("gousagelimiterror")
+    if status == 402u16 { return (writ.core.ModelErrorKind.Quota, false) }
+    if status == 401u16 { return (writ.core.ModelErrorKind.Auth, false) }
+    if status == 403u16 {
+        if quota { return (writ.core.ModelErrorKind.Quota, false) }
+        return (writ.core.ModelErrorKind.Auth, false)
+    }
+    if status == 429u16 {
+        if quota { return (writ.core.ModelErrorKind.Quota, false) }
+        return (writ.core.ModelErrorKind.RateLimit, true)
+    }
+    if status == 408u16 || (status >= 500u16 && status <= 599u16) {
+        return (writ.core.ModelErrorKind.Server, true)
+    }
+    return (writ.core.ModelErrorKind.Unknown, false)
+}
+
+priv fn model_state(initial: OpenCodeConfig) -> std.sync.Shared<std.sync.Mutex<OpenCodeConfig>> {
+    std.sync.Shared.new_mutex<OpenCodeConfig>(initial.clone())
+}
+
+pub layer OpenCodeModel(move initial_config: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client } {
+    let state: std.sync.Shared<std.sync.Mutex<OpenCodeConfig>> = model_state(initial_config)
+
+    fn complete(req: writ.core.ModelRequest) -> writ.core.ModelReply fails { writ.core.ModelError } {
+        let cfg: OpenCodeConfig = std.sync.Shared.with_mutex(state, { c => c.clone() })
+        if cfg.api_key.len() == 0 {
+            fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
+        }
+        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, false, req)
+        let body: str = std.json.encode<ApiRequest>(api_req)
+        let url: str = "${trim_slash(cfg.base_url)}/chat/completions"
+
+        let request0: http.ClientRequest = http.ClientRequest.post(url).with_json_body(body)
+        let request1: http.ClientRequest = try {
+            request0.with_bearer(cfg.api_key)?
+        } catch {
+            http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
+            http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
+            http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
+            http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "empty OpenCode credential", kind: .Auth },
+        }
+        let request2: http.ClientRequest = if cfg.org_id.len() > 0 {
+            try {
+                request1.with_header("x-opencode-org-id", cfg.org_id)?
+            } catch {
+                http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode org header", kind: .Auth },
+                http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode org header", kind: .Auth },
+                http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode org header", kind: .Auth },
+                http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "invalid OpenCode org header", kind: .Auth },
+            }
+        } else {
+            request1
+        }
+        let request3: http.ClientRequest = try {
+            request2.with_header("x-opencode-session", cfg.session_id)?
+        } catch {
+            http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode session header", kind: .Auth },
+            http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode session header", kind: .Auth },
+            http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode session header", kind: .Auth },
+            http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "invalid OpenCode session header", kind: .Auth },
+        }
+        let request: http.ClientRequest = request3.with_timeout(http.ClientTimeout {
+            connect_ms: 10_000u64,
+            headers_ms: 120_000u64,
+            total_ms: REQUEST_TIMEOUT_MS,
+            idle_ms: 60_000u64,
+        })
+
+        let response: http.ClientResponse = try {
+            http.Client.execute(request)?
+        } catch {
+            err => fail writ.core.ModelError { message: "OpenCode request failed: ${client_error_text(err)}", kind: .Network, retryable: true },
+        }
+        if response.status < 200u16 || response.status >= 300u16 {
+            let detail: str = try {
+                response.text()?
+            } catch {
+                err => client_error_text(err),
+            }
+            let clipped: str = if detail.len() > 400u64 { detail[0..400u64].clone() } else { detail.clone() }
+            let (ekind, eretry) = classify_http(response.status, detail)
+            fail writ.core.ModelError { message: "OpenCode returned HTTP ${response.status}: ${clipped}", kind: ekind, retryable: eretry }
+        }
+        let decoded: ApiResponse = try {
+            response.json<ApiResponse>()?
+        } catch {
+            err => fail writ.core.ModelError { message: "OpenCode returned invalid JSON: ${client_error_text(err)}" },
+        }
+        if decoded.error is .Some(e) {
+            fail writ.core.ModelError { message: "OpenCode error: ${e.message}" }
+        }
+        if decoded.choices.len() == 0 {
+            fail writ.core.ModelError { message: "OpenCode returned no choices" }
+        }
+        let choice = decoded.choices[0]
+        let text: str = choice.message.content ?? ""
+        let reasoning: str = choice.message.reasoning ?? ""
+        let calls: Vec<writ.core.ToolCall> = []
+        for tc in choice.message.tool_calls {
+            calls.push(writ.core.ToolCall {
+                id: tc.id.clone(),
+                name: tc.func.name.clone(),
+                arguments: tc.func.arguments.clone(),
+            })
+        }
+        writ.core.ModelReply { text: text.clone(), tool_calls: calls, reasoning: reasoning.clone(), effort: cfg.effort.clone(), finish_reason: choice.finish_reason.clone() }
+    }
+    fn stream(
+        req: writ.core.ModelRequest,
+        on_event: |writ.core.ModelStreamEvent| -> (),
+        cancelled: || -> bool,
+    ) -> writ.core.ModelReply fails { writ.core.ModelError } {
+        if cancelled() {
+            fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
+        }
+        let cfg: OpenCodeConfig = std.sync.Shared.with_mutex(state, { c => c.clone() })
+        if cfg.api_key.len() == 0 {
+            fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
+        }
+        let api_req: ApiRequest = build_api_request(cfg.model, cfg.effort, cfg.max_tokens, true, req)
+        let body: str = std.json.encode<ApiRequest>(api_req)
+        let url: str = "${trim_slash(cfg.base_url)}/chat/completions"
+
+        let request0: http.ClientRequest = http.ClientRequest.post(url).with_json_body(body)
+        let request1: http.ClientRequest = try {
+            request0.with_bearer(cfg.api_key)?
+        } catch {
+            http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
+            http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
+            http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode credential header", kind: .Auth },
+            http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "empty OpenCode credential", kind: .Auth },
+        }
+        let request2: http.ClientRequest = if cfg.org_id.len() > 0 {
+            try {
+                request1.with_header("x-opencode-org-id", cfg.org_id)?
+            } catch {
+                http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode org header", kind: .Auth },
+                http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode org header", kind: .Auth },
+                http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode org header", kind: .Auth },
+                http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "invalid OpenCode org header", kind: .Auth },
+            }
+        } else {
+            request1
+        }
+        let request3: http.ClientRequest = try {
+            request2.with_header("x-opencode-session", cfg.session_id)?
+        } catch {
+            http.InvalidHeader.EmptyName => fail writ.core.ModelError { message: "invalid OpenCode session header", kind: .Auth },
+            http.InvalidHeader.BadNameByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode session header", kind: .Auth },
+            http.InvalidHeader.BadValueByte { .. } => fail writ.core.ModelError { message: "invalid OpenCode session header", kind: .Auth },
+            http.InvalidHeader.EmptyBearerToken => fail writ.core.ModelError { message: "invalid OpenCode session header", kind: .Auth },
+        }
+        let request: http.ClientRequest = request3.with_timeout(http.ClientTimeout {
+            connect_ms: 10_000u64,
+            headers_ms: 120_000u64,
+            total_ms: REQUEST_TIMEOUT_MS,
+            idle_ms: 60_000u64,
+        })
+
+        let opened: http.OpenedResponse = try {
+            http.Client.open(request)?
+        } catch {
+            err => fail writ.core.ModelError { message: "OpenCode stream request failed: ${client_error_text(err)}", kind: .Network, retryable: true },
+        }
+        let (status, _headers, body_handle): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        defer http.BodyHandle.close_quiet(move body_handle)
+        if status < 200u16 || status >= 300u16 {
+            let detail: str = ""
+            let total: u64 = 0u64
+            let reading_err = true
+            while reading_err && total < 1024u64 {
+                let got: Option<http.ClientBodyChunk> = try {
+                    Option.Some(http.Client.read_body(mut body_handle, 512u64)?)
+                } catch {
+                    http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None,
+                }
+                match got {
+                    .None => reading_err = false,
+                    .Some(chunk) => {
+                        if chunk.data.len() > 0u64 {
+                            detail.push(std.text.from_utf8_lossy(chunk.data.view_of()))
+                            total += chunk.data.len()
+                        }
+                        if chunk.done { reading_err = false }
+                    },
+                }
+            }
+            let clipped: str = if detail.len() > 400u64 { detail[0..400u64].clone() } else { detail.clone() }
+            let suffix: str = if clipped.trim().len() > 0u64 { ": ${clipped}" } else { "" }
+            let (ekind, eretry) = classify_http(status, detail)
+            fail writ.core.ModelError { message: "OpenCode returned HTTP ${status}${suffix}", kind: ekind, retryable: eretry }
+        }
+
+        let parser: http.SseParser = http.SseParser.new()
+        let full_text: str = ""
+        let full_reasoning: str = ""
+        let finish_reason: str = ""
+        let tool_calls: Vec<ApiToolCall> = []
+        let reading = true
+        while reading {
+            if cancelled() {
+                fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
+            }
+            let chunk: http.ClientBodyChunk = try {
+                http.Client.read_body(mut body_handle, 8192u64)?
+            } catch {
+                err => fail writ.core.ModelError { message: "OpenCode stream read failed: ${client_error_text(err)}", kind: .Network, retryable: true },
+            }
+            if chunk.data.len() > 0u64 {
+                let at = 0u64
+                let more = true
+                while more {
+                    if cancelled() {
+                        fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
+                    }
+                    let ev_opt: Option<http.SseEvent> = try {
+                        parser.step(chunk.data.view_of(), mut at)?
+                    } catch {
+                        http.BadReply { .. } => Option.None,
+                    }
+                    match ev_opt {
+                        .None => more = false,
+                        .Some(ev) => {
+                            let data: str = ev.data
+                            if data == "[DONE]" {
+                                more = false
+                            } else {
+                                let parsed: StreamChunk = try {
+                                    std.json.decode<StreamChunk>(data)?
+                                } catch {
+                                    std.json.Bad { .. } => StreamChunk {},
+                                }
+                                if parsed.error is .Some(err) {
+                                    fail writ.core.ModelError { message: "OpenCode error: ${err.message}" }
+                                }
+                                for choice in parsed.choices {
+                                    if choice.finish_reason is .Some(fr) {
+                                        if fr.len() > 0u64 { finish_reason = fr.clone() }
+                                    }
+                                    if choice.delta.reasoning is .Some(r) {
+                                        if r.len() > 0u64 {
+                                            full_reasoning.push(r)
+                                            on_event(writ.core.ModelStreamEvent.Reasoning { delta: r.clone() })
+                                        }
+                                    }
+                                    if choice.delta.content is .Some(c) {
+                                        if c.len() > 0u64 {
+                                            full_text.push(c)
+                                            on_event(writ.core.ModelStreamEvent.Text { delta: c.clone() })
+                                        }
+                                    }
+                                    for tc in choice.delta.tool_calls {
+                                        let idx: u64 = tc.index
+                                        let need: u64 = idx + 1u64
+                                        if tool_calls.len() < need {
+                                            tool_calls.reserve(need - tool_calls.len())
+                                            while tool_calls.len() < need {
+                                                tool_calls.push(ApiToolCall {
+                                                    id: "",
+                                                    func: ApiFunction { name: "", arguments: "" },
+                                                })
+                                            }
+                                        }
+                                        if tc.id.len() > 0u64 {
+                                            tool_calls[idx].id = tc.id.clone()
+                                        }
+                                        if tc.func.name.len() > 0u64 {
+                                            tool_calls[idx].func.name = tc.func.name.clone()
+                                        }
+                                        if tc.func.arguments.len() > 0u64 {
+                                            tool_calls[idx].func.arguments.push(tc.func.arguments)
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+            if chunk.done {
+                reading = false
+            }
+        }
+        if cancelled() {
+            fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
+        }
+        let out_calls: Vec<writ.core.ToolCall> = []
+        for tc in tool_calls {
+            out_calls.push(writ.core.ToolCall {
+                id: tc.id.clone(),
+                name: tc.func.name.clone(),
+                arguments: tc.func.arguments.clone(),
+            })
+        }
+        writ.core.ModelReply { text: full_text.clone(), tool_calls: out_calls, reasoning: full_reasoning.clone(), effort: cfg.effort.clone(), finish_reason: finish_reason.clone() }
+    }
+
+    fn current() -> str {
+        std.sync.Shared.with_mutex(state, { c => "${c.model} · ${c.effort}" })
+    }
+
+    fn select(spec: str) -> bool {
+        let trimmed: str = spec.trim().clone()
+        if trimmed.len() == 0u64 { return false }
+        let model: str = ""
+        let effort: str = ""
+        let count = 0u64
+        for part in trimmed.split(" ") {
+            if part.len() > 0u64 {
+                if count == 0u64 {
+                    model = part.clone()
+                } else if count == 1u64 {
+                    effort = part.clone()
+                }
+                count += 1u64
+            }
+        }
+        if count == 0u64 || count > 2u64 { return false }
+        if effort.len() > 0u64 && effort != "low" && effort != "medium" && effort != "high" && effort != "max" {
+            return false
+        }
+        std.sync.Shared.with_mutex(state, { mut c =>
+            c.model = model.clone()
+            if effort.len() > 0u64 {
+                c.effort = effort.clone()
+            }
+        })
+        true
+    }
+
+    fn choices() -> Vec<writ.core.ModelChoice> {
+        [
+            writ.core.ModelChoice { model: "iceman-contributor-free", label: "iceman-contributor-free (free)" },
+            writ.core.ModelChoice { model: "deepseek-v4.1-flash", label: "deepseek-v4.1-flash" },
+            writ.core.ModelChoice { model: "beam-contributor", label: "beam-contributor (free)" },
+        ]
+    }
+
+    fn current_effort() -> str {
+        std.sync.Shared.with_mutex(state, { c => c.effort.clone() })
+    }
+
+    fn select_model(model: str) -> bool {
+        let trimmed: str = model.trim().clone()
+        if trimmed.len() == 0u64 || trimmed.contains(" ") || trimmed.contains("\n") { return false }
+        std.sync.Shared.with_mutex(state, { mut c => c.model = trimmed.clone() })
+        true
+    }
+
+    fn select_effort(effort: str) -> bool {
+        let value: str = effort.trim().clone()
+        if value != "low" && value != "medium" && value != "high" && value != "max" { return false }
+        std.sync.Shared.with_mutex(state, { mut c => c.effort = value.clone() })
+        true
+    }
+
+    fn efforts() -> Vec<str> {
+        ["low", "medium", "high", "max"]
+    }
+
+}

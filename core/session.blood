@@ -1,0 +1,92 @@
+/// Session seam: the conversation log the loop appends to and the model request reads from.
+namespace writ.core
+
+pub service SessionStore {
+    fn messages() -> Vec<Message>
+    fn append(msg: Message)
+    fn clear()
+    /// Atomically replace the message log (used for compaction and failed-turn rollback).
+    fn replace(msgs: Vec<Message>)
+    fn len() -> u64
+}
+
+@derive(Copy, std.Show, std.Eq)
+pub struct RewindReport {
+    pub removed: u64,
+    pub remaining: u64,
+}
+
+@derive(std.Show, std.Eq)
+pub struct SessionRewindError {
+    pub message: str,
+}
+
+/// Conversation rewind seam: truncates the session at a user-turn boundary.
+pub service SessionHistory {
+    fn rewind_to(index: u64) -> RewindReport fails { SessionRewindError }
+}
+
+/// Default rewind layer over any SessionStore (memory or file).
+pub layer DefaultSessionHistory: SessionHistory needs { SessionStore } {
+    fn rewind_to(index: u64) -> RewindReport fails { SessionRewindError } {
+        let msgs: Vec<Message> = SessionStore.messages()
+        if index >= msgs.len() {
+            fail SessionRewindError { message: "message index out of range" }
+        }
+        if !(msgs[index].role is .User) {
+            fail SessionRewindError { message: "undo must start at a user message" }
+        }
+        let removed: u64 = msgs.len() - index
+        let kept: Vec<Message> = msgs.slice(0u64, index)
+        SessionStore.replace(kept)
+        RewindReport { removed, remaining: index }
+    }
+}
+
+@derive(std.Show, std.Eq)
+pub struct SessionInfo {
+    pub id: str,
+    pub path: str = "",
+    pub messages: u64 = 0u64,
+    pub current: bool = false,
+}
+
+/// Session management seam used by `/sessions`, `/resume`, `/new` and CLI session listing.
+pub service SessionControl {
+    fn current_id() -> str
+    fn list() -> Vec<SessionInfo>
+    fn resume(id: str) -> bool
+    fn new_session() -> str
+    /// Copy the prefix ending at user message `index` into a fresh branch session file and
+    /// switch to it, leaving the original session intact (cache-friendly undo; old branch stays
+    /// resumable via /sessions).
+    fn branch_to(index: u64) -> RewindReport fails { SessionRewindError }
+}
+
+/// Minimal default: an in-memory conversation shared safely inside the process.
+pub layer MemorySession: SessionStore {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<Message>>> = std.sync.Shared.new_mutex<Vec<Message>>([])
+
+    fn messages() -> Vec<Message> {
+        std.sync.Shared.with_mutex(state, { ms => ms.clone() })
+    }
+
+    fn append(msg: Message) {
+        std.sync.Shared.with_mutex(state, { mut ms => ms.push(msg.clone()) })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex(state, { mut ms => ms.clear() })
+    }
+
+    fn replace(msgs: Vec<Message>) {
+        std.sync.Shared.with_mutex(state, { mut ms =>
+            ms.clear()
+            for m in msgs { ms.push(m.clone()) }
+        })
+    }
+
+    fn len() -> u64 {
+        std.sync.Shared.with_mutex(state, { ms => ms.len() })
+    }
+}

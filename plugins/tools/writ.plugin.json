@@ -1,0 +1,12 @@
+{
+  "id": "writ.tools",
+  "name": "Built-in coding tools",
+  "version": "0.1.0",
+  "kind": "tools",
+  "entry": "",
+  "description": "Minimal bash, read, edit and write tools implementing writ.core.Tools.",
+  "provides": ["tools.builtin"],
+  "requires": ["writ.core"],
+  "capabilities": ["fs", "process"],
+  "trusted": true
+}

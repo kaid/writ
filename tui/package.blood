@@ -1,0 +1,24 @@
+/// `writ.tui`: the minimal terminal frontend plugin. It composes the core seams with their
+/// default layers (and the OpenCode model provider when a credential is available), lists the
+/// registered trusted plugins, and runs the agent loop on a worker task so the terminal stays
+/// responsive.
+Package {
+    name: "writ.tui"
+    version: "0.1.0"
+    entry: "writ.tui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+        Dep { name: "writ.opencode", caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "writ.tools", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "writ.session", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "writ.background", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "writ.subagent", caps: [.Clock] }
+        Dep { name: "writ.mcp", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "writ.codemode", caps: [.Clock, .Fs, .Process], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

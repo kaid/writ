@@ -1,0 +1,10 @@
+/// `writ.mcp`: minimal stdio MCP client plugin (tools/list + tools/call per call).
+Package {
+    name: "writ.mcp"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Fs, .Process, .Clock]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+    ]
+}

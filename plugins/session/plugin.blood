@@ -1,0 +1,39 @@
+/// Manifest of the JSONL session plugin. Mirrors `writ.plugin.json`.
+namespace writ.session
+
+pub const MANIFEST_JSON: str = r#"{
+  "id": "writ.session",
+  "name": "JSONL session store",
+  "version": "0.1.0",
+  "kind": "session",
+  "entry": "",
+  "description": "Persists conversation messages as JSONL under ~/.writ/sessions with --resume support.",
+  "provides": ["session.file"],
+  "requires": ["writ.core"],
+  "capabilities": ["env", "fs", "clock"],
+  "trusted": true
+}"#
+
+pub fn manifest() -> writ.core.Manifest {
+    try {
+        writ.core.Manifest.parse(MANIFEST_JSON)?
+    } catch {
+        std.json.Bad { .. } => fallback_manifest(),
+        writ.core.ManifestError { .. } => fallback_manifest(),
+    }
+}
+
+priv fn fallback_manifest() -> writ.core.Manifest {
+    writ.core.Manifest {
+        id: "writ.session",
+        name: "JSONL session store",
+        version: "0.1.0",
+        kind: "session",
+        entry: "",
+        description: "Persists conversation messages as JSONL under ~/.writ/sessions with --resume support.",
+        provides: ["session.file"],
+        needs_plugins: ["writ.core"],
+        capabilities: ["env", "fs", "clock"],
+        trusted: true,
+    }
+}

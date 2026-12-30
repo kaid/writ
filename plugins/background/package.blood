@@ -1,0 +1,10 @@
+/// `writ.background`: background job tools (bg_start, bg_status, bg_kill) as a Tools wrapper.
+Package {
+    name: "writ.background"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Fs, .Process, .Clock]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,117 @@
+/// Trusted-plugin manifests and the plugin host registry.
+///
+/// Every plugin is a Blood source project with a `writ.plugin.json` manifest of this shape.
+/// `core` itself is registered as `kind: "core"`; `trusted` must be `true` for now because writ
+/// only loads trusted plugins. Layers and services are linked at compile time via Blood's
+/// `provide`/`needs`, while the manifest records what a plugin provides and requires and lets
+/// the host refuse missing or duplicate plugins before a session starts.
+namespace writ.core
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct Manifest {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub kind: str = "plugin",
+    pub entry: str = "",
+    pub description: str = "",
+    pub provides: Vec<str> = [],
+    @std.Json(rename: "requires") pub needs_plugins: Vec<str> = [],
+    pub capabilities: Vec<str> = [],
+    pub trusted: bool = true,
+}
+
+@derive(std.Show, std.Eq)
+pub struct ManifestError {
+    pub message: str,
+}
+
+pub fn Manifest.validate(m: Manifest) -> () fails { ManifestError } {
+    if m.id.trim().len() == 0 {
+        fail ManifestError { message: "manifest id is empty" }
+    }
+    if m.name.trim().len() == 0 {
+        fail ManifestError { message: "manifest ${m.id} has an empty name" }
+    }
+    if m.version.trim().len() == 0 {
+        fail ManifestError { message: "manifest ${m.id} has an empty version" }
+    }
+    if !m.trusted {
+        fail ManifestError { message: "plugin ${m.id} is not trusted; writ currently loads only trusted plugins" }
+    }
+}
+
+/// Parses one `writ.plugin.json` document and validates it.
+pub fn Manifest.parse(json: str) -> Manifest fails { std.json.Bad, ManifestError } {
+    let m: Manifest = std.json.decode<Manifest>(json)?
+    m.validate()?
+    m
+}
+
+pub fn Manifest.encode(m: Manifest) -> str {
+    std.json.encode<Manifest>(m)
+}
+
+@derive(std.Show, std.Eq)
+pub struct LoadedPlugin {
+    pub manifest: Manifest,
+    pub source: str,
+}
+
+/// Runtime view of the plugins composed into this binary. Registration order is load order.
+pub struct PluginHost {
+    pub plugins: Vec<LoadedPlugin> = [],
+}
+
+pub fn PluginHost.register(mut h: PluginHost, manifest: Manifest, source: str) -> () fails { ManifestError } {
+    manifest.validate()?
+    if h.find(manifest.id) is .Some(_) {
+        fail ManifestError { message: "duplicate plugin id: ${manifest.id}" }
+    }
+    for required in manifest.needs_plugins {
+        if h.find(required) is .None {
+            fail ManifestError { message: "plugin ${manifest.id} requires ${required}, which is not loaded" }
+        }
+    }
+    h.plugins.push(LoadedPlugin {
+        manifest: manifest.clone(),
+        source: source.clone(),
+    })
+}
+
+pub fn PluginHost.find(h: PluginHost, id: str) -> Option<LoadedPlugin> {
+    for p in h.plugins {
+        if p.manifest.id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn PluginHost.ids(h: PluginHost) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in h.plugins {
+        out.push(p.manifest.id.clone())
+    }
+    out
+}
+
+pub fn PluginHost.len(h: PluginHost) -> u64 {
+    h.plugins.len()
+}
+
+/// The core plugin's own manifest. Mirrors `core/writ.plugin.json`.
+pub fn core_manifest() -> Manifest {
+    Manifest {
+        id: "writ.core",
+        name: "writ core",
+        version: "0.1.0",
+        kind: "core",
+        entry: "",
+        description: "Core seams and minimal defaults for writ: model, tools, prompt, session and agent loop.",
+        provides: ["core", "model.echo", "tools.empty", "prompt.minimal", "session.memory", "loop.default", "jobs.empty"],
+        needs_plugins: [],
+        capabilities: [],
+        trusted: true,
+    }
+}

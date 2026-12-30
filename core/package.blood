@@ -1,0 +1,7 @@
+/// `writ.core`: the replaceable seams (model, tools, prompt, session, agent loop),
+/// their minimal defaults, and the trusted-plugin manifest/host contract.
+Package {
+    name: "writ.core"
+    version: "0.1.0"
+    caps: [.Clock]
+}

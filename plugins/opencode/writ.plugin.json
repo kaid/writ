@@ -1,0 +1,12 @@
+{
+  "id": "writ.opencode",
+  "name": "OpenCode model provider",
+  "version": "0.1.0",
+  "kind": "model",
+  "entry": "",
+  "description": "OpenAI-compatible model layer for OpenCode Go/Zen using pi/opencode-console credentials.",
+  "provides": ["model.opencode"],
+  "requires": ["writ.core"],
+  "capabilities": ["env", "fs", "net"],
+  "trusted": true
+}

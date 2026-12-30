@@ -1,0 +1,12 @@
+/// `writ.opencode`: an OpenAI-compatible model provider layer for OpenCode Go/Zen, using the
+/// same credentials pi and opencode-console use (OPENCODE_API_KEY, pi auth.json, or the
+/// opencode-console OAuth credential).
+Package {
+    name: "writ.opencode"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

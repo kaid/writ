@@ -1,0 +1,165 @@
+namespace writ.tools
+
+test "builtin specs expose the four oppi-style tools with JSON schemas" {
+    let specs = builtin_specs()
+    assert specs.len() == 4u64
+    assert specs[0].name == "bash"
+    assert specs[1].name == "read"
+    assert specs[2].name == "edit"
+    assert specs[3].name == "write"
+    assert specs[0].parameters.contains("\"command\"")
+    assert specs[2].parameters.contains("\"edits\"")
+}
+
+test "write, read and edit work against a memfs working directory" {
+    let cwd = "/work"
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools(cwd) } {
+        std.sys.Fs.make_dir_all("/work")?
+        let write = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "write", arguments: r#"{"path":"a.txt","content":"one\ntwo\nthree\n"}"# })
+        assert !write.is_error
+        assert write.content.contains("Wrote a.txt")
+
+        let read = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "read", arguments: r#"{"path":"a.txt","offset":2,"limit":1}"# })
+        assert !read.is_error
+        assert read.content.contains("lines 2-2 of 3")
+        assert read.content.contains("two")
+        assert !read.content.contains("one")
+
+        let edit = writ.core.Tools.call(writ.core.ToolCall { id: "3", name: "edit", arguments: r#"{"path":"a.txt","edits":[{"oldText":"two","newText":"TWO"}]}"# })
+        assert !edit.is_error
+        assert edit.content.contains("Edited a.txt (1 replacement)")
+        assert edit.content.contains("- two")
+        assert edit.content.contains("+ TWO")
+        let after = std.sys.Fs.read_text("/work/a.txt")?
+        assert after == "one\nTWO\nthree\n"
+    }
+}
+
+test "edit rejects a missing or ambiguous match and unknown tools" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/work") } {
+        std.sys.Fs.make_dir_all("/work")?
+        let _ = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "write", arguments: r#"{"path":"b.txt","content":"x x"}"# })
+        let missing = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "edit", arguments: r#"{"path":"b.txt","edits":[{"oldText":"zzz","newText":"y"}]}"# })
+        assert missing.is_error && missing.content.contains("not found")
+        let ambiguous = writ.core.Tools.call(writ.core.ToolCall { id: "3", name: "edit", arguments: r#"{"path":"b.txt","edits":[{"oldText":"x","newText":"y"}]}"# })
+        assert ambiguous.is_error && ambiguous.content.contains("more than once")
+        let unknown = writ.core.Tools.call(writ.core.ToolCall { id: "4", name: "nope", arguments: "{}" })
+        assert unknown.is_error && unknown.content.contains("unknown tool")
+        let bad_json = writ.core.Tools.call(writ.core.ToolCall { id: "5", name: "read", arguments: "{" })
+        assert bad_json.is_error && bad_json.content.contains("invalid arguments")
+    }
+}
+
+test "bash runs in the working directory and reports exit codes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
+        let ok = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "bash", arguments: r#"{"command":"printf hello"}"# })
+        assert !ok.is_error
+        assert ok.content == "hello"
+        let failed = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "bash", arguments: r#"{"command":"echo oops; exit 3"}"# })
+        assert failed.is_error
+        assert failed.content.contains("oops")
+        assert failed.content.contains("[exit code 3]")
+        let alias = writ.core.Tools.call(writ.core.ToolCall { id: "3", name: "bash", arguments: r#"{"cmd":"printf alias-ok"}"# })
+        assert !alias.is_error
+        assert alias.content == "alias-ok"
+    }
+}
+
+test "clip_output keeps head and tail with a marker" {
+    let long: str = "a".repeat(200u64).clone()
+    let clipped = clip_output(long, 60u64)
+    assert clipped.contains("bytes omitted")
+    assert clipped.len() < 120u64
+    assert clip_output("short", 60u64) == "short"
+}
+
+test "bash saves full long output to a file and includes grep/sed hints" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
+        let run = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "bash", arguments: r#"{"command":"seq 1 4000"}"# })
+        assert !run.is_error
+        assert run.content.contains("chars omitted")
+        assert run.content.contains("Full output saved: /tmp/writ-output/bash-")
+        assert run.content.contains("grep -n PATTERN")
+        assert run.content.contains("sed -n 'START,ENDp'")
+        let entries = std.sys.Fs.list("/tmp/writ-output")?
+        let saved_name = ""
+        for e in entries {
+            if e.name.starts_with("bash-") { saved_name = e.name.clone() }
+        }
+        assert saved_name.len() > 0u64
+        let full = std.sys.Fs.read_text(std.path.join("/tmp/writ-output", saved_name))?
+        assert full.len() > 12_000u64
+        assert full.contains("1\n2\n3\n")
+    }
+}
+
+test "clip_output_saved names the saved file only when available" {
+    let long: str = "a".repeat(200u64).clone()
+    let with_file = clip_output_saved(long, 60u64, Option.Some("/tmp/full.log"))
+    assert with_file.contains("Full output saved: /tmp/full.log")
+    assert with_file.contains("grep -n PATTERN /tmp/full.log")
+    let without = clip_output_saved(long, 60u64, Option.None)
+    assert without.contains("chars omitted")
+    assert !without.contains("Full output saved")
+}
+
+test "tools accept common argument aliases and report missing required args" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/work") } {
+        std.sys.Fs.make_dir_all("/work")?
+        let write = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "write", arguments: r#"{"file_path":"a.txt","contents":"hi\nthere\n"}"# })
+        assert !write.is_error
+        assert write.content.contains("Wrote a.txt")
+        let read = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "read", arguments: r#"{"filePath":"a.txt","limit":1}"# })
+        assert !read.is_error
+        assert read.content.contains("hi")
+        let edit = writ.core.Tools.call(writ.core.ToolCall { id: "3", name: "edit", arguments: r#"{"file_path":"a.txt","old_string":"there","new_string":"there!"}"# })
+        assert !edit.is_error
+        assert edit.content.contains("Edited a.txt (1 replacement)")
+        assert std.sys.Fs.read_text("/work/a.txt")? == "hi\nthere!\n"
+        let missing_bash = writ.core.Tools.call(writ.core.ToolCall { id: "5", name: "bash", arguments: "{\"timeout\":1}" })
+        assert missing_bash.is_error
+        assert missing_bash.content.contains("missing required argument \"command\"")
+        assert missing_bash.content.contains("command (string, required)")
+        let missing_read = writ.core.Tools.call(writ.core.ToolCall { id: "6", name: "read", arguments: "{}" })
+        assert missing_read.is_error
+        assert missing_read.content.contains("missing required argument \"path\"")
+        let missing_write = writ.core.Tools.call(writ.core.ToolCall { id: "7", name: "write", arguments: r#"{"path":"x.txt"}"# })
+        assert missing_write.is_error
+        assert missing_write.content.contains("missing required argument \"content\"")
+        let missing_edit = writ.core.Tools.call(writ.core.ToolCall { id: "8", name: "edit", arguments: "{}" })
+        assert missing_edit.is_error
+        assert missing_edit.content.contains("missing required argument \"path\"")
+    }
+}
+
+test "bash background jobs survive a timeout and normal call return" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
+        let timed = writ.core.Tools.call(writ.core.ToolCall {
+            id: "1",
+            name: "bash",
+            arguments: r#"{"command":"rm -f /tmp/writ-bg-survive; nohup sh -c 'sleep 0.8; echo alive > /tmp/writ-bg-survive' >/dev/null 2>&1 & sleep 10","timeout":1}"#,
+        })
+        assert timed.is_error
+        assert timed.content.contains("timed out after 1s")
+        let waited = writ.core.Tools.call(writ.core.ToolCall {
+            id: "2",
+            name: "bash",
+            arguments: r#"{"command":"for i in 1 2 3 4 5 6 7 8 9 10; do [ -f /tmp/writ-bg-survive ] && break; sleep 0.2; done; cat /tmp/writ-bg-survive 2>/dev/null || true"}"#,
+        })
+        assert waited.content.contains("alive")
+
+        let quick = writ.core.Tools.call(writ.core.ToolCall {
+            id: "3",
+            name: "bash",
+            arguments: r#"{"command":"rm -f /tmp/writ-bg-now; nohup sh -c 'sleep 0.5; echo done > /tmp/writ-bg-now' >/dev/null 2>&1 & echo started"}"#,
+        })
+        assert !quick.is_error
+        assert quick.content.contains("started")
+        let checked = writ.core.Tools.call(writ.core.ToolCall {
+            id: "4",
+            name: "bash",
+            arguments: r#"{"command":"for i in 1 2 3 4 5 6 7 8 9 10; do [ -f /tmp/writ-bg-now ] && break; sleep 0.2; done; cat /tmp/writ-bg-now 2>/dev/null || true"}"#,
+        })
+        assert checked.content.contains("done")
+    }
+}

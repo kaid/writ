@@ -1,0 +1,378 @@
+namespace writ.opencode
+
+test "env credentials and model settings load into the provider config" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "env-key")
+        std.sys.Env.Test.set("OPENCODE_ORG_ID", "env-org")
+        std.sys.Env.Test.set("WRIT_MODEL", "deepseek-v4.1-flash")
+        std.sys.Env.Test.set("WRIT_EFFORT", "low")
+        let cfg = load_config()
+        assert cfg.api_key == "env-key"
+        assert cfg.org_id == "env-org"
+        assert cfg.model == "deepseek-v4.1-flash"
+        assert cfg.effort == "low"
+        assert cfg.base_url == DEFAULT_BASE_URL
+        assert has_credential()
+    }
+}
+
+test "pi auth.json is read when no environment key is set" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.pi/agent")?
+        std.sys.Fs.write("/home/tester/.pi/agent/auth.json", std.bytes.of_str(r#"{"opencode-go":{"type":"api_key","key":"pi-key","orgID":"pi-org"}}"#))?
+        let cfg = load_config()
+        assert cfg.api_key == "pi-key"
+        assert cfg.org_id == "pi-org"
+        assert has_credential()
+    }
+}
+
+test "opencode-console oauth credential is the fallback" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.local/share/opencode-console")?
+        std.sys.Fs.write("/home/tester/.local/share/opencode-console/credential.json", std.bytes.of_str(r#"{"type":"oauth","access":"console-access","refresh":"r","orgID":"console-org"}"#))?
+        let cfg = load_config()
+        assert cfg.api_key == "console-access"
+        assert cfg.org_id == "console-org"
+        assert has_credential()
+    }
+}
+
+test "no credentials leaves the provider unavailable" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let cfg = load_config()
+        assert cfg.api_key == ""
+        assert !has_credential()
+    }
+}
+
+test "opencode default effort is high" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert DEFAULT_EFFORT == "high"
+        let cfg = load_config()
+        assert cfg.effort == "high"
+        assert cfg.max_tokens == 16384u64
+    }
+}
+
+test "opencode model sends system, messages, tools and parses a text reply" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        org_id: "test-org",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"hi there"},"finish_reason":"stop"}]}"#)
+        let reply = writ.core.Model.complete(writ.core.ModelRequest {
+            system: "You are writ.",
+            messages: [writ.core.Message { role: .User, content: "hello" }],
+            tools: [writ.core.ToolSpec { name: "echo", description: "Echo text back", parameters: r#"{"type":"object","properties":{"text":{"type":"string"}}}"# }],
+        })?
+        assert reply.text == "hi there"
+        assert reply.tool_calls.len() == 0u64
+        assert reply.effort == "low"
+        assert reply.finish_reason == "stop"
+
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1u64
+        assert seen[0].url == "https://opencode.test/inference/go/openai/v1/chat/completions"
+        assert seen[0].headers.get("Authorization") == Option<str>.Some("Bearer test-key")
+        assert seen[0].headers.get("x-opencode-org-id") == Option<str>.Some("test-org")
+        assert seen[0].headers.get("x-opencode-session") == Option<str>.Some("sess-1")
+        let body = request_body_text(seen[0])
+        assert body.contains("\"model\":\"iceman-contributor-free\"")
+        assert body.contains("\"reasoning_effort\":\"low\"")
+        assert body.contains("\"max_tokens\":16384")
+        assert body.contains("\"role\":\"system\"")
+        assert body.contains("\"content\":\"You are writ.\"")
+        assert body.contains("\"role\":\"user\"")
+        assert body.contains("\"name\":\"echo\"")
+        assert body.contains("\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}")
+    }
+}
+
+test "opencode replays assistant reasoning_content without adding it elsewhere" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "high",
+    }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#)
+        let reply = writ.core.Model.complete(writ.core.ModelRequest {
+            system: "s",
+            messages: [
+                writ.core.Message { role: .User, content: "q" },
+                writ.core.Message {
+                    role: .Assistant,
+                    content: "",
+                    reasoning: "because",
+                    tool_calls: [writ.core.ToolCall { id: "c1", name: "echo", arguments: "{}" }],
+                },
+                writ.core.Message { role: .Tool, content: "result", tool_call_id: "c1", name: "echo" },
+            ],
+            tools: [],
+        })?
+        assert reply.text == "ok"
+        let seen = http.ClientStubCtrl.requests()
+        let body = request_body_text(seen[0])
+        assert body.contains("\"reasoning_content\":\"because\"")
+        assert body.contains("\"tool_call_id\":\"c1\"")
+    }
+}
+
+test "opencode model maps tool calls from a null-content response" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"echo","arguments":"{\"text\":\"hi\"}"}}]},"finish_reason":"tool_calls"}]}"#)
+        let reply = writ.core.Model.complete(writ.core.ModelRequest {
+            system: "sys",
+            messages: [writ.core.Message { role: .User, content: "call echo" }],
+            tools: [writ.core.ToolSpec { name: "echo", description: "Echo" }],
+        })?
+        assert reply.text == ""
+        assert reply.tool_calls.len() == 1u64
+        assert reply.tool_calls[0].id == "c1"
+        assert reply.tool_calls[0].name == "echo"
+        assert reply.tool_calls[0].arguments == "{\"text\":\"hi\"}"
+    }
+}
+
+test "opencode model reports an HTTP error with status and body" {
+    let cfg = OpenCodeConfig {
+        api_key: "bad-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 401u16, r#"{"error":{"message":"bad credential"}}"#)
+        let failed: bool = try {
+            let _ = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
+            false
+        } catch {
+            writ.core.ModelError { message, kind, retryable, .. } => message.contains("HTTP 401")
+                && message.contains("bad credential") && (kind is .Auth) && !retryable,
+        }
+        assert failed
+    }
+}
+
+test "opencode stream reports the HTTP error body (403 insufficient balance)" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 403u16, r#"{"error":{"message":"forbidden: insufficient balance"}}"#)
+        let failed: bool = try {
+            let _ = writ.core.Model.stream(
+                writ.core.ModelRequest { system: "s", messages: [], tools: [] },
+                { _ev => () },
+                { => false },
+            )?
+            false
+        } catch {
+            writ.core.ModelError { message, kind, retryable, .. } => message.contains("HTTP 403")
+                && message.contains("insufficient balance") && (kind is .Quota) && !retryable,
+        }
+        assert failed
+    }
+}
+
+test "opencode classifies HTTP 429 rate limits as retryable" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 429u16, r#"{"error":{"message":"too many requests"}}"#)
+        let failed: bool = try {
+            let _ = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
+            false
+        } catch {
+            writ.core.ModelError { kind, retryable, .. } => (kind is .RateLimit) && retryable,
+        }
+        assert failed
+    }
+}
+
+test "opencode model reports an API error payload" {
+    let cfg = OpenCodeConfig { api_key: "test-key", base_url: "https://opencode.test/inference/go/openai/v1" }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"error":{"message":"region blocked"}}"#)
+        let failed: bool = try {
+            let _ = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [], tools: [] })?
+            false
+        } catch {
+            writ.core.ModelError { message, .. } => message.contains("OpenCode error: region blocked"),
+        }
+        assert failed
+    }
+}
+
+priv fn request_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Json { data } => data.clone(),
+        http.ClientBody.Text { data } => data.clone(),
+        _ => "",
+    }
+}
+
+test "opencode stream parses SSE text deltas and tool calls across chunks" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    let stub_cfg = http.ClientStubConfig.empty().with_chunk_size(7u64)
+    provide { http.Client.Stub(stub_cfg), OpenCodeModel(move cfg) } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, sse)
+        let deltas: Vec<str> = []
+        let reply = writ.core.Model.stream(
+            writ.core.ModelRequest {
+                system: "sys",
+                messages: [writ.core.Message { role: .User, content: "stream" }],
+                tools: [],
+            },
+            { ev => match ev {
+                .Text { delta } => deltas.push(delta.clone()),
+                .Reasoning { .. } => (),
+            } },
+            { => false },
+        )?
+        assert deltas.len() == 2u64
+        assert deltas[0] == "hel"
+        assert deltas[1] == "lo"
+        assert reply.text == "hello"
+        assert reply.tool_calls.len() == 1u64
+        assert reply.tool_calls[0].id == "c1"
+        assert reply.tool_calls[0].name == "echo"
+        assert reply.tool_calls[0].arguments == "{\"text\":\"hi\"}"
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1u64
+        assert request_body_text(seen[0]).contains("\"stream\":true")
+    }
+}
+
+test "opencode stream honours a pre-cancelled request without calling the network" {
+    let cfg = OpenCodeConfig { api_key: "test-key", base_url: "https://opencode.test/inference/go/openai/v1" }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        let refused: bool = try {
+            let _ = writ.core.Model.stream(
+                writ.core.ModelRequest { system: "s", messages: [], tools: [] },
+                { _ev => () },
+                { => true },
+            )?
+            false
+        } catch {
+            writ.core.ModelError { message, .. } => message == "cancelled",
+        }
+        assert refused
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "config file supplies defaults and environment variables override it" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Env.Test.set("OPENCODE_API_KEY", "key")
+        std.sys.Fs.make_dir_all("/home/t/.writ")?
+        std.sys.Fs.write("/home/t/.writ/config.json", std.bytes.of_str(r#"{"model":"deepseek-v4.1-flash","effort":"high","base_url":"https://cfg.test/v1","session_id":"cfg-sess"}"#))?
+        let cfg = load_config()
+        assert cfg.model == "deepseek-v4.1-flash"
+        assert cfg.effort == "high"
+        assert cfg.base_url == "https://cfg.test/v1"
+        assert cfg.session_id == "cfg-sess"
+        assert cfg.api_key == "key"
+        std.sys.Env.Test.set("WRIT_MODEL", "iceman-contributor-free")
+        let cfg2 = load_config()
+        assert cfg2.model == "iceman-contributor-free"
+        assert cfg2.effort == "high"
+    }
+}
+
+test "model switch changes the active model and rejects invalid effort" {
+    let cfg = OpenCodeConfig {
+        api_key: "key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        assert writ.core.ModelSwitch.current() == "iceman-contributor-free · low"
+        assert writ.core.ModelSwitch.select("deepseek-v4.1-flash high")
+        assert writ.core.ModelSwitch.current() == "deepseek-v4.1-flash · high"
+        assert !writ.core.ModelSwitch.select("foo extreme")
+        assert writ.core.ModelSwitch.current() == "deepseek-v4.1-flash · high"
+        assert writ.core.ModelSwitch.select("iceman-contributor-free")
+        assert writ.core.ModelSwitch.current() == "iceman-contributor-free · high"
+    }
+}
+
+test "opencode exposes reasoning content in complete and stream" {
+    let cfg = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    provide { http.Client.Stub(.empty()), OpenCodeModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"ok","reasoning_content":"because"}}]}"#)
+        let reply = writ.core.Model.complete(writ.core.ModelRequest { system: "s", messages: [writ.core.Message { role: .User, content: "q" }], tools: [] })?
+        assert reply.text == "ok"
+        assert reply.reasoning == "because"
+    }
+    let cfg2 = OpenCodeConfig {
+        api_key: "test-key",
+        base_url: "https://opencode.test/inference/go/openai/v1",
+        model: "iceman-contributor-free",
+        effort: "low",
+        session_id: "sess-1",
+    }
+    let stub_cfg = http.ClientStubConfig.empty().with_chunk_size(5u64)
+    provide { http.Client.Stub(stub_cfg), OpenCodeModel(move cfg2) } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hard\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, sse)
+        let reasoning: Vec<str> = []
+        let texts: Vec<str> = []
+        let reply = writ.core.Model.stream(
+            writ.core.ModelRequest { system: "s", messages: [writ.core.Message { role: .User, content: "q" }], tools: [] },
+            { ev => match ev {
+                .Text { delta } => texts.push(delta.clone()),
+                .Reasoning { delta } => reasoning.push(delta.clone()),
+            } },
+            { => false },
+        )?
+        assert reply.text == "ok"
+        assert reply.reasoning == "think hard"
+        assert reasoning.len() == 2u64
+        assert reasoning[0] == "think "
+        assert reasoning[1] == "hard"
+        assert texts == ["ok"]
+    }
+}

@@ -1,0 +1,475 @@
+/// Minimal oppi/pi-style tools: bash (fresh shell, default 300s timeout), read (offset/limit),
+/// edit (exact replacements) and write. Every path resolves against `cwd` captured by the layer.
+namespace writ.tools
+
+pub const DEFAULT_BASH_TIMEOUT_S: u64 = 300u64
+pub const MAX_BASH_TIMEOUT_S: u64 = 86_400u64
+pub const DEFAULT_READ_LIMIT: u64 = 2_000u64
+pub const MAX_OUTPUT_CHARS: u64 = 12_000u64
+/// Complete long bash outputs are persisted here (OPPI-style) before the head/tail clip.
+pub const OUTPUT_DIR: str = "/tmp/writ-output"
+
+@derive(std.Json)
+struct BashArgs {
+    pub command: Option<str> = .None,
+    pub cmd: Option<str> = .None,
+    pub timeout: Option<u64> = .None,
+    @std.Json(rename: "timeoutSeconds") pub timeout_seconds: Option<u64> = .None,
+    @std.Json(rename: "timeout_seconds") pub timeout_seconds_snake: Option<u64> = .None,
+}
+
+@derive(std.Json)
+struct ReadArgs {
+    pub path: Option<str> = .None,
+    @std.Json(rename: "file_path") pub file_path: Option<str> = .None,
+    @std.Json(rename: "filePath") pub file_path_camel: Option<str> = .None,
+    pub filename: Option<str> = .None,
+    pub file: Option<str> = .None,
+    @std.Json(rename: "absolute_path") pub absolute_path: Option<str> = .None,
+    pub offset: Option<u64> = .None,
+    pub limit: Option<u64> = .None,
+}
+
+@derive(std.Json)
+struct WriteArgs {
+    pub path: Option<str> = .None,
+    @std.Json(rename: "file_path") pub file_path: Option<str> = .None,
+    @std.Json(rename: "filePath") pub file_path_camel: Option<str> = .None,
+    pub filename: Option<str> = .None,
+    pub file: Option<str> = .None,
+    @std.Json(rename: "absolute_path") pub absolute_path: Option<str> = .None,
+    pub content: Option<str> = .None,
+    pub contents: Option<str> = .None,
+    pub text: Option<str> = .None,
+    pub data: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct EditSpec {
+    @std.Json(rename: "oldText") pub old_text: Option<str> = .None,
+    @std.Json(rename: "newText") pub new_text: Option<str> = .None,
+    @std.Json(rename: "old_string") pub old_string: Option<str> = .None,
+    @std.Json(rename: "new_string") pub new_string: Option<str> = .None,
+    @std.Json(rename: "old_str") pub old_str: Option<str> = .None,
+    @std.Json(rename: "new_str") pub new_str: Option<str> = .None,
+    pub old: Option<str> = .None,
+    pub new: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct EditArgs {
+    pub path: Option<str> = .None,
+    @std.Json(rename: "file_path") pub file_path: Option<str> = .None,
+    @std.Json(rename: "filePath") pub file_path_camel: Option<str> = .None,
+    pub filename: Option<str> = .None,
+    pub file: Option<str> = .None,
+    @std.Json(rename: "absolute_path") pub absolute_path: Option<str> = .None,
+    pub edits: Vec<EditSpec> = [],
+    @std.Json(rename: "oldText") pub old_text: Option<str> = .None,
+    @std.Json(rename: "newText") pub new_text: Option<str> = .None,
+    @std.Json(rename: "old_string") pub old_string: Option<str> = .None,
+    @std.Json(rename: "new_string") pub new_string: Option<str> = .None,
+}
+
+priv fn pick_str(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a is .Some(v) {
+        if v.len() > 0u64 { return .Some(v.clone()) }
+    }
+    if b is .Some(v) { return .Some(v.clone()) }
+    Option.None
+}
+
+priv fn pick_path(path: Option<str>, file_path: Option<str>, file_path_camel: Option<str>, filename: Option<str>, file: Option<str>, absolute_path: Option<str>) -> Option<str> {
+    let p: Option<str> = pick_str(path, file_path)
+    let p: Option<str> = pick_str(p, file_path_camel)
+    let p: Option<str> = pick_str(p, filename)
+    let p: Option<str> = pick_str(p, file)
+    pick_str(p, absolute_path)
+}
+
+priv fn missing_arg(tool: str, name: str, expected: str) -> str {
+    "${tool}: missing required argument \"${name}\". ${tool} takes: ${expected}."
+}
+
+priv fn spec_for_edit(spec: EditSpec) -> (Option<str>, Option<str>) {
+    let old: Option<str> = pick_str(spec.old_text, spec.old_string)
+    let old: Option<str> = pick_str(old, spec.old_str)
+    let old: Option<str> = pick_str(old, spec.old)
+    let new: Option<str> = pick_str(spec.new_text, spec.new_string)
+    let new: Option<str> = pick_str(new, spec.new_str)
+    (old, pick_str(new, spec.new))
+}
+
+pub fn builtin_specs() -> Vec<writ.core.ToolSpec> {
+    [
+        writ.core.ToolSpec {
+            name: "bash",
+            description: "Run a bash command in a fresh shell; default timeout 300s; output keeps its start and end.",
+            prompt: "Start servers/long jobs with nohup CMD > /tmp/NAME.log 2>&1 &.",
+            parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command to run"},"timeout":{"type":"number","description":"Seconds before the command is stopped (default 300)"}},"required":["command"]}"#,
+        },
+        writ.core.ToolSpec {
+            name: "read",
+            description: "Read a text file; offset (1-based) and limit select lines.",
+            parameters: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number","description":"First line, 1-based"},"limit":{"type":"number","description":"Number of lines"}},"required":["path"]}"#,
+        },
+        writ.core.ToolSpec {
+            name: "edit",
+            description: "Edit one file by exact text replacement; each oldText must match once.",
+            parameters: r#"{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["path","edits"]}"#,
+        },
+        writ.core.ToolSpec {
+            name: "write",
+            description: "Create or overwrite a file.",
+            parameters: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#,
+        },
+    ]
+}
+
+pub layer BuiltinTools(move cwd: str): writ.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        builtin_specs()
+    }
+
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        if call.name == "bash" { return run_bash(cwd, call) }
+        if call.name == "read" { return run_read(cwd, call) }
+        if call.name == "write" { return run_write(cwd, call) }
+        if call.name == "edit" { return run_edit(cwd, call) }
+        err_result(call, "unknown tool: ${call.name}")
+    }
+}
+
+priv fn ok_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
+    writ.core.ToolResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: text.clone(),
+        is_error: false,
+    }
+}
+
+priv fn err_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
+    writ.core.ToolResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: text.clone(),
+        is_error: true,
+    }
+}
+
+priv fn resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
+}
+
+pub fn clip_output(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let head: u64 = limit / 3u64
+    let tail: u64 = limit - head
+    let head_end: u64 = text.floor_char_boundary(head)
+    let tail_start: u64 = text.floor_char_boundary(text.len() - tail)
+    let omitted: u64 = if tail_start > head_end { tail_start - head_end } else { 0u64 }
+    "${text[0..head_end]}\n[... ${omitted} bytes omitted ...]\n${text[tail_start..text.len()]}"
+}
+
+/// OPPI-style clip: 1/3 head + 2/3 tail with a marker naming the saved full-output file and
+/// grep/sed hints, so lost middle output stays inspectable without re-running the command.
+pub fn clip_output_saved(text: str, limit: u64, full_path: Option<str>) -> str {
+    if text.len() <= limit { return text.clone() }
+    let head: u64 = limit / 3u64
+    let tail: u64 = limit - head
+    let head_end: u64 = text.floor_char_boundary(head)
+    let tail_start: u64 = text.floor_char_boundary(text.len() - tail)
+    let omitted: u64 = if tail_start > head_end { tail_start - head_end } else { 0u64 }
+    let where: str = match full_path {
+        .Some(path) => " Full output saved: ${path}. Search it with grep -n PATTERN ${path}, or print a range with sed -n 'START,ENDp' ${path}.",
+        .None => "",
+    }
+    "${text[0..head_end]}\n[... ${omitted} chars omitted.${where} ...]\n${text[tail_start..text.len()]}"
+}
+
+priv fn save_full_output(text: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(OUTPUT_DIR)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return Option.None }
+    let path: str = "${OUTPUT_DIR}/bash-${std.sys.Clock.now()}.log"
+    let written: bool = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if written { Option.Some(path) } else { Option.None }
+}
+
+priv fn run_bash(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let args: BashArgs = try {
+        std.json.decode<BashArgs>(_arguments(call))?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "bash: invalid arguments; expected {\"command\": string, \"timeout\"?: seconds}"),
+    }
+    let command: str = match pick_str(args.command, args.cmd) {
+        .Some(v) => v,
+        .None => return err_result(call, missing_arg("bash", "command", "command (string, required), timeout (number, optional)")),
+    }
+    if command.trim().len() == 0u64 {
+        return err_result(call, missing_arg("bash", "command", "command (string, required), timeout (number, optional)"))
+    }
+    let timeout_opt: Option<u64> = args.timeout
+    let timeout_opt: Option<u64> = if timeout_opt is .Some(_) { timeout_opt } else if args.timeout_seconds is .Some(_) { args.timeout_seconds } else { args.timeout_seconds_snake }
+    let requested: u64 = timeout_opt ?? DEFAULT_BASH_TIMEOUT_S
+    let timeout_s: u64 = if requested == 0u64 { DEFAULT_BASH_TIMEOUT_S } else if requested > MAX_BASH_TIMEOUT_S { MAX_BASH_TIMEOUT_S } else { requested }
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(OUTPUT_DIR)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made { return err_result(call, "bash: cannot create output directory ${OUTPUT_DIR}") }
+    // All bash output (foreground + background) goes to a file rather than a pipe. The wrapper
+    // runs in its own process but not its own process group (own_group=false), so on timeout
+    // abort() kills only the foreground shell and background jobs started with `&`/nohup survive.
+    let capture_path: str = "${OUTPUT_DIR}/.bash-run-${std.sys.Clock.now()}.log"
+    let wrapper: str = "exec > \"$$1\" 2>&1; eval \"$$2\""
+    let cmd: std.sys.Command = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, wrapper)
+    std.sys.arg(mut cmd, "writ-bash")
+    std.sys.arg(mut cmd, capture_path)
+    std.sys.arg(mut cmd, command)
+    std.sys.in_dir(mut cmd, cwd)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "bash: could not run command (${kind})"),
+    }
+    let timeout_ns: u64 = timeout_s * 1_000_000_000u64
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    let exit_opt: Option<std.sys.Exit> = .None
+    let timed_out = false
+    let wait_failed: Option<str> = .None
+    while exit_opt is .None && !timed_out && wait_failed is .None {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            timed_out = true
+            break
+        }
+        let rem: u64 = deadline - now
+        let slice: u64 = if rem > 100_000_000u64 { 100_000_000u64 } else { rem }
+        try {
+            let got: Option<std.sys.Exit> = child.wait_within(slice)?
+            if got is .Some(e) { exit_opt = .Some(e) }
+        } catch {
+            std.sys.IoError { kind, .. } => { wait_failed = .Some("${kind}") },
+        }
+    }
+    child.abort()
+    if wait_failed is .Some(msg) {
+        return err_result(call, "bash: could not wait for command (${msg})")
+    }
+    let raw: str = try {
+        std.sys.Fs.read_text(capture_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "bash: cannot read output (${kind})"),
+        std.Malformed { .. } => return err_result(call, "bash: output is not valid UTF-8"),
+    }
+    let trimmed_out: str = raw.trim_end().clone()
+    let body: str = if trimmed_out.len() == 0u64 {
+        "(no output)"
+    } else if trimmed_out.len() <= MAX_OUTPUT_CHARS {
+        trimmed_out
+    } else {
+        let saved: Option<str> = save_full_output(trimmed_out)
+        clip_output_saved(trimmed_out, MAX_OUTPUT_CHARS, saved)
+    }
+    let notes: Vec<str> = []
+    let failed: bool = false
+    if timed_out {
+        notes.push("[timed out after ${timeout_s}s]")
+        failed = true
+    }
+    if exit_opt is .Some(ex) {
+        match ex {
+            .Code { code } => if code != 0u8 {
+                notes.push("[exit code ${code.to_u64()}]")
+                failed = true
+            },
+            .Signal { number } => {
+                notes.push("[killed by signal ${number.to_u64()}]")
+                failed = true
+            },
+            .Unknown => (),
+        }
+    }
+    let text: str = if notes.len() == 0u64 { body } else { "${body}\n${std.text.join(notes, " ")}" }
+    writ.core.ToolResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: text,
+        is_error: failed,
+    }
+}
+
+priv fn run_read(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult needs { std.sys.Fs } {
+    let args: ReadArgs = try {
+        std.json.decode<ReadArgs>(_arguments(call))?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "read: invalid arguments; expected {\"path\": string, \"offset\"?: line, \"limit\"?: lines}"),
+    }
+    let path_arg: str = match pick_path(args.path, args.file_path, args.file_path_camel, args.filename, args.file, args.absolute_path) {
+        .Some(v) => v,
+        .None => return err_result(call, missing_arg("read", "path", "path (string, required), offset (number, optional), limit (number, optional)")),
+    }
+    let path: str = resolve_path(cwd, path_arg)
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "read: cannot read ${path_arg} (${kind})"),
+        std.Malformed { .. } => return err_result(call, "read: ${path_arg} is not valid UTF-8 text"),
+    }
+    let lines: Vec<str> = text.lines()
+    let total: u64 = lines.len()
+    let start_line: u64 = args.offset ?? 1u64
+    let start: u64 = if start_line <= 1u64 { 0u64 } else { start_line - 1u64 }
+    let limit: u64 = args.limit ?? DEFAULT_READ_LIMIT
+    let end: u64 = std.num.min<u64>(total, start + limit)
+    let out: Vec<str> = []
+    for i in start..end {
+        out.push(lines[i].clone())
+    }
+    let body: str = if out.len() == 0u64 {
+        "(no lines in range)"
+    } else {
+        let joined: str = std.text.join(out, "\n")
+        clip_output(joined, MAX_OUTPUT_CHARS)
+    }
+    ok_result(call, "${path_arg}: lines ${std.num.min<u64>(start + 1u64, total)}-${end} of ${total}\n${body}")
+}
+
+priv fn run_write(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult needs { std.sys.Fs } {
+    let args: WriteArgs = try {
+        std.json.decode<WriteArgs>(_arguments(call))?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "write: invalid arguments; expected {\"path\": string, \"content\": string}"),
+    }
+    let path_arg: str = match pick_path(args.path, args.file_path, args.file_path_camel, args.filename, args.file, args.absolute_path) {
+        .Some(v) => v,
+        .None => return err_result(call, missing_arg("write", "path", "path (string, required), content (string, required)")),
+    }
+    let content_opt: Option<str> = args.content
+    let content_opt: Option<str> = if content_opt is .Some(_) { content_opt } else if args.contents is .Some(_) { args.contents } else if args.text is .Some(_) { args.text } else { args.data }
+    let content: str = match content_opt {
+        .Some(v) => v,
+        .None => return err_result(call, missing_arg("write", "content", "path (string, required), content (string, required)")),
+    }
+    let path: str = resolve_path(cwd, path_arg)
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "write: cannot write ${path_arg} (${kind})"),
+    }
+    ok_result(call, "Wrote ${path_arg} (${content.len()} bytes)")
+}
+
+priv fn run_edit(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult needs { std.sys.Fs } {
+    let args: EditArgs = try {
+        std.json.decode<EditArgs>(_arguments(call))?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "edit: invalid arguments; expected {\"path\": string, \"edits\": [{oldText, newText}]}"),
+    }
+    let path_arg: str = match pick_path(args.path, args.file_path, args.file_path_camel, args.filename, args.file, args.absolute_path) {
+        .Some(v) => v,
+        .None => return err_result(call, missing_arg("edit", "path", "path (string, required), edits (list of {oldText, newText})")),
+    }
+    let specs: Vec<(Option<str>, Option<str>)> = []
+    for raw in args.edits {
+        specs.push(spec_for_edit(raw))
+    }
+    if specs.len() == 0u64 {
+        let top_old: Option<str> = pick_str(args.old_text, args.old_string)
+        let top_new: Option<str> = pick_str(args.new_text, args.new_string)
+        if top_old is .Some(_) && top_new is .Some(_) {
+            specs.push((top_old, top_new))
+        }
+    }
+    if specs.len() == 0u64 {
+        return err_result(call, "edit: edits is empty; expected edits: [{oldText, newText}]")
+    }
+    let path: str = resolve_path(cwd, path_arg)
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "edit: cannot read ${path_arg} (${kind})"),
+        std.Malformed { .. } => return err_result(call, "edit: ${path_arg} is not valid UTF-8 text"),
+    }
+    let current: str = text
+    let diff: str = ""
+    let applied = 0u64
+    for spec in specs {
+        let (old_opt, new_opt) = spec
+        let old_text: str = match old_opt {
+            .Some(v) => v,
+            .None => return err_result(call, "edit: oldText is missing"),
+        }
+        let new_text: str = match new_opt {
+            .Some(v) => v,
+            .None => return err_result(call, "edit: newText is missing"),
+        }
+        if old_text.len() == 0u64 {
+            return err_result(call, "edit: oldText must not be empty")
+        }
+        let first: u64 = try {
+            current.find(old_text)?
+        } catch {
+            std.NotFound { .. } => return err_result(call, "edit: oldText not found in ${path_arg}"),
+        }
+        let after: str = current[first + old_text.len()..current.len()].clone()
+        let duplicated: bool = try {
+            let _ = after.find(old_text)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        if duplicated {
+            return err_result(call, "edit: oldText matched more than once in ${path_arg}; make it unique")
+        }
+        let before_text: str = current[0..first].clone()
+        current = "${before_text}${new_text}${after}"
+        push_diff_lines(mut diff, "- ", old_text)
+        push_diff_lines(mut diff, "+ ", new_text)
+        applied += 1u64
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(current)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err_result(call, "edit: cannot write ${path_arg} (${kind})"),
+    }
+    let summary: str = "Edited ${path_arg} (${applied} replacement${if applied == 1u64 { "" } else { "s" }})"
+    let body: str = if diff.len() == 0u64 { summary } else { "${summary}\n${diff.trim_end()}" }
+    ok_result(call, body)
+}
+
+priv fn push_diff_lines(mut out: str, prefix: str, text: str) {
+    for line in text.lines() {
+        out.push(prefix)
+        out.push(line)
+        out.push("\n")
+    }
+}
+
+priv fn _arguments(call: writ.core.ToolCall) -> str {
+    if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments.clone() }
+}

@@ -1,0 +1,40 @@
+namespace writ.subagent
+
+layer InnerTools2: writ.core.Tools {
+    fn specs() -> Vec<writ.core.ToolSpec> { [writ.core.ToolSpec { name: "inner", description: "inner" }] }
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "inner:${call.name}".clone(), is_error: false }
+    }
+}
+
+layer FixedModel: writ.core.Model {
+    fn complete(req: writ.core.ModelRequest) -> writ.core.ModelReply fails { writ.core.ModelError } {
+        let last: str = ""
+        for m in req.messages { last = m.content.clone() }
+        writ.core.ModelReply { text: "subagent answer: ${last.len()} chars" }
+    }
+    fn stream(req: writ.core.ModelRequest, on_event: |writ.core.ModelStreamEvent| -> (), cancelled: || -> bool) -> writ.core.ModelReply fails { writ.core.ModelError } {
+        let _ = req
+        if cancelled() { fail writ.core.ModelError { message: "cancelled" } }
+        on_event(writ.core.ModelStreamEvent.Text { delta: "subagent answer: 11 chars" })
+        writ.core.ModelReply { text: "subagent answer: 11 chars" }
+    }
+}
+
+test "subagent wraps inner tools and answers from a fresh model call" {
+    provide { std.sys.MemFs, InnerTools2, FixedModel, SubagentTools(SubagentConfig {}) } {
+        let specs = writ.core.Tools.specs()
+        assert specs.len() == 2u64
+        assert specs[0].name == "inner"
+        assert specs[1].name == "subagent"
+        let delegated = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "inner", arguments: "{}" })
+        assert delegated.content == "inner:inner"
+        let ask = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "subagent", arguments: r#"{"prompt":"hello there"}"# })
+        assert !ask.is_error
+        assert ask.content == "subagent answer: 11 chars"
+        let empty = writ.core.Tools.call(writ.core.ToolCall { id: "3", name: "subagent", arguments: r#"{"prompt":"   "}"# })
+        assert empty.is_error
+        let bad = writ.core.Tools.call(writ.core.ToolCall { id: "4", name: "subagent", arguments: "{}" })
+        assert bad.is_error
+    }
+}

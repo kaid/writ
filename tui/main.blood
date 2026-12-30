@@ -1,0 +1,3739 @@
+/// writ TUI: pi-inspired layout plus multiline input, prompt history, slash commands, streaming
+/// text, tool cards, and turn cancellation. The agent loop runs in a forked worker task; UI
+/// updates travel through a channel and wake the terminal loop through its WakeChannel.
+namespace writ.tui
+
+@derive(std.Eq, std.Show)
+pub enum Job {
+    Ask { text: str, cwd: str },
+    Reset,
+    SetModel { spec: str },
+    ListSessions,
+    Resume { id: str },
+    NewSession,
+    Compact,
+    ListJobs,
+    KillJob { id: str },
+    ListModels,
+    ListEfforts,
+    SetEffort { effort: str },
+    CycleEffort,
+    SetApprovalMode { mode: str },
+    Rewind { index: u64 },
+}
+
+pub enum UiMsg {
+    Delta { text: str },
+    ToolStart { id: str, name: str, arguments: str },
+    ToolEnd { id: str, content: str, is_error: bool },
+    Done { text: str },
+    /// A retryable failure is being retried after `delay_ms` (clears partial streamed output).
+    Retrying { attempt: u64, max_retries: u64, delay_ms: u64, message: str },
+    Failed { message: str, kind: writ.core.ModelErrorKind = .Unknown, retryable: bool = false },
+    Cancelled { message: str },
+    Retry,
+    CancelFailed,
+    JumpLatest,
+    UndoRequest { index: i64 },
+    UndoConfirm,
+    UndoCancel,
+    ToggleToolCard { index: u64 },
+    ModelChanged { model: str, message: str },
+    ApprovalRequest { id: str, name: str, arguments: str },
+    Notice { text: str },
+    Compacted { before_tokens: u64, after_tokens: u64, before_messages: u64, after_messages: u64 },
+    SessionLoaded { id: str, messages: Vec<writ.core.Message> },
+    Usage { tokens: u64, messages: u64 },
+    JobsLoaded { jobs: Vec<writ.core.JobInfo> },
+    SessionsLoaded { sessions: Vec<writ.core.SessionInfo> },
+    ModelsLoaded { choices: Vec<writ.core.ModelChoice> },
+    EffortsLoaded { efforts: Vec<str>, current: str },
+    EffortChanged { effort: str, label: str, message: str },
+    JobFinished { id: str, command: str },
+    Reasoning { text: str },
+    AssistantEnd { text: str },
+    ToggleThinking { index: u64 },
+    /// Timer pulse from the poller; only redraws while a turn is busy (spinner animation).
+    Tick,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PanelKind { None, Jobs, Sessions, Models, Efforts }
+
+pub struct PanelItem {
+    pub label: str,
+    pub value: str,
+    pub detail: str = "",
+}
+
+pub struct Entry {
+    pub who: str,
+    pub text: str = "",
+    /// Tool call id (for `who == "tool"`), so a ToolEnd can update its card.
+    pub id: str = "",
+    /// Tool card title, e.g. `read {"path":"a.txt"}`.
+    pub title: str = "",
+    pub running: bool = false,
+    pub is_error: bool = false,
+    pub streaming: bool = false,
+    /// Provider reasoning/thinking text (collapsed by default; persisted and replayed to the model).
+    pub reasoning: str = "",
+    pub show_reasoning: bool = false,
+    /// Effort active when this message/entry was produced; keeps historical styling stable.
+    pub effort: str = "",
+    /// Session message index for user entries (rewind anchor), or -1 when not persisted.
+    pub msg_index: i64 = -1i64,
+    /// Per-tool-card override: -1 follow global Ctrl+E, 0 collapsed, 1 expanded.
+    pub expand_override: i8 = -1i8,
+}
+
+@derive(Copy, std.Eq)
+pub struct UndoHit {
+    pub entry_index: u64 = 0u64,
+    pub msg_index: i64 = -1i64,
+    pub content_row: u64 = 0u64,
+}
+
+pub struct State {
+    pub cwd: str,
+    /// Model label shown in the header (`iceman-contributor-free · low`, or `echo`).
+    pub model: str = "echo",
+    /// Comma-separated ids of the plugins registered in the manifest host.
+    pub plugins: str = "writ.core",
+    /// Current session id (persisted file name or generated id).
+    pub session: str = "",
+    pub input: tui.TextInputState,
+    pub entries: Vec<Entry> = [],
+    pub status: str = "ready",
+    pub busy: bool = false,
+    pub scroll: u32 = 0u32,
+    /// Keep the transcript pinned to the newest entry unless the user scrolled up.
+    pub follow_tail: bool = true,
+    /// Spinner frame counter.
+    pub tick: u64 = 0u64,
+    /// Whether the last assistant entry is receiving streamed deltas.
+    pub streaming: bool = false,
+    /// Prompt history, newest last; Up/Down browse it from the first/last input line.
+    pub history: Vec<str> = [],
+    pub history_ix: i64 = -1i64,
+    pub history_draft: str = "",
+    /// Tool call awaiting y/n approval (empty when none).
+    pub approval_id: str = "",
+    pub approval_name: str = "",
+    /// Rough context token estimate and message count, refreshed by the worker.
+    pub tokens: u64 = 0u64,
+    pub messages: u64 = 0u64,
+    /// Expand long tool output instead of showing its first 8 lines.
+    pub expand_tools: bool = false,
+    /// Active overlay panel and its selectable rows.
+    pub panel: PanelKind = .None,
+    pub panel_items: Vec<PanelItem> = [],
+    pub panel_cursor: u64 = 0u64,
+    pub panel_loading: bool = false,
+    /// Slash-command completion rows shown below the prompt while typing `/...`.
+    pub suggestions: Vec<PanelItem> = [],
+    pub suggestion_cursor: u64 = 0u64,
+    /// Active model effort (kept separate from the model panel).
+    pub current_effort: str = "",
+    /// Approval policy: off (default), dangerous (risky commands only), or all.
+    pub approval_mode: str = "off",
+    /// Latest frame timestamp (ns) and transcript geometry, stamped by draw for overlay scrollbar input.
+    pub now_ns: u64 = 0u64,
+    pub term_cols: u64 = 0u64,
+    pub transcript_top: u64 = 0u64,
+    pub transcript_rows: u64 = 0u64,
+    pub transcript_content_h: u64 = 0u64,
+    pub transcript_max_scroll: u64 = 0u64,
+    pub transcript_scrollable: bool = false,
+    /// Overlay scrollbar: visible briefly after wheel scrolling, thick while hovered/dragged.
+    pub scrollbar_visible_until: u64 = 0u64,
+    pub scrollbar_hover: bool = false,
+    pub scrollbar_dragging: bool = false,
+    pub scrollbar_drag_offset: u64 = 0u64,
+    /// Rendered transcript lines in content coordinates, rebuilt by draw for selection/copy.
+    pub transcript_lines: Vec<str> = [],
+    pub transcript_w: u64 = 0u64,
+    pub transcript_content_w: u64 = 0u64,
+    pub transcript_wm: ui.tokens.WidthMethod = .Unicode,
+    /// Mouse text selection: anchor/focus are inclusive cells in content coordinates.
+    pub sel_active: bool = false,
+    pub sel_valid: bool = false,
+    pub sel_press_active: bool = false,
+    pub sel_dragging: bool = false,
+    pub sel_anchor_row: u64 = 0u64,
+    pub sel_anchor_col: u64 = 0u64,
+    pub sel_focus_row: u64 = 0u64,
+    pub sel_focus_col: u64 = 0u64,
+    /// Selection granularity: 0 = character, 1 = word, 2 = line; base range for drag extension.
+    pub sel_granularity: u8 = 0u8,
+    pub sel_base_start_row: u64 = 0u64,
+    pub sel_base_start_col: u64 = 0u64,
+    pub sel_base_end_row: u64 = 0u64,
+    pub sel_base_end_col: u64 = 0u64,
+    /// Multi-click tracking (double-click word, triple-click line).
+    pub sel_click_row: u64 = 0u64,
+    pub sel_click_col: u64 = 0u64,
+    pub sel_click_ns: u64 = 0u64,
+    pub sel_click_count: u8 = 0u8,
+    /// Selected text waiting to be copied by the run loop (which owns the clipboard layers).
+    pub pending_copy: str = "",
+    /// Readline/editline state for the prompt input: kill ring, yank tracking, history search.
+    pub kill_ring: Vec<str> = [],
+    pub kill_ring_ix: i64 = -1i64,
+    pub kill_pending: bool = false,
+    pub yank_valid: bool = false,
+    pub yank_start: u64 = 0u64,
+    pub yank_end: u64 = 0u64,
+    pub hist_search_active: bool = false,
+    pub hist_search_reverse: bool = true,
+    pub hist_search_query: str = "",
+    pub hist_search_draft: str = "",
+    pub hist_search_index: i64 = -1i64,
+    /// Enter-submit deferral (enabled by the real TUI loop): an immediately following text event
+    /// cancels the Enter (IME/voice commits sometimes send Enter before the next phrase). Tests keep
+    /// it false so direct `on_event` Enter calls submit immediately.
+    pub defer_submit: bool = false,
+    pub pending_submit: bool = false,
+    /// Prompt sent with the in-flight Ask job; restored into an empty input if the turn fails.
+    pub inflight_prompt: str = "",
+    /// Failed prompt offered by the Retry/Cancel controls beside the input row.
+    pub failed_prompt: str = "",
+    /// Retry uses the saved failed prompt without clobbering a different draft in the input.
+    pub pending_retry_prompt: str = "",
+    /// Whether the terminal reports Kitty alternate-key identities (`us_key`); lets raw injected
+    /// LF/CR without a physical key identity be treated as a newline instead of Enter.
+    pub saw_us_keys: bool = false,
+    /// Effort captured for the in-flight turn (entries created during it inherit this value).
+    pub turn_effort: str = "",
+    /// Undo affordances computed from the transcript projection and confirmation modal state.
+    pub undo_hits: Vec<UndoHit> = [],
+    pub undo_confirm_index: i64 = -1i64,
+    pub undo_confirm_text: str = "",
+    pub pending_rewind_index: i64 = -1i64,
+    /// Result of the last finished turn (`idle`/`done`/`error`) for OSC 7501 terminal status.
+    pub run_result: str = "idle",
+    pub run_error: str = "",
+    /// Last emitted terminal activity state and OSC 9;4 progress tracking.
+    pub activity_last: str = "",
+    pub activity_progress_on: bool = false,
+    pub activity_progress_keepalive_ns: u64 = 0u64,
+    pub activity_enabled: bool = true,
+}
+
+@derive(Copy, std.Eq)
+pub struct SelRange {
+    pub start_row: u64 = 0u64,
+    pub start_col: u64 = 0u64,
+    pub end_row: u64 = 0u64,
+    pub end_col: u64 = 0u64,
+}
+
+@derive(Copy, std.Eq)
+pub struct SelCell {
+    pub start: u64 = 0u64,
+    pub end: u64 = 0u64,
+    pub col: u64 = 0u64,
+    pub width: u64 = 0u64,
+    pub kind: u8 = 0u8,
+}
+
+@derive(std.Json)
+pub struct ToolTitleArgs {
+    pub command: str = "",
+    pub path: str = "",
+}
+
+fn clip_line(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let cut: u64 = text.floor_char_boundary(max)
+    "${text[0..cut]}..."
+}
+
+fn clip_text(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let cut: u64 = text.floor_char_boundary(max)
+    "${text[0..cut]}\n[... truncated for display ...]"
+}
+
+fn clean_markdown_line(line: str) -> str {
+    let trimmed: str = line.trim()
+    if trimmed.starts_with("#") {
+        let i = 0u64
+        while i < trimmed.len() && trimmed.byte(i) == '#' {
+            i += 1u64
+        }
+        while i < trimmed.len() && trimmed.byte(i) == ' ' {
+            i += 1u64
+        }
+        return trimmed[i..trimmed.len()].clone()
+    }
+    if trimmed.starts_with("- ") {
+        return "• ${trimmed[2..trimmed.len()]}"
+    }
+    let cleaned: str = line.replace("**", "").replace("__", "").replace("`", "")
+    cleaned
+}
+
+fn draw_assistant_text(mut v: tui.View<UiMsg>, text: str, th: tui.Theme) {
+    let in_code = false
+    for raw in text.lines() {
+        let trimmed: str = raw.trim()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if in_code {
+            if trimmed.starts_with("//") || trimmed.starts_with("#") || trimmed.starts_with("/*") || trimmed.starts_with("*") {
+                v.text_untrusted("│ ${raw}", .{ width: .Fill, foreground: th.faint.foreground, attributes: th.faint.attributes })
+            } else if trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed.starts_with("struct ") || trimmed.starts_with("enum ") || trimmed.starts_with("service ") || trimmed.starts_with("layer ") || trimmed.starts_with("const ") || trimmed.starts_with("let ") || trimmed.starts_with("return ") || trimmed.starts_with("if ") || trimmed.starts_with("match ") || trimmed.starts_with("for ") || trimmed.starts_with("while ") {
+                v.text_untrusted("│ ${raw}", .{ width: .Fill, foreground: th.title.foreground, attributes: th.title.attributes })
+            } else {
+                v.text_untrusted("│ ${raw}", .{ width: .Fill, foreground: th.quiet.foreground, attributes: th.quiet.attributes })
+            }
+        } else if trimmed.starts_with("#") {
+            let heading: str = clean_markdown_line(raw)
+            v.text_untrusted(heading, .{ wrap: true, width: .Fill, foreground: th.title.foreground, attributes: th.title.attributes, bold: true })
+        } else {
+            let cleaned: str = clean_markdown_line(raw)
+            if cleaned.len() == 0u64 {
+                v.text(" ", .{ width: .Fill, foreground: th.text.foreground })
+            } else {
+                v.text_untrusted(cleaned, .{ wrap: true, width: .Fill, foreground: th.text.foreground })
+            }
+        }
+    }
+}
+
+fn draw_tool_body(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, expanded: bool, entry_index: u64) {
+    let lines: Vec<str> = text.lines()
+    let total: u64 = lines.len()
+    let limit: u64 = if !expanded && total > 8u64 { 8u64 } else { total }
+    for i in 0..limit {
+        let raw: str = lines[i]
+        if raw.len() == 0u64 {
+            v.text(" ", .{ width: .Fill, foreground: th.quiet.foreground })
+        } else if raw.starts_with("+") {
+            v.text_untrusted(raw, .{ width: .Fill, foreground: th.ok.foreground })
+        } else if raw.starts_with("-") {
+            v.text_untrusted(raw, .{ width: .Fill, foreground: th.danger.foreground })
+        } else {
+            v.text_untrusted(raw, .{ width: .Fill, foreground: th.quiet.foreground })
+        }
+    }
+    if limit < total {
+        let hidden: u64 = total - limit
+        v.text_untrusted("[... ${hidden} more lines — Ctrl+E or click to expand]", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+        v.on_click(UiMsg.ToggleToolCard { index: entry_index })
+    } else if expanded && total > 8u64 {
+        v.text_untrusted("[click or Ctrl+E to collapse]", .{ width: .Fill, foreground: th.faint.foreground, dim: true })
+        v.on_click(UiMsg.ToggleToolCard { index: entry_index })
+    }
+}
+
+/// Fit a single unwrapped line into `width` cells with a right ellipsis, matching the engine.
+priv fn fit_line(text: str, width: u64, method: ui.tokens.WidthMethod) -> str {
+    if width == 0u64 { return "" }
+    let tr: ui.tokens.Trim = ui.tokens.trim_with(text, 0u64, text.len(), width, ui.tokens.Cut.Right, method)
+    if !tr.dots { return text.clone() }
+    "${text[0u64..tr.head]}…"
+}
+
+/// Append the actual wrapped lines of `text` (same wrapping engine as the TUI renderer).
+priv fn push_wrapped_lines(mut out: Vec<str>, text: str, width: u64, method: ui.tokens.WidthMethod) {
+    let w: u64 = if width < 1u64 { 1u64 } else { width }
+    let at = 0u64
+    while at <= text.len() {
+        let line = ui.tokens.next_wrapped_line_with(text, w, mut at, method)
+        out.push(text[line.start..line.end].clone())
+    }
+}
+
+priv fn push_wrapped_prefixed(mut out: Vec<str>, text: str, width: u64, method: ui.tokens.WidthMethod) {
+    let wrapped: Vec<str> = []
+    push_wrapped_lines(mut wrapped, text, width, method)
+    for line in wrapped {
+        out.push("  ${line}")
+    }
+}
+
+priv fn push_assistant_lines(mut out: Vec<str>, text: str, width: u64, method: ui.tokens.WidthMethod) {
+    let in_code = false
+    for raw in text.lines() {
+        let trimmed: str = raw.trim()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if in_code {
+            out.push("  ${fit_line("│ ${raw}", width, method)}")
+        } else if trimmed.starts_with("#") {
+            let heading: str = clean_markdown_line(raw)
+            push_wrapped_prefixed(mut out, heading, width, method)
+        } else {
+            let cleaned: str = clean_markdown_line(raw)
+            if cleaned.len() == 0u64 {
+                out.push("   ")
+            } else {
+                push_wrapped_prefixed(mut out, cleaned, width, method)
+            }
+        }
+    }
+}
+
+fn entry_tools_expanded(s: State, e: Entry) -> bool {
+    if e.expand_override == 1i8 { return true }
+    if e.expand_override == 0i8 { return false }
+    s.expand_tools
+}
+
+/// Builds the screen-text projection of the transcript (including 2-cell left padding, entry
+/// padding/gap rows, and scrollbar-reserved width already excluded from `content_w`).
+priv fn build_transcript_lines(s: State, content_w: u64, method: ui.tokens.WidthMethod, mut hits: Vec<UndoHit>) -> Vec<str> {
+    let out: Vec<str> = []
+    let w: u64 = if content_w < 1u64 { 1u64 } else { content_w }
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        if i > 0u64 { out.push("") }
+        if e.who == "you" {
+            if e.msg_index >= 0i64 {
+                hits.push(UndoHit { entry_index: i, msg_index: e.msg_index, content_row: out.len() })
+            }
+            out.push("")
+            push_wrapped_prefixed(mut out, "› ${e.text}", w, method)
+            out.push("")
+        } else if e.who == "tool" {
+            let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
+            let state_word: str = if e.running { "running" } else if e.is_error { "failed" } else { "done" }
+            let head: str = "${running_marker} ${e.title}  [${state_word}]"
+            out.push("")
+            push_wrapped_prefixed(mut out, head, w, method)
+            let lines: Vec<str> = e.text.lines()
+            let total: u64 = lines.len()
+            let expanded: bool = entry_tools_expanded(s, e)
+            let limit: u64 = if !expanded && total > 8u64 { 8u64 } else { total }
+            for k in 0..limit {
+                let raw: str = lines[k]
+                let body: str = if raw.len() == 0u64 { " " } else { raw.clone() }
+                out.push("  ${fit_line(body, w, method)}")
+            }
+            if limit < total {
+                let hidden: u64 = total - limit
+                out.push("  ${fit_line("[... ${hidden} more lines — Ctrl+E or click to expand]", w, method)}")
+            } else if expanded && total > 8u64 {
+                out.push("  ${fit_line("[click or Ctrl+E to collapse]", w, method)}")
+            }
+            out.push("")
+        } else if e.who == "error" {
+            out.push("")
+            out.push("  ${fit_line("✗ error", w, method)}")
+            push_wrapped_prefixed(mut out, e.text, w, method)
+            out.push("")
+        } else if e.who == "info" {
+            out.push("")
+            push_wrapped_prefixed(mut out, e.text, w, method)
+            out.push("")
+        } else {
+            out.push("")
+            let label: str = if e.streaming { "● writ (writing)" } else { "● writ" }
+            out.push("  ${fit_line(label, w, method)}")
+            if e.reasoning.len() > 0u64 {
+                let tlabel: str = if e.show_reasoning {
+                    "▾ thinking (${e.reasoning.len()} chars) — click to hide"
+                } else {
+                    "▸ thinking (${e.reasoning.len()} chars) — click to show"
+                }
+                out.push("  ${fit_line(tlabel, w, method)}")
+                if e.show_reasoning {
+                    push_wrapped_prefixed(mut out, e.reasoning, w, method)
+                }
+            }
+            if e.text.len() > 0u64 {
+                push_assistant_lines(mut out, e.text, w, method)
+            }
+            out.push("")
+        }
+    }
+    out
+}
+
+priv fn slice_line_cols(line: str, start: u64, end: u64, method: ui.tokens.WidthMethod) -> str {
+    if start >= end || line.len() == 0u64 { return "" }
+    let out: str = ""
+    let col = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let cl: std.text.Cluster = std.text.cluster_bounded(line, i, line.len())
+        let cw: u64 = ui.tokens.cluster_width_with(line, i, cl.end, method)
+        if col < end && col + cw > start {
+            out.push(line[i..cl.end])
+        }
+        col += cw
+        i = cl.end
+    }
+    out
+}
+
+priv fn selection_bounds(s: State) -> Option<SelRange> {
+    if !s.sel_active || !s.sel_valid { return Option.None }
+    let ar = s.sel_anchor_row
+    let ac = s.sel_anchor_col
+    let fr = s.sel_focus_row
+    let fc = s.sel_focus_col
+    if ar < fr || (ar == fr && ac <= fc) {
+        Option.Some(SelRange { start_row: ar, start_col: ac, end_row: fr, end_col: fc })
+    } else {
+        Option.Some(SelRange { start_row: fr, start_col: fc, end_row: ar, end_col: ac })
+    }
+}
+
+priv fn selection_text(s: State) -> str {
+    let br = selection_bounds(s)
+    if br is .None { return "" }
+    let r: SelRange = match br {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let lines = s.transcript_lines
+    if lines.len() == 0u64 || r.start_row >= lines.len() { return "" }
+    let end_row: u64 = std.num.min<u64>(r.end_row, lines.len() - 1u64)
+    let out: str = ""
+    for row in r.start_row..end_row + 1u64 {
+        let line: str = lines[row]
+        let line_w: u64 = ui.tokens.str_width_with(line, s.transcript_wm)
+        let c0: u64 = if row == r.start_row { std.num.min<u64>(r.start_col, line_w) } else { 0u64 }
+        let c1: u64 = if row == end_row { std.num.min<u64>(r.end_col + 1u64, line_w) } else { line_w }
+        let part_raw: str = if c1 > c0 { slice_line_cols(line, c0, c1, s.transcript_wm) } else { "" }
+        let part: str = if c0 == 0u64 && part_raw.starts_with("  ") { part_raw[2u64..part_raw.len()].clone() } else { part_raw }
+        let trimmed: str = part.trim_end().clone()
+        if row > r.start_row { out.push("\n") }
+        out.push(trimmed)
+    }
+    out
+}
+
+priv fn sel_cells(line: str, method: ui.tokens.WidthMethod) -> Vec<SelCell> {
+    let cells: Vec<SelCell> = []
+    let i = 0u64
+    let col = 0u64
+    while i < line.len() {
+        let cl: std.text.Cluster = std.text.cluster_bounded(line, i, line.len())
+        let cw: u64 = ui.tokens.cluster_width_with(line, i, cl.end, method)
+        let b: u8 = line.byte(i)
+        let kind: u8 = if b == ' ' || b == '\t' {
+            0u8
+        } else if b >= 128u8 {
+            1u8
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            1u8
+        } else if b == '/' || b == '-' || b == '+' || b == '\\' || b == '~' || b == '_' || b == '.' {
+            2u8
+        } else {
+            0u8
+        }
+        cells.push(SelCell { start: i, end: cl.end, col, width: cw, kind })
+        col += cw
+        i = cl.end
+    }
+    cells
+}
+
+priv fn word_range_at(s: State, row: u64, col: u64) -> Option<SelRange> {
+    let lines = s.transcript_lines
+    if row >= lines.len() { return Option.None }
+    let cells: Vec<SelCell> = sel_cells(lines[row], s.transcript_wm)
+    if cells.len() == 0u64 { return Option.None }
+    let clicked: i64 = -1i64
+    for i in 0..cells.len() {
+        if col >= cells[i].col && col < cells[i].col + cells[i].width {
+            clicked = i.to_i64()
+            break
+        }
+    }
+    if clicked < 0i64 { return Option.None }
+    let ci: u64 = clicked.to_u64()
+    if cells[ci].kind == 0u8 { return Option.None }
+    let l = ci
+    let r = ci
+    while l > 0u64 && cells[l - 1u64].kind != 0u8 { l -= 1u64 }
+    while r + 1u64 < cells.len() && cells[r + 1u64].kind != 0u8 { r += 1u64 }
+    while l < r && cells[l].kind == 2u8 { l += 1u64 }
+    while r > l && cells[r].kind == 2u8 { r -= 1u64 }
+    if cells[l].kind == 0u8 || cells[r].kind == 0u8 || cells[l].kind == 2u8 || cells[r].kind == 2u8 || l > r {
+        return Option.None
+    }
+    Option.Some(SelRange {
+        start_row: row,
+        start_col: cells[l].col,
+        end_row: row,
+        end_col: cells[r].col + cells[r].width - 1u64,
+    })
+}
+
+priv fn line_range_at(s: State, row: u64) -> Option<SelRange> {
+    let lines = s.transcript_lines
+    if row >= lines.len() { return Option.None }
+    let w: u64 = ui.tokens.str_width_with(lines[row], s.transcript_wm)
+    Option.Some(SelRange {
+        start_row: row,
+        start_col: 0u64,
+        end_row: row,
+        end_col: if w > 0u64 { w - 1u64 } else { 0u64 },
+    })
+}
+
+priv fn point_in_transcript(s: State, screen_row: u32, screen_col: u32) -> bool {
+    if s.transcript_w == 0u64 || s.transcript_rows == 0u64 || s.transcript_lines.len() == 0u64 { return false }
+    let r = screen_row.to_u64()
+    if r < s.transcript_top || r >= s.transcript_top + s.transcript_rows { return false }
+    screen_col.to_u64() < s.transcript_w
+}
+
+/// Maps a screen cell to a content selection point (clamped to visible transcript content).
+priv fn screen_selection_point(s: State, screen_row: u32, screen_col: u32) -> SelRange {
+    if s.transcript_rows == 0u64 || s.transcript_lines.len() == 0u64 {
+        return SelRange {}
+    }
+    let top = s.transcript_top
+    let bottom = top + s.transcript_rows
+    let r = screen_row.to_u64()
+    let clamped_r: u64 = if r < top { top } else if r >= bottom { bottom - 1u64 } else { r }
+    let vis: u64 = if clamped_r >= top { clamped_r - top } else { 0u64 }
+    let crow: u64 = std.num.min<u64>(s.scroll.to_u64() + vis, s.transcript_lines.len() - 1u64)
+    let col: u64 = std.num.min<u64>(screen_col.to_u64(), s.transcript_w.saturating_sub(1u64))
+    SelRange { start_row: crow, start_col: col, end_row: crow, end_col: col }
+}
+
+priv fn clear_selection(mut s: State) {
+    s.sel_active = false
+    s.sel_valid = false
+    s.sel_press_active = false
+    s.sel_dragging = false
+    s.sel_granularity = 0u8
+}
+
+priv fn begin_selection(mut s: State, screen_row: u32, screen_col: u32) {
+    let p: SelRange = screen_selection_point(s, screen_row, screen_col)
+    let same: bool = s.sel_click_count > 0u8
+        && s.now_ns >= s.sel_click_ns
+        && s.now_ns - s.sel_click_ns <= 500_000_000u64
+        && s.sel_click_row == p.start_row
+        && s.sel_click_col == p.start_col
+    let count: u8 = if same { (s.sel_click_count % 3u8) + 1u8 } else { 1u8 }
+    s.sel_click_row = p.start_row
+    s.sel_click_col = p.start_col
+    s.sel_click_ns = s.now_ns
+    s.sel_click_count = count
+    clear_selection(mut s)
+    s.sel_active = true
+    s.sel_press_active = true
+    s.sel_anchor_row = p.start_row
+    s.sel_anchor_col = p.start_col
+    s.sel_focus_row = p.start_row
+    s.sel_focus_col = p.start_col
+    s.sel_base_start_row = p.start_row
+    s.sel_base_start_col = p.start_col
+    s.sel_base_end_row = p.start_row
+    s.sel_base_end_col = p.start_col
+    if count == 2u8 {
+        let wr = word_range_at(s, p.start_row, p.start_col)
+        if wr is .Some(_) {
+            let range: SelRange = match wr { .Some(v) => v, .None => SelRange {} }
+            s.sel_anchor_row = range.start_row
+            s.sel_anchor_col = range.start_col
+            s.sel_focus_row = range.end_row
+            s.sel_focus_col = range.end_col
+            s.sel_base_start_row = range.start_row
+            s.sel_base_start_col = range.start_col
+            s.sel_base_end_row = range.end_row
+            s.sel_base_end_col = range.end_col
+            s.sel_granularity = 1u8
+            s.sel_valid = true
+        }
+    } else if count == 3u8 {
+        let lr = line_range_at(s, p.start_row)
+        if lr is .Some(_) {
+            let range: SelRange = match lr { .Some(v) => v, .None => SelRange {} }
+            s.sel_anchor_row = range.start_row
+            s.sel_anchor_col = range.start_col
+            s.sel_focus_row = range.end_row
+            s.sel_focus_col = range.end_col
+            s.sel_base_start_row = range.start_row
+            s.sel_base_start_col = range.start_col
+            s.sel_base_end_row = range.end_row
+            s.sel_base_end_col = range.end_col
+            s.sel_granularity = 2u8
+            s.sel_valid = true
+        }
+    }
+}
+
+priv fn update_selection_focus(mut s: State, screen_row: u32, screen_col: u32) {
+    let p: SelRange = screen_selection_point(s, screen_row, screen_col)
+    let row = p.start_row
+    let col = p.start_col
+    if s.sel_granularity == 0u8 {
+        s.sel_focus_row = row
+        s.sel_focus_col = col
+        s.sel_valid = row != s.sel_anchor_row || col != s.sel_anchor_col
+        return
+    }
+    if s.sel_granularity == 1u8 {
+        let wr = word_range_at(s, row, col)
+        if wr is .None { return }
+        let range: SelRange = match wr { .Some(v) => v, .None => return }
+        let before: bool = range.start_row < s.sel_base_start_row
+            || (range.start_row == s.sel_base_start_row && range.start_col < s.sel_base_start_col)
+        if before {
+            s.sel_anchor_row = s.sel_base_end_row
+            s.sel_anchor_col = s.sel_base_end_col
+            s.sel_focus_row = range.start_row
+            s.sel_focus_col = range.start_col
+        } else {
+            s.sel_anchor_row = s.sel_base_start_row
+            s.sel_anchor_col = s.sel_base_start_col
+            s.sel_focus_row = range.end_row
+            s.sel_focus_col = range.end_col
+        }
+        s.sel_valid = true
+        return
+    }
+    let lr = line_range_at(s, row)
+    if lr is .None { return }
+    let range: SelRange = match lr { .Some(v) => v, .None => return }
+    let before: bool = range.start_row < s.sel_base_start_row
+    if before {
+        s.sel_anchor_row = s.sel_base_end_row
+        s.sel_anchor_col = s.sel_base_end_col
+        s.sel_focus_row = range.start_row
+        s.sel_focus_col = range.start_col
+    } else {
+        s.sel_anchor_row = s.sel_base_start_row
+        s.sel_anchor_col = s.sel_base_start_col
+        s.sel_focus_row = range.end_row
+        s.sel_focus_col = range.end_col
+    }
+    s.sel_valid = true
+}
+
+fn draw_selection(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
+    let br = selection_bounds(s)
+    if br is .None { return }
+    let r: SelRange = match br { .Some(val) => val, .None => return }
+    let lines = s.transcript_lines
+    if lines.len() == 0u64 || s.transcript_rows == 0u64 || s.transcript_w == 0u64 { return }
+    let vis_start: u64 = s.scroll.to_u64()
+    let vis_end: u64 = vis_start + s.transcript_rows
+    let from_row: u64 = std.num.max<u64>(r.start_row, vis_start)
+    let to_row: u64 = std.num.min<u64>(r.end_row + 1u64, std.num.min<u64>(lines.len(), vis_end))
+    for crow in from_row..to_row {
+        let line: str = lines[crow]
+        let line_w: u64 = ui.tokens.str_width_with(line, s.transcript_wm)
+        let c0: u64 = if crow == r.start_row { std.num.min<u64>(r.start_col, line_w) } else { 0u64 }
+        let c1: u64 = if crow == r.end_row { std.num.min<u64>(r.end_col + 1u64, line_w) } else { line_w }
+        if c1 <= c0 { continue }
+        let seg_w: u64 = c1 - c0
+        let seg: str = slice_line_cols(line, c0, c1, s.transcript_wm)
+        if seg.len() == 0u64 { continue }
+        let screen_row: u64 = s.transcript_top + (crow - vis_start)
+        let w16: u16 = if seg_w > 65535u64 { 65535u16 } else { seg_w.to_u16() }
+        let x16: i16 = if c0 > 32767u64 { 32767i16 } else { c0.to_i16() }
+        let y16: i16 = if screen_row > 32767u64 { 32767i16 } else { screen_row.to_i16() }
+        v.overlay("selection-${crow}", tui.Overlay {
+            anchor: .Absolute,
+            offset_x: x16,
+            offset_y: y16,
+            width: .fixed(w16),
+            height: .fixed(1),
+            backdrop: false,
+            trap_focus: false,
+            focusable: false,
+            background: th.accent.foreground,
+        }) { iv =>
+            iv.text_untrusted(seg, .{
+                width: .fixed(w16),
+                height: .fixed(1),
+                foreground: th.base,
+                background: th.accent.foreground,
+                bold: true,
+            })
+        }
+    }
+}
+
+/// Runs a clipboard helper program with `text` piped to stdin.
+priv fn run_copy_child(cmd: std.sys.Command, text: str) -> bool needs { std.sys.Process } {
+    let spawned: Result<std.sys.PipeChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.io(kind, path)),
+    }
+    match spawned {
+        .Err(_) => false,
+        .Ok(child) => {
+            let wrote: bool = try {
+                std.sys.PipeChild.write_all(mut child, std.bytes.of_str(text))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote {
+                std.sys.PipeChild.abort(move child)
+                return false
+            }
+            let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                Result.Ok(child.close()?)
+            } catch {
+                std.sys.IoError { kind, path } => Result.Err(std.sys.io(kind, path)),
+            }
+            match closed {
+                .Err(_) => false,
+                .Ok(out) => match out.status {
+                    .Code { code } => code == 0u8,
+                    _ => false,
+                },
+            }
+        },
+    }
+}
+
+priv fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command("pbcopy")
+    if run_copy_child(cmd, text) { return true }
+    let wl: std.sys.Command = std.sys.command("wl-copy")
+    if run_copy_child(wl, text) { return true }
+    let xclip: std.sys.Command = std.sys.command("xclip")
+    std.sys.arg(mut xclip, "-selection")
+    std.sys.arg(mut xclip, "clipboard")
+    if run_copy_child(xclip, text) { return true }
+    let xsel: std.sys.Command = std.sys.command("xsel")
+    std.sys.arg(mut xsel, "--clipboard")
+    std.sys.arg(mut xsel, "--input")
+    if run_copy_child(xsel, text) { return true }
+    let clip: std.sys.Command = std.sys.command("clip")
+    if run_copy_child(clip, text) { return true }
+    let seq: str = terminal.clip_seq(text)
+    if seq.len() == 0u64 { return false }
+    let ok: bool = try {
+        std.sys.Stdio.write_out(seq)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Performs a queued mouse-selection copy on the run-loop side (which owns Process/Stdio).
+priv fn flush_pending_copy(mut s: State) needs { std.sys.Process, std.sys.Stdio } {
+    if s.pending_copy.len() == 0u64 { return }
+    let text: str = s.pending_copy.clone()
+    s.pending_copy = ""
+    let n: u64 = text.len()
+    if copy_to_clipboard(text) {
+        s.status = "copied ${n} chars"
+    } else {
+        s.status = "copy failed"
+    }
+}
+
+/// Completes a deferred Enter submit once the event batch finished without another text event.
+fn flush_pending_submit(mut s: State, sink: std.sync.Sink<Job>) {
+    if !s.pending_submit { return }
+    s.pending_submit = false
+    let _out = submit(mut s, sink)
+    refresh_suggestions(mut s)
+}
+
+const SCROLLBAR_FADE_NS: u64 = 1_200_000_000u64;
+
+/// Thumb placement inside the transcript viewport: `(thumb_top, thumb_h)` in rows.
+fn scrollbar_thumb(s: State) -> (u64, u64) {
+    let rows = s.transcript_rows
+    if rows == 0u64 || !s.transcript_scrollable { return (0u64, 0u64) }
+    let total = if s.transcript_content_h > rows { s.transcript_content_h } else { rows }
+    let thumb_h = (rows * rows) / total
+    if thumb_h < 1u64 { thumb_h = 1u64 } else if thumb_h > rows { thumb_h = rows }
+    let span = rows - thumb_h
+    let maxs = s.transcript_max_scroll
+    let off = std.num.min<u64>(s.scroll.to_u64(), maxs)
+    let thumb_top = if maxs == 0u64 || span == 0u64 { 0u64 } else { (off * span) / maxs }
+    (thumb_top, thumb_h)
+}
+
+/// True when the pointer is in the right-edge hover/drag gutter beside the transcript.
+fn scrollbar_hit(s: State, col: u32, row: u32) -> bool {
+    if !s.transcript_scrollable || s.transcript_rows == 0u64 || s.term_cols == 0u64 { return false }
+    let r = row.to_u64()
+    if r < s.transcript_top || r >= s.transcript_top + s.transcript_rows { return false }
+    let c = col.to_u64()
+    c >= s.term_cols.saturating_sub(2u64)
+}
+
+fn apply_scrollbar_drag(mut s: State, row: u32) {
+    if !s.transcript_scrollable || s.transcript_rows == 0u64 { return }
+    let rows = s.transcript_rows
+    let (_thumb_top, thumb_h) = scrollbar_thumb(s)
+    let span = rows - thumb_h
+    let maxs = s.transcript_max_scroll
+    let r = row.to_u64()
+    let rel = if r < s.transcript_top { 0u64 } else { r - s.transcript_top }
+    let desired = if rel > s.scrollbar_drag_offset { rel - s.scrollbar_drag_offset } else { 0u64 }
+    let desired = std.num.min<u64>(desired, span)
+    let off = if span == 0u64 { 0u64 } else { (desired * maxs + span / 2u64) / span }
+    let clamped = std.num.min<u64>(off, maxs)
+    s.scroll = if clamped > 4_294_967_295u64 { 4_294_967_295u32 } else { clamped.to_u32() }
+    s.follow_tail = false
+    s.scrollbar_visible_until = s.now_ns + SCROLLBAR_FADE_NS
+}
+
+fn draw_scrollbar(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
+    let rows = s.transcript_rows
+    if rows == 0u64 || !s.transcript_scrollable { return }
+    let thick = s.scrollbar_hover || s.scrollbar_dragging
+    let visible = thick || s.scrollbar_visible_until > s.now_ns
+    v.col_keyed("scrollbar", width: .fixed(1), height: .Fill, background: th.base) { v =>
+        if visible {
+            let (thumb_top, thumb_h) = scrollbar_thumb(s)
+            for k in 0..rows {
+                let in_thumb = k >= thumb_top && k < thumb_top + thumb_h
+                let glyph: str = if thick {
+                    if in_thumb { "█" } else { "│" }
+                } else {
+                    if in_thumb { "│" } else { " " }
+                }
+                let fg = if in_thumb {
+                    if thick { th.text.foreground } else { th.quiet.foreground }
+                } else {
+                    th.faint.foreground
+                }
+                let attr = if in_thumb && thick { th.text.attributes } else if in_thumb { th.quiet.attributes } else { th.faint.attributes }
+                v.text_untrusted(glyph, .{ width: .fixed(1), height: .fixed(1), foreground: fg, attributes: attr })
+            }
+        }
+    }
+}
+
+fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
+    let cur_th = effort_theme(th, s.current_effort)
+    v.scroll("transcript", width: .Fill, height: .Fill, offset_y: s.scroll, scrollbar: false, gap: 1, background: th.base) { v =>
+        if s.entries.len() == 0u64 {
+            v.col_keyed("empty", width: .Fill, padding: .xy(2, 2), gap: 1, background: th.base) { v =>
+                v.text("writ", foreground: cur_th.accent.foreground, attributes: cur_th.accent.attributes, bold: true)
+                v.text("A minimal replaceable harness: core + model + tools + TUI.", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+                v.text("Type a message and press Enter. Shift+Enter adds a newline; /help lists commands.", .{ wrap: true, width: .Fill, foreground: th.faint.foreground, attributes: th.faint.attributes })
+            }
+        }
+        for i in 0..s.entries.len() {
+            let e = s.entries[i]
+            let eth = effort_theme(th, entry_effort(s, e))
+            if e.who == "you" {
+                v.col_keyed("entry-$i", width: .Fill, background: eth.selected, padding: .xy(2, 1)) { v =>
+                    v.text_untrusted("› ${e.text}", .{ wrap: true, width: .Fill, foreground: eth.text.foreground })
+                }
+            } else if e.who == "tool" {
+                let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
+                let marker_fg = if e.running { eth.accent.foreground } else if e.is_error { eth.danger.foreground } else { eth.ok.foreground }
+                let state_word: str = if e.running { "running" } else if e.is_error { "failed" } else { "done" }
+                let head: str = "${running_marker} ${e.title}  [${state_word}]"
+                v.col_keyed("entry-$i", width: .Fill, background: eth.raised, padding: .xy(2, 1)) { v =>
+                    v.text_untrusted(head, .{ width: .Fill, foreground: marker_fg, bold: true, wrap: true })
+                    if e.text.len() > 0u64 {
+                        draw_tool_body(mut v, e.text, eth, entry_tools_expanded(s, e), i)
+                    }
+                }
+            } else if e.who == "error" {
+                v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
+                    v.text("✗ error", foreground: th.danger.foreground, attributes: th.danger.attributes, bold: true)
+                    v.text_untrusted(e.text, .{ wrap: true, width: .Fill, foreground: th.danger.foreground })
+                }
+            } else if e.who == "info" {
+                v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
+                    v.text_untrusted(e.text, .{ wrap: true, width: .Fill, foreground: th.quiet.foreground, dim: true })
+                }
+            } else {
+                v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
+                    let label: str = if e.streaming { "● writ (writing)" } else { "● writ" }
+                    v.text(label, foreground: eth.accent.foreground, attributes: eth.accent.attributes, bold: true)
+                    if e.reasoning.len() > 0u64 {
+                        let tlabel: str = if e.show_reasoning {
+                            "▾ thinking (${e.reasoning.len()} chars) — click to hide"
+                        } else {
+                            "▸ thinking (${e.reasoning.len()} chars) — click to show"
+                        }
+                        v.text_untrusted(tlabel, .{ width: .Fill, foreground: eth.quiet.foreground, dim: true })
+                        v.on_click(UiMsg.ToggleThinking { index: i })
+                        if e.show_reasoning {
+                            v.text_untrusted(e.reasoning, .{ wrap: true, width: .Fill, foreground: eth.faint.foreground, attributes: eth.faint.attributes })
+                        }
+                    }
+                    if e.text.len() > 0u64 {
+                        draw_assistant_text(mut v, e.text, eth)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Card title: bash shows the full command (newlines flattened for the single-line header);
+/// read/edit/write show name + path; other tools fall back to name + arguments.
+fn tool_title(name: str, arguments: str) -> str {
+    let args: ToolTitleArgs = try {
+        std.json.decode<ToolTitleArgs>(arguments)?
+    } catch {
+        std.json.Bad { .. } => ToolTitleArgs {},
+    }
+    if name == "bash" {
+        let cmd: str = args.command.trim_end().clone()
+        if cmd.len() > 0u64 {
+            return cmd
+        }
+    }
+    if name == "read" || name == "edit" || name == "write" {
+        if args.path.len() > 0u64 {
+            return "${name} ${args.path}"
+        }
+    }
+    let trimmed: str = arguments.trim().clone()
+    if trimmed.len() > 0u64 {
+        return "${name} ${trimmed}"
+    }
+    name.clone()
+}
+
+fn entries_from_messages(msgs: Vec<writ.core.Message>) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let pending: Vec<writ.core.ToolCall> = []
+    for idx in 0..msgs.len() {
+        let msg = msgs[idx]
+        let midx: i64 = idx.to_i64()
+        match msg.role {
+            .User => entries.push(Entry { who: "you", text: msg.content.clone(), msg_index: midx }),
+            .Assistant => {
+                if msg.tool_calls.len() > 0u64 {
+                    for tc in msg.tool_calls {
+                        pending.push(tc.clone())
+                    }
+                }
+                if msg.content.len() > 0u64 || msg.reasoning.len() > 0u64 {
+                    entries.push(Entry {
+                        who: "writ",
+                        text: msg.content.clone(),
+                        reasoning: msg.reasoning.clone(),
+                        effort: msg.effort.clone(),
+                        msg_index: midx,
+                    })
+                }
+            },
+            .Tool => {
+                let name: str = if msg.name.len() > 0u64 { msg.name.clone() } else { "tool" }
+                let args: str = ""
+                for tc in pending {
+                    if tc.id == msg.tool_call_id {
+                        args = tc.arguments.clone()
+                    }
+                }
+                entries.push(Entry {
+                    who: "tool",
+                    id: msg.tool_call_id.clone(),
+                    title: tool_title(name, args),
+                    text: msg.content.clone(),
+                    running: false,
+                    is_error: false,
+                    effort: msg.effort.clone(),
+                    msg_index: midx,
+                })
+            },
+            .System => (),
+        }
+    }
+    // Infer a user bubble's historical effort from its following assistant/tool messages.
+    for i in 0..entries.len() {
+        if entries[i].who == "you" && entries[i].effort.len() == 0u64 {
+            let j = i + 1u64
+            while j < entries.len() && entries[j].who != "you" {
+                if entries[j].effort.len() > 0u64 {
+                    entries[i].effort = entries[j].effort.clone()
+                    break
+                }
+                j += 1u64
+            }
+        }
+    }
+    entries
+}
+
+pub struct InputLayout {
+    pub display: str = "",
+    pub rows: u64 = 1u64,
+    pub cursor_row: u64 = 0u64,
+    pub cursor_col: u64 = 0u64,
+    pub scroll_y: u64 = 0u64,
+}
+
+/// Visual wrapping for the prompt: wraps every logical line to `width` cells, inserts visual
+/// newlines into a display projection (never into the real input document), and maps the caret
+/// to wrapped `(row, col)` so the hardware cursor and vertical scroll stay exact.
+pub fn wrapped_input_layout(s: State, width: u64, method: ui.tokens.WidthMethod) -> InputLayout {
+    let text: str = s.input.text()
+    if text.len() == 0u64 {
+        return InputLayout { display: "", rows: 1u64, cursor_row: 0u64, cursor_col: 0u64, scroll_y: 0u64 }
+    }
+    let w: u64 = if width < 1u64 { 1u64 } else { width }
+    let caret: u64 = s.input.caret()
+    let at = 0u64
+    let row = 0u64
+    let display: str = ""
+    let found = false
+    let cursor_row = 0u64
+    let cursor_col = 0u64
+    let last_start = 0u64
+    let last_end = 0u64
+    while at <= text.len() {
+        let line = ui.tokens.next_wrapped_line_with(text, w, mut at, method)
+        last_start = line.start
+        last_end = line.end
+        if row > 0u64 { display.push("\n") }
+        display.push(text[line.start..line.end])
+        if !found && caret >= line.start && caret <= line.end {
+            let clamped: u64 = if caret > line.end { line.end } else { caret }
+            cursor_col = ui.tokens.str_width_range_with(text, line.start, clamped, method, 0u64)
+            cursor_row = row
+            found = true
+        }
+        row += 1u64
+    }
+    let rows: u64 = if row == 0u64 { 1u64 } else { row }
+    if !found {
+        cursor_row = rows - 1u64
+        let clamped: u64 = if caret > last_end { last_end } else { caret }
+        cursor_col = ui.tokens.str_width_range_with(text, last_start, clamped, method, 0u64)
+    }
+    let scroll_y: u64 = if cursor_row >= 5u64 { cursor_row - 4u64 } else { 0u64 }
+    InputLayout {
+        display,
+        rows,
+        cursor_row,
+        cursor_col,
+        scroll_y,
+    }
+}
+
+fn is_dangerous_command(args: str) -> bool {
+    let patterns: [str; 16] = [
+        "rm -rf", "rm -fr", "sudo ", "mkfs", "dd if=", "git push --force", "git push -f",
+        "chmod -R", "chown -R", "shutdown", "reboot", "> /dev/", "| sh", "| bash",
+        "kill -9", "pkill",
+    ]
+    for pattern in patterns {
+        if args.contains(pattern) { return true }
+    }
+    false
+}
+
+fn approval_mode_to_num(mode: str) -> u64 {
+    if mode == "all" { 1u64 } else if mode == "off" { 2u64 } else { 0u64 }
+}
+
+fn approval_mode_next(mode: str) -> str {
+    if mode == "off" { "dangerous" } else if mode == "dangerous" { "all" } else { "off" }
+}
+
+fn panel_title(kind: PanelKind) -> str {
+    match kind {
+        .Jobs => "jobs",
+        .Sessions => "sessions",
+        .Models => "models",
+        .Efforts => "effort",
+        .None => "",
+    }
+}
+
+fn panel_hint(kind: PanelKind) -> str {
+    match kind {
+        .Jobs => "↑↓/jk select · Enter kill · Esc close",
+        .Sessions => "↑↓/jk select · Enter resume · n new · Esc close",
+        .Models => "↑↓/jk select · Enter switch model · Esc close",
+        .Efforts => "↑↓/jk select · Enter set effort · Esc close",
+        .None => "",
+    }
+}
+
+fn panel_rows(s: State) -> u64 {
+    if s.panel == .None { return 0u64 }
+    let content: u64 = if s.panel_loading || s.panel_items.len() == 0u64 { 1u64 } else { std.num.min<u64>(s.panel_items.len(), 6u64) }
+    2u64 + content
+}
+
+fn suggestion_rows(s: State) -> u64 {
+    if s.panel != .None || s.suggestions.len() == 0u64 { return 0u64 }
+    std.num.min<u64>(s.suggestions.len(), 5u64)
+}
+
+/// Effort palette accent: low mint, medium blue, high violet, max coral.
+fn effort_accent(effort: str) -> ui.tokens.PackedColor {
+    let ef: str = std.text.lower(effort)
+    if ef == "low" || ef == "minimal" { return ui.tokens.PackedColor.rgb(0x7c, 0xcd, 0x8e) }
+    if ef == "medium" { return ui.tokens.PackedColor.rgb(0x93, 0xba, 0xed) }
+    if ef == "high" { return ui.tokens.PackedColor.rgb(0xb7, 0x9c, 0xff) }
+    if ef == "max" || ef == "xhigh" { return ui.tokens.PackedColor.rgb(0xf5, 0x8f, 0x6f) }
+    ui.tokens.PackedColor.default()
+}
+
+/// Recolors the semantic theme for the active effort: accent inks plus subtly tinted raised and
+/// selected surfaces, so effort is visible across header, input, status, assistant and tool cards.
+fn effort_theme(base: tui.Theme, effort: str) -> tui.Theme {
+    let accent: ui.tokens.PackedColor = effort_accent(effort)
+    if accent.is_default() { return base }
+    let th = base
+    th.accent = tui.InkPen { foreground: accent, attributes: base.accent.attributes }
+    th.raised = ui.tokens.PackedColor.tint(base.raised, accent, 22u8)
+    th.selected = ui.tokens.PackedColor.tint(base.selected, accent, 48u8)
+    th.border_focus = accent
+    th
+}
+
+fn entry_effort(s: State, e: Entry) -> str {
+    if e.effort.len() > 0u64 { return e.effort.clone() }
+    if e.who == "writ" || e.who == "tool" || e.who == "you" {
+        if s.turn_effort.len() > 0u64 { return s.turn_effort.clone() }
+        if s.current_effort.len() > 0u64 { return s.current_effort.clone() }
+    }
+    e.effort.clone()
+}
+
+fn draw_undo_buttons(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
+    if s.busy || s.undo_confirm_index >= 0i64 || s.transcript_rows == 0u64 || s.transcript_w < 2u64 { return }
+    let vis_start: u64 = s.scroll.to_u64()
+    let vis_end: u64 = vis_start + s.transcript_rows
+    let count: i64 = s.messages.to_i64()
+    let pill_bg: ui.tokens.PackedColor = ui.tokens.PackedColor.tint(th.raised, th.accent.foreground, 60u8)
+    for h in s.undo_hits {
+        if h.msg_index < 0i64 || h.msg_index >= count { continue }
+        if h.content_row < vis_start || h.content_row >= vis_end { continue }
+        let screen_row: u64 = s.transcript_top + (h.content_row - vis_start)
+        let x: u64 = s.transcript_w - 2u64
+        let x16: i16 = if x > 32767u64 { 32767i16 } else { x.to_i16() }
+        let y16: i16 = if screen_row > 32767u64 { 32767i16 } else { screen_row.to_i16() }
+        v.overlay("undo-${h.entry_index}", tui.Overlay {
+            anchor: .Absolute,
+            offset_x: x16,
+            offset_y: y16,
+            width: .fixed(2),
+            height: .fixed(1),
+            backdrop: false,
+            trap_focus: false,
+            focusable: false,
+            background: pill_bg,
+        }) { iv =>
+            iv.text("↶ ", .{
+                width: .fixed(2),
+                height: .fixed(1),
+                foreground: th.accent.foreground,
+                background: pill_bg,
+                bold: true,
+            })
+            iv.on_click(UiMsg.UndoRequest { index: h.msg_index })
+        }
+    }
+}
+
+fn draw_undo_confirm(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
+    if s.undo_confirm_index < 0i64 { return }
+    let preview_raw: str = s.undo_confirm_text.replace("\n", " ")
+    let preview: str = clip_line(preview_raw, 38u64)
+    v.overlay("undo-confirm", tui.Overlay {
+        anchor: .Center,
+        width: .fixed(46),
+        height: .Hug,
+        padding: .xy(2, 1),
+        border: .Rounded,
+        border_color: th.border_focus,
+        background: th.overlay,
+        backdrop: true,
+        backdrop_alpha: 120u8,
+    }) { iv =>
+        iv.text("撤销这条消息及其之后的内容？", .{ foreground: th.text.foreground, bold: true })
+        iv.text_untrusted("› ${preview}", .{ width: .Fill, foreground: th.quiet.foreground })
+        iv.row_keyed("undo-actions", width: .Fill, height: .fixed(1), gap: 1, align: .Center, justify: .End, background: th.overlay) { iv =>
+            iv.button("undo-yes", "是", UiMsg.UndoConfirm, tui.ButtonOptions {
+                foreground: th.base,
+                background: th.accent.foreground,
+                padding: tui.Insets.x(1),
+                bold: true,
+                emphasis: .Primary,
+            })
+            iv.button("undo-no", "否", UiMsg.UndoCancel, tui.ButtonOptions {
+                foreground: th.quiet.foreground,
+                background: th.raised,
+                padding: tui.Insets.x(1),
+            })
+        }
+    }
+}
+
+fn draw_jump_indicator(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
+    if !s.transcript_scrollable || s.transcript_rows == 0u64 || s.transcript_w == 0u64 { return }
+    let maxs: u64 = s.transcript_max_scroll
+    if s.scroll.to_u64() >= maxs { return }
+    let label: str = " ↓ Jump to latest message · Ctrl+End "
+    let lw: u64 = ui.tokens.str_width_with(label, s.transcript_wm)
+    let w: u64 = if lw > s.transcript_w { s.transcript_w } else { lw }
+    if w == 0u64 { return }
+    let x: u64 = (s.transcript_w - w) / 2u64
+    let y: u64 = s.transcript_top + s.transcript_rows - 1u64
+    let pill_bg: ui.tokens.PackedColor = ui.tokens.PackedColor.tint(th.raised, th.accent.foreground, 104u8)
+    let w16: u16 = if w > 65535u64 { 65535u16 } else { w.to_u16() }
+    let x16: i16 = if x > 32767u64 { 32767i16 } else { x.to_i16() }
+    let y16: i16 = if y > 32767u64 { 32767i16 } else { y.to_i16() }
+    v.overlay("jump-latest", tui.Overlay {
+        anchor: .Absolute,
+        offset_x: x16,
+        offset_y: y16,
+        width: .fixed(w16),
+        height: .fixed(1),
+        backdrop: false,
+        trap_focus: false,
+        focusable: false,
+        background: pill_bg,
+    }) { iv =>
+        iv.text(label, .{
+            width: .fixed(w16),
+            height: .fixed(1),
+            foreground: th.text.foreground,
+            background: pill_bg,
+            bold: true,
+        })
+        iv.on_click(UiMsg.JumpLatest)
+    }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
+    let base_th = v.theme()
+    let th = effort_theme(base_th, s.current_effort)
+    let rows: u64 = v.height().to_u64()
+    let cols: u64 = v.width().to_u64()
+    let wm: ui.tokens.WidthMethod = v.width_method
+    let input_w: u64 = if cols > 8u64 { cols - 4u64 } else { 4u64 }
+    s.input.set_width_method(wm)
+    let input_layout: InputLayout = wrapped_input_layout(s, input_w, wm)
+    let in_rows: u64 = if input_layout.rows > 5u64 { 5u64 } else { input_layout.rows }
+    let p_rows: u64 = panel_rows(s)
+    let s_rows: u64 = suggestion_rows(s)
+    let fixed_rows: u64 = 3u64 + in_rows + p_rows + s_rows
+    let viewport: u64 = if rows > fixed_rows { rows - fixed_rows } else { 1u64 }
+    // With no scrollbar the text gets cols-4; an overflowing transcript reserves one scrollbar
+    // column, so rebuild at cols-5 for the exact bottom offset and the selection projection.
+    let w_no_bar: u64 = if cols > 4u64 { cols - 4u64 } else { 8u64 }
+    let hits_no: Vec<UndoHit> = []
+    let lines_no: Vec<str> = build_transcript_lines(s, w_no_bar, wm, mut hits_no)
+    let overflow: bool = lines_no.len() > viewport
+    let content_w: u64 = if overflow {
+        if cols > 5u64 { cols - 5u64 } else { 8u64 }
+    } else {
+        w_no_bar
+    }
+    let hits: Vec<UndoHit> = []
+    let lines: Vec<str> = if overflow { build_transcript_lines(s, content_w, wm, mut hits) } else { lines_no }
+    if !overflow { hits = hits_no }
+    let content_h: u64 = lines.len()
+    let max_scroll: u64 = if content_h > viewport { content_h - viewport } else { 0u64 }
+    let max_scroll32: u32 = if max_scroll > 4_294_967_295u64 { 4_294_967_295u32 } else { max_scroll.to_u32() }
+    if s.follow_tail {
+        s.scroll = max_scroll32
+    } else if s.scroll > max_scroll32 {
+        s.scroll = max_scroll32
+    }
+    s.now_ns = v.now()
+    s.term_cols = cols
+    s.transcript_top = 1u64
+    s.transcript_rows = viewport
+    s.transcript_content_h = content_h
+    s.transcript_max_scroll = max_scroll
+    s.transcript_scrollable = max_scroll > 0u64
+    s.transcript_lines = lines
+    s.transcript_content_w = content_w
+    s.transcript_w = if overflow && cols > 0u64 { cols - 1u64 } else { cols }
+    s.transcript_wm = wm
+    s.undo_hits = hits
+    if !s.transcript_scrollable {
+        s.scrollbar_hover = false
+        s.scrollbar_dragging = false
+    }
+    s.tick += 1u64
+
+    let input_h: u16 = if in_rows > 65535u64 { 65535u16 } else { in_rows.to_u16() }
+
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+        // Header: brand, active model, and the loaded plugin ids.
+        v.row_keyed("header", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.raised) { v =>
+            v.text("writ", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+            v.text_untrusted(s.model, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            if s.session.len() > 0u64 {
+                v.text_untrusted(s.session, foreground: th.faint.foreground, attributes: th.faint.attributes)
+            }
+            v.spacer(.Fill, .fixed(1))
+            v.text_untrusted(s.plugins, foreground: th.faint.foreground, attributes: th.faint.attributes)
+        }
+
+        // Transcript: user blocks, assistant/error markers, tool cards, and info lines.
+        // The overlay scrollbar only reserves a column while content overflows; it stays hidden
+        // until wheel scrolling, becomes a thin thumb, and widens on hover/drag.
+        if s.transcript_scrollable {
+            v.row_keyed("transcript-row", width: .Fill, height: .Fill, gap: 0) { v =>
+                draw_transcript(mut v, s, base_th)
+                draw_scrollbar(mut v, s, th)
+            }
+        } else {
+            draw_transcript(mut v, s, base_th)
+        }
+
+        // Status row: spinner while working, cwd on the right.
+        v.row_keyed("status", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.base) { v =>
+            if s.hist_search_active {
+                let prefix: str = if s.hist_search_reverse { "bck-i-search" } else { "fwd-i-search" }
+                let raw_match: str = s.input.text()
+                let one_line: str = raw_match.replace("\n", " ")
+                let preview: str = clip_line(one_line, 42u64)
+                v.text("?", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+                v.text_untrusted("(${prefix}) `${s.hist_search_query}': ${preview}", .{ foreground: th.accent.foreground, attributes: th.accent.attributes })
+            } else if s.approval_id.len() > 0u64 {
+                v.text("?", foreground: th.warn.foreground, attributes: th.warn.attributes, bold: true)
+                v.text_untrusted(s.status, .{ foreground: th.warn.foreground, attributes: th.warn.attributes, bold: true })
+            } else if s.busy {
+                let glyph: str = tui.kit.spinner_glyph(s.tick % 10u64, .Braille)
+                v.text(glyph, foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+                v.text_untrusted(s.status, .{ foreground: th.accent.foreground, attributes: th.accent.attributes })
+            } else {
+                v.text_untrusted(s.status, .{ foreground: th.quiet.foreground, attributes: th.quiet.attributes })
+            }
+            v.spacer(.Fill, .fixed(1))
+            v.text_untrusted("~${s.tokens} tok · ${s.messages} msg", .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
+            v.text_untrusted(s.cwd, .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
+        }
+
+        // Prompt row: grows to 5 lines; focus gives the terminal cursor back for IME and caret.
+        v.row_keyed("input-row", width: .Fill, height: .fixed(input_h), gap: 1, padding: .x(1), background: th.raised, align: .Center) { v =>
+            v.text("›", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+            if s.input.is_empty() {
+                v.input_box("input", "Message writ...", tui.InputOptions {
+                    foreground: th.text.foreground,
+                    background: th.raised,
+                    placeholder_color: th.faint.foreground,
+                    border: .None,
+                    width: .Fill,
+                    height: .fixed(input_h),
+                    padding: tui.Insets.zero(),
+                    cursor_col: 0u32,
+                    cursor_row: 0u32,
+                    scroll_x: 0u32,
+                    scroll_y: 0u32,
+                    multiline: true,
+                    is_placeholder: true,
+                })
+            } else {
+                v.input_box("input", input_layout.display, tui.InputOptions {
+                    foreground: th.text.foreground,
+                    background: th.raised,
+                    placeholder_color: th.faint.foreground,
+                    border: .None,
+                    width: .Fill,
+                    height: .fixed(input_h),
+                    padding: tui.Insets.zero(),
+                    cursor_col: input_layout.cursor_col.to_u32(),
+                    cursor_row: input_layout.cursor_row.to_u32(),
+                    scroll_x: 0u32,
+                    scroll_y: input_layout.scroll_y.to_u32(),
+                    multiline: true,
+                })
+            }
+            if s.failed_prompt.len() > 0u64 {
+                v.button("retry-btn", "重试", UiMsg.Retry, tui.ButtonOptions {
+                    foreground: th.base,
+                    background: th.accent.foreground,
+                    padding: tui.Insets.x(1),
+                    bold: true,
+                    emphasis: .Primary,
+                })
+                v.button("cancel-btn", "取消", UiMsg.CancelFailed, tui.ButtonOptions {
+                    foreground: th.quiet.foreground,
+                    background: th.raised,
+                    padding: tui.Insets.x(1),
+                })
+            }
+        }
+
+        if s.panel != .None {
+            let ph: u16 = if p_rows > 65535u64 { 65535u16 } else { p_rows.to_u16() }
+            v.col_keyed("panel", width: .Fill, height: .fixed(ph), padding: .x(1), background: th.raised) { v =>
+                v.text(panel_title(s.panel), foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+                if s.panel_loading {
+                    v.text("loading...", .{ width: .Fill, foreground: th.quiet.foreground })
+                } else if s.panel_items.len() == 0u64 {
+                    v.text("(empty)", .{ width: .Fill, foreground: th.quiet.foreground })
+                } else {
+                    let total: u64 = s.panel_items.len()
+                    let visible: u64 = std.num.min<u64>(total, 6u64)
+                    let start: u64 = if s.panel_cursor >= visible { s.panel_cursor - visible + 1u64 } else { 0u64 }
+                    let end: u64 = std.num.min<u64>(total, start + visible)
+                    for i in start..end {
+                        let item = s.panel_items[i]
+                        if i == s.panel_cursor {
+                            v.row_keyed("panel-row-$i", width: .Fill, height: .fixed(1), background: th.selected) { v =>
+                                v.text_untrusted("› ${item.label}", .{ width: .Fill, foreground: th.text.foreground, bold: true })
+                            }
+                        } else {
+                            v.text_untrusted("  ${item.label}", .{ width: .Fill, foreground: th.quiet.foreground })
+                        }
+                    }
+                }
+                v.text(panel_hint(s.panel), .{ width: .Fill, foreground: th.faint.foreground })
+            }
+        }
+        if s.panel == .None && s.suggestions.len() > 0u64 && !s.hist_search_active {
+            let sh: u16 = if s_rows > 65535u64 { 65535u16 } else { s_rows.to_u16() }
+            v.col_keyed("suggestions", width: .Fill, height: .fixed(sh), padding: .x(1), background: th.raised) { v =>
+                let total: u64 = s.suggestions.len()
+                let visible: u64 = std.num.min<u64>(total, 5u64)
+                let start: u64 = if s.suggestion_cursor >= visible { s.suggestion_cursor - visible + 1u64 } else { 0u64 }
+                let end: u64 = std.num.min<u64>(total, start + visible)
+                for i in start..end {
+                    let item = s.suggestions[i]
+                    if i == s.suggestion_cursor {
+                        v.row_keyed("sug-row-$i", width: .Fill, height: .fixed(1), background: th.selected) { v =>
+                            v.text_untrusted("› ${item.label}", .{ width: .Fill, foreground: th.text.foreground, bold: true })
+                        }
+                    } else {
+                        v.text_untrusted("  ${item.label}", .{ width: .Fill, foreground: th.quiet.foreground })
+                    }
+                }
+            }
+        }
+
+        // Key hints.
+        v.row_keyed("hints", width: .Fill, height: .fixed(1), padding: .x(1), background: th.base) { v =>
+            let key_st: tui.Style = .{ foreground: th.accent.foreground, bold: true }
+            let txt_st: tui.Style = .{ foreground: th.faint.foreground }
+            v.rich { v =>
+                v.span("Enter", key_st)
+                v.span(" send  ", txt_st)
+                v.span("Tab", key_st)
+                v.span(" complete  ", txt_st)
+                v.span("Shift+Enter", key_st)
+                v.span(" newline  ", txt_st)
+                v.span("↑↓/wheel", key_st)
+                v.span(" scroll/history  ", txt_st)
+                v.span("Ctrl-T", key_st)
+                v.span(" effort  ", txt_st)
+                v.span("Ctrl-C", key_st)
+                v.span(" stop", txt_st)
+            }
+        }
+
+        draw_selection(mut v, s, th)
+        draw_undo_buttons(mut v, s, th)
+        draw_jump_indicator(mut v, s, th)
+        draw_undo_confirm(mut v, s, th)
+    }
+}
+
+fn add_history(mut s: State, text: str) {
+    let n: u64 = s.history.len()
+    if n == 0u64 || s.history[n - 1u64] != text {
+        s.history.push(text.clone())
+    }
+}
+
+fn browse_history(mut s: State, up: bool) -> bool {
+    let n: i64 = s.history.len().to_i64()
+    if n == 0i64 { return false }
+    if up {
+        if s.history_ix == -1i64 {
+            s.history_draft = s.input.text().clone()
+            s.history_ix = n - 1i64
+        } else if s.history_ix > 0i64 {
+            s.history_ix -= 1i64
+        }
+        let idx: u64 = s.history_ix.to_u64()
+        s.input.set_text(s.history[idx].clone())
+        true
+    } else {
+        if s.history_ix == -1i64 { return false }
+        if s.history_ix + 1i64 >= n {
+            s.history_ix = -1i64
+            let draft: str = s.history_draft.clone()
+            s.input.set_text(draft)
+        } else {
+            s.history_ix += 1i64
+            let idx: u64 = s.history_ix.to_u64()
+            s.input.set_text(s.history[idx].clone())
+        }
+        true
+    }
+}
+
+// --- Readline / editline support for the prompt input -------------------------------
+
+priv fn rl_key_is_letter(code: u32, letter: u32) -> bool {
+    let lower = if letter >= 'A' && letter <= 'Z' { letter + 32u32 } else { letter }
+    if code == lower { return true }
+    if code == lower - 32u32 { return true }
+    if lower >= 'a' && lower <= 'z' && code == lower - 96u32 { return true }
+    false
+}
+
+priv fn rl_is_space(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+        || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn rl_is_word(c: u32) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+        return true
+    }
+    if c < 128 { return false }
+    if rl_is_space(c) { return false }
+    if (c >= 0x2000 && c <= 0x206F) || (c >= 0x2190 && c <= 0x2BFF)
+        || (c >= 0x3000 && c <= 0x303F) || (c >= 0x1F000 && c <= 0x1FAFF) {
+        return false
+    }
+    true
+}
+
+priv fn rl_class_at(text: str, at: u64) -> u8 {
+    if at >= text.len() { return 0u8 }
+    let c: u32 = text.scalar_at(at)
+    if rl_is_space(c) { 1u8 } else if rl_is_word(c) { 2u8 } else { 3u8 }
+}
+
+priv fn rl_prev_word(text: str, at: u64) -> u64 {
+    let p = if at > text.len() { text.len() } else { at }
+    while p > 0u64 {
+        let q = std.text.prev_grapheme(text, p)
+        if rl_class_at(text, q) != 1u8 { break }
+        p = q
+    }
+    if p == 0u64 { return 0u64 }
+    let q0 = std.text.prev_grapheme(text, p)
+    let cls = rl_class_at(text, q0)
+    while p > 0u64 {
+        let q = std.text.prev_grapheme(text, p)
+        if rl_class_at(text, q) != cls { break }
+        p = q
+    }
+    p
+}
+
+priv fn rl_next_word(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let p = if at > n { n } else { at }
+    while p < n {
+        if rl_class_at(text, p) != 1u8 { break }
+        p = std.text.next_grapheme(text, p)
+    }
+    if p >= n { return n }
+    let cls = rl_class_at(text, p)
+    while p < n {
+        if rl_class_at(text, p) != cls { break }
+        p = std.text.next_grapheme(text, p)
+    }
+    p
+}
+
+priv fn rl_line_start(text: str, at: u64) -> u64 {
+    let p = if at > text.len() { text.len() } else { at }
+    let i = p
+    while i > 0u64 {
+        if text.byte(i - 1u64) == '\n' { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+/// Byte offset of the line content end (before CR/LF) containing `at`.
+priv fn rl_line_end(text: str, at: u64) -> u64 {
+    let p = if at > text.len() { text.len() } else { at }
+    let i = p
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            if i > 0u64 && text.byte(i - 1u64) == '\r' { return i - 1u64 }
+            return i
+        }
+        i += 1u64
+    }
+    text.len()
+}
+
+/// Byte offset of the newline terminator at/after `at`, or text.len().
+priv fn rl_newline_pos(text: str, at: u64) -> u64 {
+    let p = if at > text.len() { text.len() } else { at }
+    let i = p
+    while i < text.len() {
+        if text.byte(i) == '\n' { return i }
+        i += 1u64
+    }
+    text.len()
+}
+
+priv fn rl_reset_kill(mut s: State) {
+    s.kill_pending = false
+    s.yank_valid = false
+}
+
+priv fn rl_kill_add(mut s: State, text: str, prepend: bool) {
+    if text.len() == 0u64 { return }
+    let n: u64 = s.kill_ring.len()
+    if s.kill_pending && n > 0u64 {
+        let idx: u64 = n - 1u64
+        let old: str = s.kill_ring[idx].clone()
+        s.kill_ring[idx] = if prepend { "${text}${old}" } else { "${old}${text}" }
+        s.kill_ring_ix = idx.to_i64()
+    } else {
+        s.kill_ring.push(text.clone())
+        s.kill_ring_ix = (s.kill_ring.len() - 1u64).to_i64()
+    }
+    s.kill_pending = true
+    s.yank_valid = false
+}
+
+priv fn rl_kill_range(mut s: State, start: u64, end: u64, prepend: bool) -> bool {
+    if end <= start { return false }
+    let text: str = s.input.text()
+    let piece: str = text[start..end].clone()
+    let changed: bool = s.input.replace_range(start, end, "")
+    if !changed { return false }
+    rl_kill_add(mut s, piece, prepend)
+    true
+}
+
+priv fn rl_kill_to_end(mut s: State) -> bool {
+    let text: str = s.input.text()
+    let p: u64 = s.input.caret()
+    let ce: u64 = rl_line_end(text, p)
+    let nl: u64 = rl_newline_pos(text, p)
+    let end: u64 = if p < ce { ce } else if nl < text.len() { nl + 1u64 } else { ce }
+    rl_kill_range(mut s, p, end, false)
+}
+
+priv fn rl_kill_to_start(mut s: State) -> bool {
+    let text: str = s.input.text()
+    let p: u64 = s.input.caret()
+    let start: u64 = rl_line_start(text, p)
+    rl_kill_range(mut s, start, p, true)
+}
+
+priv fn rl_kill_prev_word(mut s: State) -> bool {
+    let text: str = s.input.text()
+    let p: u64 = s.input.caret()
+    let target: u64 = rl_prev_word(text, p)
+    rl_kill_range(mut s, target, p, true)
+}
+
+priv fn rl_kill_next_word(mut s: State) -> bool {
+    let text: str = s.input.text()
+    let p: u64 = s.input.caret()
+    let target: u64 = rl_next_word(text, p)
+    rl_kill_range(mut s, p, target, false)
+}
+
+priv fn rl_yank(mut s: State) -> bool {
+    let n: u64 = s.kill_ring.len()
+    if n == 0u64 { return false }
+    let idx: u64 = n - 1u64
+    s.kill_ring_ix = idx.to_i64()
+    let text: str = s.kill_ring[idx].clone()
+    let start: u64 = s.input.caret()
+    let changed: bool = s.input.insert(text)
+    if changed {
+        s.yank_start = start
+        s.yank_end = start + text.len()
+        s.yank_valid = true
+    }
+    s.kill_pending = false
+    changed
+}
+
+priv fn rl_yank_pop(mut s: State) -> bool {
+    let n: i64 = s.kill_ring.len().to_i64()
+    if !s.yank_valid || n <= 0i64 { return false }
+    let cur: i64 = if s.kill_ring_ix < 0i64 { n - 1i64 } else { s.kill_ring_ix }
+    let next: i64 = if cur <= 0i64 { n - 1i64 } else { cur - 1i64 }
+    let text: str = s.kill_ring[next.to_u64()].clone()
+    let start: u64 = s.yank_start
+    let end: u64 = s.yank_end
+    let changed: bool = s.input.replace_range(start, end, text)
+    if changed {
+        s.kill_ring_ix = next
+        s.yank_end = start + text.len()
+        s.yank_valid = true
+    }
+    s.kill_pending = false
+    changed
+}
+
+priv fn rl_transpose_chars(mut s: State) -> bool {
+    let text: str = s.input.text()
+    let len: u64 = text.len()
+    if len < 2u64 { return false }
+    let p: u64 = s.input.caret()
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    if p == 0u64 {
+        let a_end = std.text.next_grapheme(text, 0u64)
+        end = std.text.next_grapheme(text, a_end)
+        let b = text[a_end..end].clone()
+        let a = text[0u64..a_end].clone()
+        let changed: bool = s.input.replace_range(0u64, end, "${b}${a}")
+        if changed { rl_reset_kill(mut s) }
+        return changed
+    }
+    if p >= len {
+        let b_start = std.text.prev_grapheme(text, len)
+        start = std.text.prev_grapheme(text, b_start)
+        end = len
+        let a = text[start..b_start].clone()
+        let b = text[b_start..end].clone()
+        let changed: bool = s.input.replace_range(start, end, "${b}${a}")
+        if changed { rl_reset_kill(mut s) }
+        return changed
+    }
+    let a_start = std.text.prev_grapheme(text, p)
+    let b_end = std.text.next_grapheme(text, p)
+    start = a_start
+    end = b_end
+    let a = text[a_start..p].clone()
+    let b = text[p..b_end].clone()
+    let changed: bool = s.input.replace_range(a_start, b_end, "${b}${a}")
+    if changed { rl_reset_kill(mut s) }
+    changed
+}
+
+priv fn rl_hist_search_scan(mut s: State, reverse: bool, restarted: bool) -> bool {
+    let n: i64 = s.history.len().to_i64()
+    if n <= 0i64 { return false }
+    s.hist_search_reverse = reverse
+    let start: i64 = if restarted || s.hist_search_index < 0i64 {
+        if reverse { n - 1i64 } else { 0i64 }
+    } else if reverse {
+        s.hist_search_index - 1i64
+    } else {
+        s.hist_search_index + 1i64
+    }
+    let q: str = std.text.lower(s.hist_search_query)
+    let i = start
+    while i >= 0i64 && i < n {
+        let hay: str = std.text.lower(s.history[i.to_u64()])
+        if q.len() == 0u64 || hay.contains(q) {
+            s.hist_search_index = i
+            s.input.set_text(s.history[i.to_u64()].clone())
+            return true
+        }
+        i = if reverse { i - 1i64 } else { i + 1i64 }
+    }
+    false
+}
+
+priv fn rl_hist_search_start(mut s: State, reverse: bool) {
+    if s.history.len() == 0u64 {
+        s.status = "no history"
+        return
+    }
+    rl_reset_kill(mut s)
+    s.suggestions = []
+    s.suggestion_cursor = 0u64
+    s.hist_search_active = true
+    s.hist_search_reverse = reverse
+    s.hist_search_query = ""
+    s.hist_search_draft = s.input.text().clone()
+    s.hist_search_index = -1i64
+    let found: bool = rl_hist_search_scan(mut s, reverse, true)
+    if !found {
+        let draft: str = s.hist_search_draft.clone()
+        s.input.set_text(draft)
+    }
+}
+
+priv fn rl_hist_search_type(mut s: State, code: u32) -> bool {
+    let ch: str = std.text.from_scalar(code)
+    s.hist_search_query.push(ch)
+    s.hist_search_index = -1i64
+    rl_hist_search_scan(mut s, s.hist_search_reverse, true)
+    true
+}
+
+priv fn rl_hist_search_backspace(mut s: State) -> bool {
+    let q: str = s.hist_search_query
+    if q.len() == 0u64 { return false }
+    let prev: u64 = std.text.prev_grapheme(q, q.len())
+    s.hist_search_query = q[0u64..prev].clone()
+    s.hist_search_index = -1i64
+    let _ = rl_hist_search_scan(mut s, s.hist_search_reverse, true)
+    true
+}
+
+priv fn rl_hist_search_accept(mut s: State) {
+    s.hist_search_active = false
+    s.hist_search_query = ""
+    s.hist_search_draft = ""
+    s.hist_search_index = -1i64
+}
+
+priv fn rl_hist_search_cancel(mut s: State) {
+    let draft: str = s.hist_search_draft.clone()
+    s.hist_search_active = false
+    s.hist_search_query = ""
+    s.hist_search_draft = ""
+    s.hist_search_index = -1i64
+    s.input.set_text(draft)
+}
+
+fn slash_command_table() -> Vec<PanelItem> {
+    [
+        PanelItem { label: "/help — list commands and keys", value: "/help" },
+        PanelItem { label: "/model — switch model", value: "/model" },
+        PanelItem { label: "/effort — set thinking effort", value: "/effort" },
+        PanelItem { label: "/approve — cycle approval policy", value: "/approve" },
+        PanelItem { label: "/sessions — list and resume sessions", value: "/sessions" },
+        PanelItem { label: "/resume <id> — resume a saved session", value: "/resume" },
+        PanelItem { label: "/new — start a fresh session", value: "/new" },
+        PanelItem { label: "/jobs — background jobs panel", value: "/jobs" },
+        PanelItem { label: "/compact — summarize older context", value: "/compact" },
+        PanelItem { label: "/clear — clear the current session", value: "/clear" },
+        PanelItem { label: "/quit — exit writ", value: "/quit" },
+    ]
+}
+
+/// Recomputes slash-command suggestions for the current input (commands only, no args/space yet).
+fn refresh_suggestions(mut s: State) {
+    s.suggestions = []
+    s.suggestion_cursor = 0u64
+    let text: str = s.input.text().trim().clone()
+    if text.len() == 0u64 || !text.starts_with("/") { return }
+    if text.contains(" ") || text.contains("\n") || text.contains("\t") { return }
+    for item in slash_command_table() {
+        if item.value.starts_with(text) {
+            s.suggestions.push(item.clone())
+        }
+    }
+}
+
+/// Only registered slash commands are intercepted; any other input (for example an absolute path
+/// like `/tmp/hello.txt里是什么？`) is a normal prompt sent to the model.
+fn is_known_command(text: str) -> bool {
+    if text == "/help" || text == "/quit" || text == "/clear" || text == "/model" {
+        return true
+    }
+    if text == "/sessions" || text == "/new" || text == "/compact" || text == "/resume" || text == "/jobs" || text == "/effort" || text == "/approve" {
+        return true
+    }
+    text.starts_with("/model ") || text.starts_with("/resume ")
+}
+
+fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Action {
+    if text == "/quit" {
+        return .Quit
+    }
+    if text == "/clear" {
+        s.entries.clear()
+        s.scroll = 0u32
+        s.follow_tail = true
+        s.streaming = false
+        s.busy = false
+        s.status = "ready"
+        let _ = sink.send(Job.Reset)
+        return .Redraw
+    }
+    if text == "/model" {
+        s.panel = .Models
+        s.panel_items = []
+        s.panel_cursor = 0u64
+        s.panel_loading = true
+        s.status = "loading models..."
+        s.busy = true
+        let _ = sink.send(Job.ListModels)
+        return .Redraw
+    }
+    if text.starts_with("/model ") {
+        let spec: str = text[7u64..text.len()].trim().clone()
+        if spec.len() == 0u64 {
+            s.entries.push(Entry { who: "info", text: "usage: /model <id> [low|medium|high|max]" })
+            return .Redraw
+        }
+        s.status = "switching model..."
+        s.busy = true
+        let _ = sink.send(Job.SetModel { spec })
+        return .Redraw
+    }
+    if text == "/sessions" {
+        s.panel = .Sessions
+        s.panel_items = []
+        s.panel_cursor = 0u64
+        s.panel_loading = true
+        s.status = "loading sessions..."
+        s.busy = true
+        let _ = sink.send(Job.ListSessions)
+        return .Redraw
+    }
+    if text == "/jobs" {
+        s.panel = .Jobs
+        s.panel_items = []
+        s.panel_cursor = 0u64
+        s.panel_loading = true
+        s.status = "loading jobs..."
+        s.busy = true
+        let _ = sink.send(Job.ListJobs)
+        return .Redraw
+    }
+    if text == "/resume" {
+        s.entries.push(Entry { who: "info", text: "usage: /resume <id>   (see /sessions for ids)" })
+        return .Redraw
+    }
+    if text.starts_with("/resume ") {
+        let id: str = text[8u64..text.len()].trim().clone()
+        if id.len() == 0u64 {
+            s.entries.push(Entry { who: "info", text: "usage: /resume <id>" })
+            return .Redraw
+        }
+        s.status = "loading session ${id}..."
+        s.busy = true
+        let _ = sink.send(Job.Resume { id })
+        return .Redraw
+    }
+    if text == "/new" {
+        s.status = "creating session..."
+        s.busy = true
+        let _ = sink.send(Job.NewSession)
+        return .Redraw
+    }
+    if text == "/compact" {
+        s.status = "compacting context..."
+        s.busy = true
+        let _ = sink.send(Job.Compact)
+        return .Redraw
+    }
+    if text == "/effort" {
+        s.panel = .Efforts
+        s.panel_items = []
+        s.panel_cursor = 0u64
+        s.panel_loading = true
+        s.status = "loading efforts..."
+        s.busy = true
+        let _ = sink.send(Job.ListEfforts)
+        return .Redraw
+    }
+    if text == "/approve" {
+        let next: str = approval_mode_next(s.approval_mode)
+        s.approval_mode = next.clone()
+        let detail: str = if next == "dangerous" {
+            "only risky bash commands need y/n"
+        } else if next == "all" {
+            "every bash/edit/write needs y/n"
+        } else {
+            "all tools run without approval (default)"
+        }
+        let _ = sink.send(Job.SetApprovalMode { mode: next.clone() })
+        s.entries.push(Entry { who: "info", text: "approval mode: ${next} (${detail})" })
+        return .Redraw
+    }
+    if text == "/help" {
+        s.entries.push(Entry { who: "info", text: "commands: /help  /model  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\nkeys: Enter send, Shift+Enter newline, Tab complete, Esc clear, PgUp/PgDn or wheel scroll, Ctrl-T effort, Ctrl-E tools, Ctrl-C stop/quit." })
+        return .Redraw
+    }
+    .Redraw
+}
+
+fn failure_kind(kind: writ.core.ModelErrorKind) -> str {
+    match kind {
+        .Auth => "authentication/forbidden",
+        .RateLimit => "rate limited",
+        .Quota => "quota/balance exhausted",
+        .Network => "network/service unreachable",
+        .Server => "provider server error",
+        .Cancelled => "cancelled",
+        .Unknown => "",
+    }
+}
+
+fn failure_note(kind: writ.core.ModelErrorKind, restored: bool) -> str {
+    let label: str = failure_kind(kind)
+    if label.len() == 0u64 { return "" }
+    let where: str = if restored {
+        "not added to conversation history; prompt restored to input for retry"
+    } else {
+        "not added to conversation history; prompt kept in input history (Up/Ctrl+R)"
+    }
+    return "\n[${label} — ${where}]"
+}
+
+fn failure_status(kind: writ.core.ModelErrorKind, restored: bool) -> str {
+    let label: str = failure_kind(kind)
+    let suffix: str = if restored { "prompt restored" } else { "see input history" }
+    if label.len() > 0u64 {
+        "error: ${label}; ${suffix}"
+    } else if restored {
+        "error; prompt restored"
+    } else {
+        "error"
+    }
+}
+
+fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Action {
+    let prompt: str = text.trim().clone()
+    if prompt.len() == 0u64 { return .Redraw }
+    s.failed_prompt = ""
+    s.inflight_prompt = ""
+    s.turn_effort = s.current_effort.clone()
+    add_history(mut s, prompt)
+    s.entries.push(Entry { who: "you", text: prompt.clone(), effort: s.turn_effort.clone(), msg_index: s.messages.to_i64() })
+    s.inflight_prompt = prompt.clone()
+    s.status = "thinking..."
+    s.busy = true
+    s.streaming = false
+    s.follow_tail = true
+    let _ = sink.send(Job.Ask { text: prompt, cwd: s.cwd.clone() })
+    .Redraw
+}
+
+fn flush_pending_retry(mut s: State, sink: std.sync.Sink<Job>) {
+    if s.pending_retry_prompt.len() == 0u64 { return }
+    let prompt: str = s.pending_retry_prompt.clone()
+    s.pending_retry_prompt = ""
+    let _out = start_ask(mut s, prompt, sink)
+    refresh_suggestions(mut s)
+}
+
+fn flush_pending_rewind(mut s: State, sink: std.sync.Sink<Job>) {
+    if s.pending_rewind_index < 0i64 { return }
+    let idx: u64 = s.pending_rewind_index.to_u64()
+    s.pending_rewind_index = -1i64
+    s.busy = true
+    s.status = "rewinding history..."
+    let _ = sink.send(Job.Rewind { index: idx })
+    refresh_suggestions(mut s)
+}
+
+fn submit(mut s: State, sink: std.sync.Sink<Job>) -> tui.Action {
+    let text: str = s.input.text().trim().clone()
+    s.inflight_prompt = ""
+    s.failed_prompt = ""
+    s.pending_retry_prompt = ""
+    s.input.clear()
+    s.history_ix = -1i64
+    s.history_draft = ""
+    rl_reset_kill(mut s)
+    s.kill_pending = false
+    s.hist_search_active = false
+    s.hist_search_query = ""
+    s.hist_search_draft = ""
+    s.hist_search_index = -1i64
+    if text.len() == 0u64 { return .Redraw }
+    if text.starts_with("/") && is_known_command(text) {
+        return slash_command(mut s, text, sink)
+    }
+    start_ask(mut s, text, sink)
+}
+
+fn is_interrupt_key(ev: terminal.Event) -> bool {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return false }
+            if code == terminal.KEY_ESCAPE { return (mods & tui.engine.KEY_MOD_MASK) == 0u8 }
+            (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3)
+        },
+        _ => false,
+    }
+}
+
+fn panel_move(mut s: State, delta: i64) {
+    let n: i64 = s.panel_items.len().to_i64()
+    if n <= 0i64 { s.panel_cursor = 0u64; return }
+    let next: i64 = s.panel_cursor.to_i64() + delta
+    let clamped: i64 = if next < 0i64 { 0i64 } else if next >= n { n - 1i64 } else { next }
+    s.panel_cursor = clamped.to_u64()
+}
+
+fn close_panel(mut s: State) {
+    s.panel = .None
+    s.panel_items = []
+    s.panel_cursor = 0u64
+    s.panel_loading = false
+    s.status = "ready"
+    s.busy = false
+}
+
+fn handle_panel_key(mut s: State, ev: terminal.Event, sink: std.sync.Sink<Job>) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl_c: bool = (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3)
+            if code == terminal.KEY_ESCAPE || code == 'q' || ctrl_c {
+                close_panel(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_UP || code == 'k' {
+                panel_move(mut s, -1i64)
+                return .Redraw
+            }
+            if code == terminal.KEY_DOWN || code == 'j' {
+                panel_move(mut s, 1i64)
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_UP {
+                panel_move(mut s, -5i64)
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                panel_move(mut s, 5i64)
+                return .Redraw
+            }
+            if s.panel is .Sessions && (code == 'n' || code == 'N') {
+                close_panel(mut s)
+                s.status = "creating session..."
+                s.busy = true
+                let _ = sink.send(Job.NewSession)
+                return .Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                if s.panel_items.len() == 0u64 { return .None }
+                let idx: u64 = std.num.min<u64>(s.panel_cursor, s.panel_items.len() - 1u64)
+                let item = s.panel_items[idx].clone()
+                match s.panel {
+                    .Jobs => {
+                        let id: str = item.value.clone()
+                        s.status = "killing ${id}..."
+                        let _ = sink.send(Job.KillJob { id })
+                        return .Redraw
+                    },
+                    .Sessions => {
+                        let id: str = item.value.clone()
+                        close_panel(mut s)
+                        s.status = "loading session ${id}..."
+                        s.busy = true
+                        let _ = sink.send(Job.Resume { id })
+                        return .Redraw
+                    },
+                    .Models => {
+                        let spec: str = item.value.clone()
+                        close_panel(mut s)
+                        s.status = "switching model..."
+                        s.busy = true
+                        let _ = sink.send(Job.SetModel { spec })
+                        return .Redraw
+                    },
+                    .Efforts => {
+                        let effort: str = item.value.clone()
+                        close_panel(mut s)
+                        s.status = "setting effort ${effort}..."
+                        s.busy = true
+                        let _ = sink.send(Job.SetEffort { effort })
+                        return .Redraw
+                    },
+                    .None => (),
+                }
+            }
+            .None
+        },
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP {
+                panel_move(mut s, -1i64)
+                return .Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                panel_move(mut s, 1i64)
+                return .Redraw
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>) -> tui.Action {
+    if s.panel != .None {
+        return handle_panel_key(mut s, ev, sink)
+    }
+    match ev {
+        .Key { code, mods, kind, us_key, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if us_key is .Some(_) { s.saw_us_keys = true }
+            // An Enter queued for submit is canceled by any immediately following non-Enter key
+            // in the same burst (voice/IME commits can emit Enter before the next phrase).
+            if s.pending_submit {
+                let enter_like: bool = (code == terminal.KEY_ENTER || code == 10u32) && mods == 0u8
+                if !enter_like { s.pending_submit = false }
+            }
+            let extra_mods: u8 = tui.engine.KEY_EXTRA_MODS
+            let ctrl_only: bool = (mods & terminal.MOD_CTRL) != 0 && (mods & (terminal.MOD_ALT | terminal.MOD_SHIFT | extra_mods)) == 0u8
+            let alt_only: bool = (mods & terminal.MOD_ALT) != 0 && (mods & (terminal.MOD_CTRL | terminal.MOD_SHIFT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)) == 0u8
+            if ctrl_only && rl_key_is_letter(code, 'c') { return .Quit }
+            if s.undo_confirm_index >= 0i64 {
+                if mods == 0u8 && (code == terminal.KEY_ESCAPE || code == 'n' || code == 'N') {
+                    s.undo_confirm_index = -1i64
+                    s.undo_confirm_text = ""
+                    return .Redraw
+                }
+                if mods == 0u8 && (code == 'y' || code == 'Y' || code == terminal.KEY_ENTER) {
+                    s.pending_rewind_index = s.undo_confirm_index
+                    s.undo_confirm_index = -1i64
+                    s.undo_confirm_text = ""
+                    return .Redraw
+                }
+                return .None
+            }
+            // Incremental history search mode consumes typing/navigation while active.
+            if s.hist_search_active {
+                if ctrl_only && rl_key_is_letter(code, 'r') {
+                    let _ = rl_hist_search_scan(mut s, true, false)
+                    return .Redraw
+                }
+                if ctrl_only && rl_key_is_letter(code, 's') {
+                    let _ = rl_hist_search_scan(mut s, false, false)
+                    return .Redraw
+                }
+                if ctrl_only && rl_key_is_letter(code, 'g') {
+                    rl_hist_search_cancel(mut s)
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                }
+                if mods == 0u8 && code == terminal.KEY_ESCAPE {
+                    rl_hist_search_cancel(mut s)
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                }
+                if mods == 0u8 && code == terminal.KEY_ENTER {
+                    rl_hist_search_accept(mut s)
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                }
+                if (mods == 0u8 && code == terminal.KEY_BACKSPACE) || (ctrl_only && rl_key_is_letter(code, 'h')) {
+                    if rl_hist_search_backspace(mut s) { return .Redraw }
+                    return .None
+                }
+                if mods == 0u8 && code >= 32u32 && code != 127u32 && code <= 0x10FFFFu32
+                    && !(code >= 0x80u32 && code <= 0x9Fu32)
+                    && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+                    && !(code >= 0xE000u32 && code <= 0xF8FFu32)
+                    && !terminal.is_term_hazard(code) {
+                    let _ = rl_hist_search_type(mut s, code)
+                    return .Redraw
+                }
+                // Any other key accepts the current match and is processed normally.
+                rl_hist_search_accept(mut s)
+                refresh_suggestions(mut s)
+            }
+            if ctrl_only && rl_key_is_letter(code, 'd') && s.input.is_empty() { return .Quit }
+            if ctrl_only && rl_key_is_letter(code, 'e') && s.input.is_empty() {
+                s.expand_tools = !s.expand_tools
+                for i in 0..s.entries.len() {
+                    s.entries[i].expand_override = -1i8
+                }
+                return .Redraw
+            }
+            if ctrl_only && rl_key_is_letter(code, 't') && s.input.is_empty() {
+                s.status = "cycling effort..."
+                s.busy = true
+                let _ = sink.send(Job.CycleEffort)
+                return .Redraw
+            }
+            if mods == 0u8 && s.suggestions.len() > 0u64 && (code == terminal.KEY_UP || code == terminal.KEY_DOWN) {
+                let n: i64 = s.suggestions.len().to_i64()
+                let next: i64 = s.suggestion_cursor.to_i64() + (if code == terminal.KEY_UP { -1i64 } else { 1i64 })
+                let clamped: i64 = if next < 0i64 { 0i64 } else if next >= n { n - 1i64 } else { next }
+                s.suggestion_cursor = clamped.to_u64()
+                return .Redraw
+            }
+            if mods == 0u8 && code == terminal.KEY_TAB && s.suggestions.len() > 0u64 {
+                let idx: u64 = std.num.min<u64>(s.suggestion_cursor, s.suggestions.len() - 1u64)
+                let value: str = s.suggestions[idx].value.clone()
+                s.input.set_text(value)
+                refresh_suggestions(mut s)
+                return .Redraw
+            }
+            if mods == 0u8 && code == terminal.KEY_PAGE_UP {
+                s.follow_tail = false
+                s.scroll = if s.scroll > 6u32 { s.scroll - 6u32 } else { 0u32 }
+                return .Redraw
+            }
+            if mods == 0u8 && code == terminal.KEY_PAGE_DOWN {
+                s.follow_tail = false
+                s.scroll += 6u32
+                return .Redraw
+            }
+            if mods == 0u8 && code == terminal.KEY_UP {
+                let (_col, row) = s.input.cursor_coords()
+                if (s.history_ix != -1i64 || row == 0u64) && browse_history(mut s, true) {
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                }
+            }
+            if mods == 0u8 && code == terminal.KEY_DOWN {
+                let (_col, row) = s.input.cursor_coords()
+                let lines: u64 = s.input.line_count()
+                let last_row: u64 = if lines > 0u64 { lines - 1u64 } else { 0u64 }
+                if (s.history_ix != -1i64 || row >= last_row) && browse_history(mut s, false) {
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                }
+            }
+            if code == terminal.KEY_ENTER && mods == 0u8 && s.suggestions.len() > 0u64 {
+                // Like pi: Enter on an unfinished slash command applies the highlighted match
+                // (the first match by default) and runs that command.
+                let idx: u64 = std.num.min<u64>(s.suggestion_cursor, s.suggestions.len() - 1u64)
+                let chosen: str = s.suggestions[idx].value.clone()
+                s.input.set_text(chosen)
+                refresh_suggestions(mut s)
+                let out = submit(mut s, sink)
+                refresh_suggestions(mut s)
+                return out
+            }
+            if code == terminal.KEY_ENTER && mods == 0u8 {
+                let current: str = s.input.text()
+                if current.ends_with("\\") {
+                    let cut: u64 = current.len() - 1u64
+                    let prefix: str = current[0..cut].clone()
+                    s.input.set_text("${prefix}\n")
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                }
+            }
+            // Ctrl+P / Ctrl+N: up/down inside multiline or history at the edges.
+            if ctrl_only && rl_key_is_letter(code, 'p') {
+                let (_col, row) = s.input.cursor_coords()
+                if (s.history_ix != -1i64 || row == 0u64) && browse_history(mut s, true) {
+                    rl_reset_kill(mut s)
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                }
+                rl_reset_kill(mut s)
+                let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS })
+                return .Redraw
+            }
+            if ctrl_only && rl_key_is_letter(code, 'n') {
+                let (_col, row) = s.input.cursor_coords()
+                let lines: u64 = s.input.line_count()
+                let last_row: u64 = if lines > 0u64 { lines - 1u64 } else { 0u64 }
+                if (s.history_ix != -1i64 || row >= last_row) && browse_history(mut s, false) {
+                    rl_reset_kill(mut s)
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                }
+                rl_reset_kill(mut s)
+                let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+                return .Redraw
+            }
+            // Readline/editline keybindings: history search, motions, kills, yank, transpose, undo.
+            if ctrl_only && rl_key_is_letter(code, 'r') {
+                rl_hist_search_start(mut s, true)
+                return .Redraw
+            }
+            if ctrl_only && rl_key_is_letter(code, 's') {
+                rl_hist_search_start(mut s, false)
+                return .Redraw
+            }
+            if ctrl_only && (code == '_' || code == 31u32) {
+                rl_reset_kill(mut s)
+                let act_z = s.input.handle_key(tui.KeyEvent { code: 'z', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+                if act_z is .Changed { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if alt_only && rl_key_is_letter(code, 'z') {
+                rl_reset_kill(mut s)
+                let act_z = s.input.handle_key(tui.KeyEvent { code: 'z', mods: terminal.MOD_CTRL | terminal.MOD_SHIFT, kind: terminal.KEY_PRESS })
+                if act_z is .Changed { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ctrl_only && rl_key_is_letter(code, 'b') {
+                rl_reset_kill(mut s)
+                let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS })
+                return .Redraw
+            }
+            if ctrl_only && rl_key_is_letter(code, 'f') {
+                rl_reset_kill(mut s)
+                let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_RIGHT, mods: 0u8, kind: terminal.KEY_PRESS })
+                return .Redraw
+            }
+            if alt_only && rl_key_is_letter(code, 'b') {
+                rl_reset_kill(mut s)
+                let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
+                return .Redraw
+            }
+            if alt_only && rl_key_is_letter(code, 'f') {
+                rl_reset_kill(mut s)
+                let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_RIGHT, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
+                return .Redraw
+            }
+            if ctrl_only && rl_key_is_letter(code, 'h') {
+                rl_reset_kill(mut s)
+                let act_b = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_BACKSPACE, mods: 0u8, kind: terminal.KEY_PRESS })
+                if act_b is .Changed { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ctrl_only && rl_key_is_letter(code, 'd') {
+                rl_reset_kill(mut s)
+                let act_d = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_DELETE, mods: 0u8, kind: terminal.KEY_PRESS })
+                if act_d is .Changed { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ctrl_only && rl_key_is_letter(code, 'y') {
+                if rl_yank(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if alt_only && rl_key_is_letter(code, 'y') {
+                if rl_yank_pop(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ctrl_only && rl_key_is_letter(code, 'k') {
+                if rl_kill_to_end(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ctrl_only && rl_key_is_letter(code, 'u') {
+                if rl_kill_to_start(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ctrl_only && rl_key_is_letter(code, 'w') {
+                if rl_kill_prev_word(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if alt_only && rl_key_is_letter(code, 'd') {
+                if rl_kill_next_word(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ((alt_only || ctrl_only) && code == terminal.KEY_BACKSPACE) || (ctrl_only && (code == 8u32 || code == 127u32)) {
+                if rl_kill_prev_word(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if (ctrl_only || alt_only) && code == terminal.KEY_DELETE {
+                if rl_kill_next_word(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ctrl_only && rl_key_is_letter(code, 't') {
+                if rl_transpose_chars(mut s) { refresh_suggestions(mut s); return .Redraw }
+                return .None
+            }
+            if ctrl_only && rl_key_is_letter(code, 'l') {
+                return .Redraw
+            }
+            if ctrl_only && code == terminal.KEY_END {
+                s.follow_tail = true
+                let ms: u64 = s.transcript_max_scroll
+                s.scroll = if ms > 4_294_967_295u64 { 4_294_967_295u32 } else { ms.to_u32() }
+                return .Redraw
+            }
+            if ctrl_only && code == terminal.KEY_HOME {
+                s.follow_tail = false
+                s.scroll = 0u32
+                return .Redraw
+            }
+            // A Kitty-capable terminal tags physical keys with `us_key`; an Enter/newline event
+            // without that identity (e.g. raw LF/CR injected by a voice IME) is a line break, not
+            // an intentional submit.
+            if code == terminal.KEY_ENTER && mods == 0u8 && s.saw_us_keys && us_key is .None {
+                rl_reset_kill(mut s)
+                let _ = s.input.insert("\n")
+                refresh_suggestions(mut s)
+                return .Redraw
+            }
+            rl_reset_kill(mut s)
+            let act = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+            match act {
+                .Submit => {
+                    if s.defer_submit && us_key is .None {
+                        s.pending_submit = true
+                        return .None
+                    }
+                    s.pending_submit = false
+                    let out = submit(mut s, sink)
+                    refresh_suggestions(mut s)
+                    return out
+                },
+                .Changed => {
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                },
+                .Cancel => {
+                    s.input.clear()
+                    s.history_ix = -1i64
+                    refresh_suggestions(mut s)
+                    return .Redraw
+                },
+                .None => return .Redraw,
+            }
+        },
+        .Paste { span } => {
+            s.pending_submit = false
+            let start: u64 = span.off.to_u64()
+            let end: u64 = start + span.len.to_u64()
+            if end <= rx.len() {
+                let raw: str = std.text.from_utf8_lossy(rx[start..end])
+                rl_reset_kill(mut s)
+                let _ = s.input.paste(raw)
+                refresh_suggestions(mut s)
+                return .Redraw
+            }
+            return .None
+        },
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_LEAVE {
+                let changed: bool = s.scrollbar_hover || s.scrollbar_dragging || s.sel_press_active
+                s.scrollbar_hover = false
+                s.scrollbar_dragging = false
+                s.sel_press_active = false
+                s.sel_dragging = false
+                if changed { return .Redraw }
+                return .None
+            }
+            if kind == terminal.MOUSE_MOVE {
+                if s.scrollbar_dragging { return .None }
+                let inside = scrollbar_hit(s, col, row)
+                if inside != s.scrollbar_hover {
+                    s.scrollbar_hover = inside
+                    return .Redraw
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_PRESS && button == 0u8 {
+                if scrollbar_hit(s, col, row) {
+                    clear_selection(mut s)
+                    let (thumb_top, thumb_h) = scrollbar_thumb(s)
+                    let r = row.to_u64()
+                    let rel = if r < s.transcript_top { 0u64 } else { r - s.transcript_top }
+                    s.scrollbar_drag_offset = if rel >= thumb_top && rel < thumb_top + thumb_h {
+                        rel - thumb_top
+                    } else {
+                        thumb_h / 2u64
+                    }
+                    s.scrollbar_dragging = true
+                    s.scrollbar_hover = true
+                    apply_scrollbar_drag(mut s, row)
+                    return .Redraw
+                }
+                if point_in_transcript(s, row, col) {
+                    begin_selection(mut s, row, col)
+                    return .Redraw
+                }
+                if s.sel_active || s.sel_press_active {
+                    clear_selection(mut s)
+                    return .Redraw
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_DRAG {
+                if s.scrollbar_dragging {
+                    apply_scrollbar_drag(mut s, row)
+                    return .Redraw
+                }
+                if s.sel_press_active {
+                    s.sel_dragging = true
+                    let r = row.to_u64()
+                    if r < s.transcript_top && s.scroll > 0u32 {
+                        s.follow_tail = false
+                        s.scroll -= 1u32
+                    } else if r >= s.transcript_top + s.transcript_rows && s.scroll.to_u64() < s.transcript_max_scroll {
+                        s.follow_tail = false
+                        s.scroll += 1u32
+                    }
+                    update_selection_focus(mut s, row, col)
+                    return .Redraw
+                }
+                let inside = scrollbar_hit(s, col, row)
+                if inside != s.scrollbar_hover {
+                    s.scrollbar_hover = inside
+                    return .Redraw
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_RELEASE {
+                if s.scrollbar_dragging {
+                    s.scrollbar_dragging = false
+                    s.scrollbar_hover = scrollbar_hit(s, col, row)
+                    return .Redraw
+                }
+                if s.sel_press_active {
+                    if point_in_transcript(s, row, col) || s.sel_dragging {
+                        update_selection_focus(mut s, row, col)
+                    }
+                    s.sel_press_active = false
+                    s.sel_dragging = false
+                    if s.sel_valid {
+                        let text: str = selection_text(s)
+                        if text.len() > 0u64 && text.trim().len() > 0u64 {
+                            let n: u64 = text.len()
+                            s.pending_copy = text
+                            s.status = "copied ${n} chars"
+                        } else {
+                            s.sel_active = false
+                            s.sel_valid = false
+                        }
+                    } else {
+                        s.sel_active = false
+                        s.sel_valid = false
+                    }
+                    return .Redraw
+                }
+                return .None
+            }
+            if kind == terminal.MOUSE_SCROLL_UP {
+                s.follow_tail = false
+                s.scroll = if s.scroll > 3u32 { s.scroll - 3u32 } else { 0u32 }
+                s.scrollbar_visible_until = s.now_ns + SCROLLBAR_FADE_NS
+                return .Redraw
+            }
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                s.follow_tail = false
+                s.scroll += 3u32
+                s.scrollbar_visible_until = s.now_ns + SCROLLBAR_FADE_NS
+                return .Redraw
+            }
+            return .None
+        },
+        _ => return .None,
+    }
+}
+
+fn clear_streaming(mut s: State) {
+    if s.streaming && s.entries.len() > 0u64 {
+        let idx: u64 = s.entries.len() - 1u64
+        if s.entries[idx].streaming {
+            s.entries[idx].streaming = false
+        }
+    }
+    s.streaming = false
+}
+
+pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
+    match move msg {
+        .Delta { text } => {
+            if s.streaming && s.entries.len() > 0u64 && s.entries[s.entries.len() - 1u64].streaming {
+                let idx: u64 = s.entries.len() - 1u64
+                s.entries[idx].text.push(text.clone())
+            } else {
+                s.entries.push(Entry { who: "writ", text, streaming: true, effort: s.turn_effort.clone() })
+                s.streaming = true
+            }
+            s.busy = true
+            s.status = "responding..."
+            .Redraw
+        },
+        .ToolStart { id, name, arguments } => {
+            let title: str = tool_title(name, arguments)
+            s.entries.push(Entry { who: "tool", id, title, running: true, effort: s.turn_effort.clone() })
+            s.busy = true
+            s.status = "running ${name}..."
+            .Redraw
+        },
+        .ToolEnd { id, content, is_error } => {
+            let body: str = clip_text(content, 3000u64)
+            let found = false
+            let n: u64 = s.entries.len()
+            for i in 0..n {
+                if s.entries[i].who == "tool" && s.entries[i].id == id {
+                    s.entries[i].text = body.clone()
+                    s.entries[i].running = false
+                    s.entries[i].is_error = is_error
+                    found = true
+                }
+            }
+            if !found {
+                s.entries.push(Entry { who: "tool", id, title: "tool", text: body, running: false, is_error, effort: s.turn_effort.clone() })
+            }
+            s.status = "thinking..."
+            s.busy = true
+            .Redraw
+        },
+        .AssistantEnd { text } => {
+            let n: u64 = s.entries.len()
+            if n > 0u64 && s.entries[n - 1u64].who == "writ" && s.entries[n - 1u64].streaming {
+                s.entries[n - 1u64].text = text
+                s.entries[n - 1u64].streaming = false
+            } else if text.len() > 0u64 {
+                s.entries.push(Entry { who: "writ", text, effort: s.turn_effort.clone() })
+            }
+            s.streaming = false
+            s.busy = true
+            s.status = "thinking..."
+            .Redraw
+        },
+        .Done { text } => {
+            let n: u64 = s.entries.len()
+            if n > 0u64 && s.entries[n - 1u64].who == "writ" && s.entries[n - 1u64].streaming {
+                s.entries[n - 1u64].text = text
+                s.entries[n - 1u64].streaming = false
+            } else if !(n > 0u64 && s.entries[n - 1u64].who == "writ" && s.entries[n - 1u64].text == text) && text.len() > 0u64 {
+                // A fallback for non-streaming turns; streamed turns were already finalized by AssistantEnd.
+                s.entries.push(Entry { who: "writ", text, effort: s.turn_effort.clone() })
+            }
+            s.streaming = false
+            s.inflight_prompt = ""
+            s.failed_prompt = ""
+            s.turn_effort = ""
+            s.run_result = "done"
+            s.run_error = ""
+            s.status = "ready"
+            s.busy = false
+            .Redraw
+        },
+        .Retrying { attempt, max_retries, delay_ms, message } => {
+            // Drop partial streamed text from the failed attempt before the next try.
+            let n: u64 = s.entries.len()
+            if n > 0u64 && s.entries[n - 1u64].who == "writ" && s.entries[n - 1u64].streaming {
+                let _ = s.entries.try_pop()
+            }
+            s.streaming = false
+            s.busy = true
+            let wait_s: u64 = (delay_ms + 999u64) / 1000u64
+            let wait_txt: str = if delay_ms < 1000u64 { "${delay_ms}ms" } else { "${wait_s}s" }
+            s.status = "retry ${attempt}/${max_retries} in ${wait_txt} — ${clip_line(message, 40u64)}"
+            .Redraw
+        },
+        .Failed { message, kind, retryable: _ } => {
+            clear_streaming(mut s)
+            let prompt: str = s.inflight_prompt.clone()
+            let restored: bool = prompt.len() > 0u64 && s.input.is_empty()
+            if restored {
+                s.input.set_text(prompt.clone())
+                s.history_ix = -1i64
+                s.history_draft = ""
+                rl_reset_kill(mut s)
+            }
+            s.failed_prompt = prompt
+            s.inflight_prompt = ""
+            s.turn_effort = ""
+            let note: str = failure_note(kind, restored)
+            s.entries.push(Entry { who: "error", text: "${message}${note}" })
+            s.run_result = "error"
+            s.run_error = clip_line(message, 180u64)
+            s.status = failure_status(kind, restored)
+            s.busy = false
+            .Redraw
+        },
+        .Cancelled { message } => {
+            clear_streaming(mut s)
+            s.inflight_prompt = ""
+            s.failed_prompt = ""
+            s.turn_effort = ""
+            let n: u64 = s.entries.len()
+            for i in 0..n {
+                if s.entries[i].running {
+                    s.entries[i].running = false
+                    s.entries[i].is_error = true
+                }
+            }
+            s.entries.push(Entry { who: "info", text: message })
+            s.run_result = "idle"
+            s.run_error = ""
+            s.status = "cancelled"
+            s.busy = false
+            .Redraw
+        },
+        .ModelChanged { model, message } => {
+            s.model = model
+            s.entries.push(Entry { who: "info", text: message })
+            s.status = "ready"
+            s.busy = false
+            .Redraw
+        },
+        .ApprovalRequest { id, name, arguments } => {
+            s.approval_id = id
+            s.approval_name = name.clone()
+            if name == "edit" || name == "write" {
+                s.entries.push(Entry { who: "info", text: "review ${name} request:\n${clip_text(arguments, 1200u64)}" })
+            }
+            s.status = "run ${s.approval_name}? y/n  ${clip_line(arguments, 48u64)}"
+            s.busy = true
+            .Redraw
+        },
+        .Notice { text } => {
+            s.entries.push(Entry { who: "info", text })
+            s.status = "ready"
+            s.busy = false
+            .Redraw
+        },
+        .Compacted { before_tokens, after_tokens, before_messages, after_messages } => {
+            s.entries.push(Entry {
+                who: "info",
+                text: "auto-compacted context: ~${before_tokens} -> ~${after_tokens} tok (${before_messages} -> ${after_messages} messages)",
+            })
+            .Redraw
+        },
+        .SessionLoaded { id, messages } => {
+            s.entries = entries_from_messages(messages)
+            s.session = id
+            s.run_result = "idle"
+            s.run_error = ""
+            s.streaming = false
+            s.busy = false
+            s.approval_id = ""
+            s.status = "ready"
+            s.scroll = 0u32
+            s.follow_tail = true
+            .Redraw
+        },
+        .Usage { tokens, messages } => {
+            s.tokens = tokens
+            s.messages = messages
+            .Redraw
+        },
+        .JobsLoaded { jobs } => {
+            if s.panel is .Jobs {
+                let items: Vec<PanelItem> = []
+                for j in jobs {
+                    let state_word: str = if j.running { "running" } else { "exited" }
+                    let label: str = "${j.id}  ${state_word}  pid ${j.pid}  ${clip_line(j.command, 34u64)}"
+                    items.push(PanelItem { label, value: j.id.clone(), detail: j.log.clone() })
+                }
+                s.panel_items = items
+                s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
+                s.panel_loading = false
+                s.busy = false
+                s.status = if s.panel_items.len() == 0u64 { "no background jobs" } else { "jobs" }
+            }
+            .Redraw
+        },
+        .SessionsLoaded { sessions } => {
+            if s.panel is .Sessions {
+                let items: Vec<PanelItem> = []
+                for info in sessions {
+                    let mark: str = if info.current { "  (current)" } else { "" }
+                    let label: str = "${info.id}  ${info.messages} messages${mark}"
+                    items.push(PanelItem { label, value: info.id.clone(), detail: info.path.clone() })
+                }
+                s.panel_items = items
+                s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
+                s.panel_loading = false
+                s.busy = false
+                s.status = if s.panel_items.len() == 0u64 { "no saved sessions" } else { "sessions" }
+            }
+            .Redraw
+        },
+        .ModelsLoaded { choices } => {
+            if s.panel is .Models {
+                let items: Vec<PanelItem> = []
+                for c in choices {
+                    let base_label: str = if c.label.len() > 0u64 { c.label.clone() } else { c.model.clone() }
+                    let is_current: bool = s.model.starts_with(c.model)
+                    let label: str = if is_current { "${base_label}  (current)" } else { base_label }
+                    items.push(PanelItem { label, value: c.model.clone() })
+                }
+                s.panel_items = items
+                s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
+                s.panel_loading = false
+                s.busy = false
+                s.status = if s.panel_items.len() == 0u64 { "no switchable models" } else { "models" }
+            }
+            .Redraw
+        },
+        .EffortsLoaded { efforts, current } => {
+            if s.panel is .Efforts {
+                let items: Vec<PanelItem> = []
+                for effort in efforts {
+                    let mark: str = if effort == current { "  (current)" } else { "" }
+                    items.push(PanelItem { label: "${effort}${mark}", value: effort.clone() })
+                }
+                s.current_effort = current
+                s.panel_items = items
+                s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
+                s.panel_loading = false
+                s.busy = false
+                s.status = if s.panel_items.len() == 0u64 { "no selectable efforts" } else { "effort" }
+            }
+            .Redraw
+        },
+        .EffortChanged { effort, label, message } => {
+            s.current_effort = effort
+            s.model = label
+            s.entries.push(Entry { who: "info", text: message })
+            s.status = "ready"
+            s.busy = false
+            .Redraw
+        },
+        .JobFinished { id, command } => {
+            s.entries.push(Entry { who: "info", text: "background job ${id} finished: ${clip_line(command, 60u64)}  (/jobs to inspect; log under ~/.writ/jobs or WRIT_JOBS_DIR)" })
+            if !s.busy { s.status = "ready" }
+            .Redraw
+        },
+        .Reasoning { text } => {
+            if s.streaming && s.entries.len() > 0u64 && s.entries[s.entries.len() - 1u64].streaming {
+                let idx: u64 = s.entries.len() - 1u64
+                s.entries[idx].reasoning.push(text.clone())
+            } else {
+                s.entries.push(Entry { who: "writ", reasoning: text, streaming: true, effort: s.turn_effort.clone() })
+                s.streaming = true
+            }
+            s.busy = true
+            s.status = "thinking..."
+            .Redraw
+        },
+        .ToggleThinking { index } => {
+            if index < s.entries.len() {
+                s.entries[index].show_reasoning = !s.entries[index].show_reasoning
+            }
+            .Redraw
+        },
+        .Tick => if s.busy { .Redraw } else { .None },
+        .Retry => {
+            if s.failed_prompt.len() == 0u64 { return .None }
+            let prompt: str = s.failed_prompt.clone()
+            s.failed_prompt = ""
+            if s.input.is_empty() || s.input.text() == prompt {
+                s.input.set_text(prompt)
+                s.pending_submit = true
+            } else {
+                // Keep the user's new draft; retry the failed prompt directly.
+                s.pending_retry_prompt = prompt
+            }
+            .Redraw
+        },
+        .CancelFailed => {
+            if s.failed_prompt.len() == 0u64 { return .None }
+            let prompt: str = s.failed_prompt.clone()
+            s.failed_prompt = ""
+            s.pending_retry_prompt = ""
+            s.pending_submit = false
+            if s.input.text() == prompt {
+                s.input.clear()
+                s.history_ix = -1i64
+                s.history_draft = ""
+                rl_reset_kill(mut s)
+            }
+            refresh_suggestions(mut s)
+            .Redraw
+        },
+        .JumpLatest => {
+            s.follow_tail = true
+            let ms: u64 = s.transcript_max_scroll
+            s.scroll = if ms > 4_294_967_295u64 { 4_294_967_295u32 } else { ms.to_u32() }
+            .Redraw
+        },
+        .UndoRequest { index } => {
+            if s.busy || index < 0i64 || index >= s.messages.to_i64() { return .None }
+            s.undo_confirm_index = index
+            s.undo_confirm_text = ""
+            for e in s.entries {
+                if e.who == "you" && e.msg_index == index {
+                    s.undo_confirm_text = e.text.clone()
+                }
+            }
+            .Redraw
+        },
+        .UndoConfirm => {
+            if s.undo_confirm_index < 0i64 { return .None }
+            s.pending_rewind_index = s.undo_confirm_index
+            s.undo_confirm_index = -1i64
+            s.undo_confirm_text = ""
+            .Redraw
+        },
+        .UndoCancel => {
+            if s.undo_confirm_index < 0i64 { return .None }
+            s.undo_confirm_index = -1i64
+            s.undo_confirm_text = ""
+            .Redraw
+        },
+        .ToggleToolCard { index } => {
+            if index >= s.entries.len() { return .None }
+            if s.entries[index].who != "tool" { return .None }
+            let e = s.entries[index]
+            let cur: bool = if e.expand_override == 1i8 { true } else if e.expand_override == 0i8 { false } else { s.expand_tools }
+            s.entries[index].expand_override = if cur { 0i8 } else { 1i8 }
+            .Redraw
+        },
+    }
+}
+
+pub struct Startup {
+    pub config: writ.opencode.OpenCodeConfig,
+    pub cwd: str,
+    pub session: writ.session.SessionConfig,
+    pub profile: writ.core.Profile,
+    pub compact_limit: u64,
+    pub jobs_dir: str,
+    pub mcp_path: str,
+    pub codemode_allow: str = "",
+}
+
+fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let local: str = "writ.profile.json"
+    let local_exists: bool = try {
+        std.sys.Fs.exists(local)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let default_path: str = if local_exists { local.clone() } else { std.path.join(home, ".writ/profile.json") }
+    let path: str = std.sys.Env.var("WRIT_PROFILE") ?? default_path
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return writ.core.default_profile(),
+        std.Malformed { .. } => return writ.core.default_profile(),
+    }
+    try {
+        writ.core.Profile.parse(text)?
+    } catch {
+        std.json.Bad { .. } => writ.core.default_profile(),
+    }
+}
+
+fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, compact_limit: u64) -> u8 needs {
+    writ.core.AgentLoop,
+    writ.core.SessionStore,
+    writ.core.SessionControl,
+    writ.core.ModelSwitch,
+    writ.core.JobBoard,
+    std.tasks.Tasks,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+} {
+    // Register trusted plugin manifests and validate the composition profile.
+    let host = writ.core.PluginHost {}
+    let registered: bool = try {
+        host.register(writ.core.core_manifest(), "core")?
+        host.register(writ.session.manifest(), "session")?
+        host.register(writ.opencode.manifest(), "opencode")?
+        host.register(writ.tools.manifest(), "tools")?
+        host.register(writ.background.manifest(), "background")?
+        host.register(writ.subagent.manifest(), "subagent")?
+        host.register(writ.mcp.manifest(), "mcp")?
+        host.register(writ.codemode.manifest(), "codemode")?
+        host.register(manifest(), "tui")?
+        profile.validate(host)?
+        true
+    } catch {
+        writ.core.ManifestError { message } => {
+            std.sys.Stdio.eprintln("writ: ${message}")
+            false
+        },
+        writ.core.ProfileError { message } => {
+            std.sys.Stdio.eprintln("writ: ${message}")
+            false
+        },
+    }
+    if !registered { return 2 }
+    writ.core.AgentLoop.set_compact_limit(compact_limit)
+    let default_max_steps: u64 = 0u64
+    let env_max_steps: u64 = if std.sys.Env.var("WRIT_MAX_STEPS") is .Some(v) {
+        try {
+            std.num.parse_u64(v)?
+        } catch {
+            std.Malformed { .. } => default_max_steps,
+            std.Overflow { .. } => default_max_steps,
+        }
+    } else {
+        default_max_steps
+    }
+    writ.core.AgentLoop.set_max_steps(env_max_steps)
+
+    let config = tui.RunConfig { title: activity_title(cwd), tick_ms: 0u64 }
+    let rt = tui.Runtime.new<UiMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    let inbox = std.sync.Channel<UiMsg>.new(64u64)
+    let jobs = std.sync.Channel<Job>.new(8u64)
+    let job_sink = jobs.sink()
+    let ui_sink = inbox.sink()
+    let poll_sink = inbox.sink()
+    let waker = wake.waker()
+    let cancel_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let approval_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let stop_flag: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let activity_enabled: bool = (std.sys.Env.var("WRIT_PROGRAM_STATUS") ?? "1") != "0"
+    let state = State {
+        cwd: cwd.clone(),
+        model: model.clone(),
+        plugins: std.text.join(profile.plugins, ", "),
+        session: session_id.clone(),
+        approval_mode: profile.approval.clone(),
+        input: tui.TextInputState.multiline(),
+        defer_submit: true,
+        activity_enabled,
+    }
+    // Restore the visible transcript and rough context usage from a resumed session.
+    state.entries = entries_from_messages(writ.core.SessionStore.messages())
+    state.tokens = writ.core.AgentLoop.usage_tokens()
+    state.messages = writ.core.SessionStore.len()
+    state.current_effort = writ.core.ModelSwitch.current_effort()
+    let initial_approval: u64 = approval_mode_to_num(profile.approval)
+    let status = 0i32
+    scope {
+        let worker = fork {
+            let worker_flag = cancel_flag.share()
+            let worker_approval = approval_flag.share()
+            let approval_mode: u64 = initial_approval
+            defer std.sync.Shared.release_mutex(move worker_flag)
+            defer std.sync.Shared.release_mutex(move worker_approval)
+            loop {
+                let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                let _ = std.sync.Shared.with_mutex(worker_flag, { mut v => v = 0u64 })
+                match job {
+                    .SetApprovalMode { mode } => {
+                        approval_mode = approval_mode_to_num(mode)
+                    },
+                    .Rewind { index } => {
+                        let res: Result<writ.core.RewindReport, writ.core.SessionRewindError> = try {
+                            Result.Ok(writ.core.SessionControl.branch_to(index)?)
+                        } catch {
+                            writ.core.SessionRewindError { message } => Result.Err(writ.core.SessionRewindError { message }),
+                        }
+                        match res {
+                            .Ok(rep) => {
+                                let id: str = writ.core.SessionControl.current_id()
+                                let msgs = writ.core.SessionStore.messages()
+                                let _ = ui_sink.send(UiMsg.SessionLoaded { id: id.clone(), messages: msgs })
+                                let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                                let _ = ui_sink.send(UiMsg.Notice { text: "rewound ${rep.removed} message(s); ${rep.remaining} remain (old session kept; now on ${id})" })
+                            },
+                            .Err(err) => {
+                                let _ = ui_sink.send(UiMsg.Notice { text: "rewind failed: ${err.message}" })
+                            },
+                        }
+                        let _ = waker.wake()
+                    },
+                    .Reset => {
+                        writ.core.AgentLoop.reset()
+                        let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                        let _ = waker.wake()
+                    },
+                    .ListSessions => {
+                        let infos = writ.core.SessionControl.list()
+                        let _ = ui_sink.send(UiMsg.SessionsLoaded { sessions: infos })
+                        let _ = waker.wake()
+                    },
+                    .ListJobs => {
+                        let board = writ.core.JobBoard.list()
+                        let _ = ui_sink.send(UiMsg.JobsLoaded { jobs: board })
+                        let _ = waker.wake()
+                    },
+                    .KillJob { id } => {
+                        let ok: bool = writ.core.JobBoard.kill(id)
+                        let text: str = if ok { "kill requested for ${id}" } else { "could not kill ${id} (unknown or already stopped)" }
+                        let _ = ui_sink.send(UiMsg.Notice { text })
+                        let board = writ.core.JobBoard.list()
+                        let _ = ui_sink.send(UiMsg.JobsLoaded { jobs: board })
+                        let _ = waker.wake()
+                    },
+                    .ListModels => {
+                        let choices = writ.core.ModelSwitch.choices()
+                        let _ = ui_sink.send(UiMsg.ModelsLoaded { choices })
+                        let _ = waker.wake()
+                    },
+                    .ListEfforts => {
+                        let efforts = writ.core.ModelSwitch.efforts()
+                        let current: str = writ.core.ModelSwitch.current_effort()
+                        let _ = ui_sink.send(UiMsg.EffortsLoaded { efforts, current })
+                        let _ = waker.wake()
+                    },
+                    .SetEffort { effort } => {
+                        let _ = writ.core.ModelSwitch.select_effort(effort)
+                        let label: str = writ.core.ModelSwitch.current()
+                        let actual: str = writ.core.ModelSwitch.current_effort()
+                        let message: str = if actual == effort {
+                            "effort set to ${actual}"
+                        } else {
+                            "unknown effort: ${effort}. Try low, medium, high or max."
+                        }
+                        let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message })
+                        let _ = waker.wake()
+                    },
+                    .CycleEffort => {
+                        let efforts = writ.core.ModelSwitch.efforts()
+                        if efforts.len() == 0u64 {
+                            let label: str = writ.core.ModelSwitch.current()
+                            let _ = ui_sink.send(UiMsg.EffortChanged { effort: "", label, message: "this model has no selectable effort" })
+                        } else {
+                            let current: str = writ.core.ModelSwitch.current_effort()
+                            let idx = 0u64
+                            for i in 0..efforts.len() {
+                                if efforts[i] == current { idx = i }
+                            }
+                            let next: str = efforts[(idx + 1u64) % efforts.len()].clone()
+                            let _ = writ.core.ModelSwitch.select_effort(next)
+                            let label: str = writ.core.ModelSwitch.current()
+                            let actual: str = writ.core.ModelSwitch.current_effort()
+                            let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message: "effort set to ${actual}" })
+                        }
+                        let _ = waker.wake()
+                    },
+                    .Resume { id } => {
+                        if writ.core.SessionControl.resume(id) {
+                            let current: str = writ.core.SessionControl.current_id()
+                            let msgs = writ.core.SessionStore.messages()
+                            let _ = ui_sink.send(UiMsg.SessionLoaded { id: current, messages: msgs })
+                            let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                        } else {
+                            let _ = ui_sink.send(UiMsg.Notice { text: "session not found: ${id}. Try /sessions." })
+                        }
+                        let _ = waker.wake()
+                    },
+                    .NewSession => {
+                        let id: str = writ.core.SessionControl.new_session()
+                        let _ = ui_sink.send(UiMsg.SessionLoaded { id, messages: [] })
+                        let _ = ui_sink.send(UiMsg.Usage { tokens: 0u64, messages: 0u64 })
+                        let _ = waker.wake()
+                    },
+                    .Compact => {
+                        let res: Result<writ.core.CompactionReport, writ.core.LoopError> = try {
+                            Result.Ok(writ.core.AgentLoop.compact()?)
+                        } catch {
+                            writ.core.LoopError { message, cancelled: _, kind, retryable } => Result.Err(writ.core.LoopError { message, kind, retryable }),
+                        }
+                        match res {
+                            .Ok(rep) => {
+                                let text: str = if rep.compacted {
+                                    "compacted: ${rep.before_messages} messages (~${rep.before_tokens} tok) -> ${rep.after_messages} messages (~${rep.after_tokens} tok)"
+                                } else {
+                                    "nothing to compact (~${rep.before_tokens} tok)"
+                                }
+                                let _ = ui_sink.send(UiMsg.Notice { text })
+                            },
+                            .Err(err) => {
+                                let _ = ui_sink.send(UiMsg.Notice { text: "compact failed: ${err.message}" })
+                            },
+                        }
+                        let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                        let _ = waker.wake()
+                    },
+                    .SetModel { spec } => {
+                        let ok: bool = writ.core.ModelSwitch.select(spec)
+                        let label: str = writ.core.ModelSwitch.current()
+                        let msg: str = if ok {
+                            "model set to ${label}"
+                        } else {
+                            "unknown model or effort: ${spec}. Try /model <id> [low|medium|high|max]"
+                        }
+                        let _ = ui_sink.send(UiMsg.ModelChanged { model: label, message: msg })
+                        let _ = waker.wake()
+                    },
+                    .Ask { text, cwd: job_cwd } => {
+                        let outcome: Result<writ.core.TurnReport, writ.core.LoopError> = try {
+                            Result.Ok(writ.core.AgentLoop.run_turn_stream(
+                                text,
+                                job_cwd,
+                                { ev => {
+                                    let msg: UiMsg = match ev {
+                                        .Text { delta } => UiMsg.Delta { text: delta.clone() },
+                                        .Reasoning { delta } => UiMsg.Reasoning { text: delta.clone() },
+                                        .AssistantEnd { text } => UiMsg.AssistantEnd { text: text.clone() },
+                                        .Progress { tokens, messages } => UiMsg.Usage { tokens, messages },
+                                        .Compacted { before_tokens, after_tokens, before_messages, after_messages } => UiMsg.Compacted {
+                                            before_tokens,
+                                            after_tokens,
+                                            before_messages,
+                                            after_messages,
+                                        },
+                                        .Retrying { attempt, max_retries, delay_ms, message } => UiMsg.Retrying {
+                                            attempt,
+                                            max_retries,
+                                            delay_ms,
+                                            message: message.clone(),
+                                        },
+                                        .ToolStart { id, name, arguments } => UiMsg.ToolStart { id: id.clone(), name: name.clone(), arguments: arguments.clone() },
+                                        .ToolEnd { id, name: _, content, is_error } => UiMsg.ToolEnd { id: id.clone(), content: content.clone(), is_error },
+                                    }
+                                    let _ = ui_sink.send(msg)
+                                    let _ = waker.wake()
+                                } },
+                                { => std.sync.Shared.with_mutex(worker_flag, { v => v != 0u64 }) },
+                                { req => {
+                                    let ask: bool = if approval_mode == 2u64 {
+                                        false
+                                    } else if approval_mode == 1u64 {
+                                        req.name == "bash" || req.name == "edit" || req.name == "write"
+                                    } else {
+                                        req.name == "bash" && is_dangerous_command(req.arguments)
+                                    }
+                                    if !ask { return true }
+                                    let _ = std.sync.Shared.with_mutex(worker_approval, { mut v => v = 0u64 })
+                                    let _ = ui_sink.send(UiMsg.ApprovalRequest { id: req.id.clone(), name: req.name.clone(), arguments: req.arguments.clone() })
+                                    let _ = waker.wake()
+                                    let allowed = false
+                                    let waiting = true
+                                    while waiting {
+                                        if std.sync.Shared.with_mutex(worker_flag, { v => v != 0u64 }) {
+                                            waiting = false
+                                        } else {
+                                            let decision: u64 = std.sync.Shared.with_mutex(worker_approval, { v => v })
+                                            if decision == 1u64 {
+                                                allowed = true
+                                                waiting = false
+                                            } else if decision == 2u64 {
+                                                waiting = false
+                                            } else {
+                                                let slept: bool = try {
+                                                    std.tasks.sleep(std.time.Duration { ns: 30_000_000i64 })?
+                                                    true
+                                                } catch {
+                                                    std.tasks.Cancelled { .. } => false,
+                                                }
+                                                if !slept { waiting = false }
+                                            }
+                                        }
+                                    }
+                                    allowed
+                                } },
+                            )?)
+                        } catch {
+                            writ.core.LoopError { message, cancelled, kind, retryable } => Result.Err(writ.core.LoopError { message, cancelled, kind, retryable }),
+                        }
+                        let was_ok = outcome is .Ok(_)
+                        match outcome {
+                            .Ok(report) => {
+                                let _ = ui_sink.send(UiMsg.Done { text: report.text })
+                            },
+                            .Err(err) => {
+                                if err.cancelled {
+                                    let _ = ui_sink.send(UiMsg.Cancelled { message: "turn cancelled" })
+                                } else {
+                                    let _ = ui_sink.send(UiMsg.Failed { message: err.message, kind: err.kind, retryable: err.retryable })
+                                }
+                            },
+                        }
+                        if was_ok {
+                            let tokens: u64 = writ.core.AgentLoop.usage_tokens()
+                            if compact_limit > 0u64 && tokens >= compact_limit {
+                                let res: Result<writ.core.CompactionReport, writ.core.LoopError> = try {
+                                    Result.Ok(writ.core.AgentLoop.compact()?)
+                                } catch {
+                                    writ.core.LoopError { message, cancelled: _, kind, retryable } => Result.Err(writ.core.LoopError { message, kind, retryable }),
+                                }
+                                match res {
+                                    .Ok(rep) => {
+                                        if rep.compacted {
+                                            let _ = ui_sink.send(UiMsg.Notice { text: "auto-compacted context: ~${rep.before_tokens} -> ~${rep.after_tokens} tok (${rep.before_messages} -> ${rep.after_messages} messages)" })
+                                        }
+                                    },
+                                    .Err(err) => {
+                                        let _ = ui_sink.send(UiMsg.Notice { text: "auto-compact failed: ${err.message}" })
+                                    },
+                                }
+                            }
+                        }
+                        let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                        let _ = waker.wake()
+                    },
+                }
+            }
+        }
+        let poller = fork {
+            let stop = stop_flag.share()
+            defer std.sync.Shared.release_mutex(move stop)
+            let tick = 0u64
+            loop {
+                if std.sync.Shared.with_mutex(stop, { v => v != 0u64 }) { break }
+                if tick % 4u64 == 0u64 {
+                    let finished = writ.core.JobBoard.poll()
+                    if finished.len() > 0u64 {
+                        for f in finished {
+                            let _ = poll_sink.send(UiMsg.JobFinished { id: f.id.clone(), command: f.command.clone() })
+                        }
+                        let _ = waker.wake()
+                    }
+                }
+                // Drive the busy spinner at ~150 ms without making the TUI runtime redraw while idle.
+                let _ = poll_sink.send(UiMsg.Tick)
+                let _ = waker.wake()
+                tick += 1u64
+                // Refresh an open /jobs panel periodically (the UI ignores JobsLoaded otherwise).
+                if tick % 8u64 == 0u64 {
+                    let jobs = writ.core.JobBoard.list()
+                    let _ = poll_sink.send(UiMsg.JobsLoaded { jobs })
+                    let _ = waker.wake()
+                }
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.Duration { ns: 150_000_000i64 })?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept { break }
+            }
+        }
+        status = tui.run(mut rt, mut state, config, wake, inbox,
+            { mut s, mut v =>
+                flush_pending_copy(mut s)
+                flush_pending_submit(mut s, job_sink)
+                flush_pending_retry(mut s, job_sink)
+                flush_pending_rewind(mut s, job_sink)
+                draw(mut s, mut v)
+                publish_activity(mut s)
+            },
+            on_ui,
+            { mut s, ev, rx => {
+                if s.approval_id.len() > 0u64 {
+                    match ev {
+                        .Key { code, mods, kind, .. } => {
+                            if kind == terminal.KEY_RELEASE { return .None }
+                            let ctrl_c = (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3)
+                            if ctrl_c {
+                                let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 2u64 })
+                                let _ = std.sync.Shared.with_mutex(cancel_flag, { mut v => v = 1u64 })
+                                s.approval_id = ""
+                                s.status = "cancelling..."
+                                return .Redraw
+                            }
+                            if code == 'y' || code == 'Y' {
+                                let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 1u64 })
+                                s.approval_id = ""
+                                s.status = "thinking..."
+                                return .Redraw
+                            }
+                            if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
+                                let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 2u64 })
+                                s.approval_id = ""
+                                s.status = "denied; thinking..."
+                                return .Redraw
+                            }
+                            if code == terminal.KEY_ENTER && s.input.text().trim().len() == 0u64 {
+                                let _ = std.sync.Shared.with_mutex(approval_flag, { mut v => v = 1u64 })
+                                s.approval_id = ""
+                                s.status = "thinking..."
+                                return .Redraw
+                            }
+                            // Non-decision keys pass through so scrolling, history and typing
+                            // keep working while an approval is pending.
+                            return on_event(mut s, ev, rx, job_sink)
+                        },
+                        _ => return on_event(mut s, ev, rx, job_sink),
+                    }
+                }
+                if s.busy && is_interrupt_key(ev) {
+                    let _ = std.sync.Shared.with_mutex(cancel_flag, { mut v => v = 1u64 })
+                    s.status = "cancelling..."
+                    return .Redraw
+                }
+                on_event(mut s, ev, rx, job_sink)
+            } },
+        )
+        // Exiting (including /quit while a turn is streaming) must not wait for the in-flight
+        // model request: cancel both tasks first so Channel.recv/sleep and HTTP reads abort.
+        let _ = std.sync.Shared.with_mutex(stop_flag, { mut v => v = 1u64 })
+        let _ = std.sync.Shared.with_mutex(cancel_flag, { mut v => v = 1u64 })
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move poller)
+        // tui.run has already closed the terminal host (restoring screen/cursor). Clear the Rex
+        // Program Activity / OSC 9;4 state, then exit without waiting for an in-flight request.
+        clear_activity(activity_enabled)
+        let exit_code: u8 = if status == 0i32 { 0u8 } else { 1u8 }
+        std.sys.Process.exit(exit_code)
+    }
+    std.sync.Sink.release(job_sink)
+    std.sync.Sink.release(ui_sink)
+    std.sync.Sink.release(poll_sink)
+    std.sync.Shared.release_mutex(move stop_flag)
+    std.sync.Shared.release_mutex(move cancel_flag)
+    std.sync.Shared.release_mutex(move approval_flag)
+    terminal.WakeChannel.close(move wake)
+    std.sync.Channel.release(inbox)
+    std.sync.Channel.release(jobs)
+    if status == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    let startup: Startup = provide { std.sys.Host } {
+        let cli_args: Vec<str> = std.os.args()
+        let cli: str = if cli_args.len() > 0u64 { cli_args[0].clone() } else { "" }
+        if cli == "sessions" {
+            let out: str = writ.session.cli_list_sessions()
+            let ok: bool = try {
+                std.sys.Stdio.write_out(out)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if cli == "profile" {
+            let p = load_profile()
+            let out: str = "${std.json.encode<writ.core.Profile>(p)}\n"
+            let ok: bool = try {
+                std.sys.Stdio.write_out(out)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if cli == "plugins" {
+            let host = writ.core.PluginHost {}
+            let built: bool = try {
+                host.register(writ.core.core_manifest(), "core")?
+                host.register(writ.session.manifest(), "session")?
+                host.register(writ.opencode.manifest(), "opencode")?
+                host.register(writ.tools.manifest(), "tools")?
+                host.register(writ.background.manifest(), "background")?
+                host.register(writ.subagent.manifest(), "subagent")?
+                host.register(writ.mcp.manifest(), "mcp")?
+                host.register(writ.codemode.manifest(), "codemode")?
+                host.register(manifest(), "tui")?
+                true
+            } catch {
+                writ.core.ManifestError { message } => {
+                    std.sys.Stdio.eprintln("writ: ${message}")
+                    false
+                },
+            }
+            if !built { return 2 }
+            let out: str = "id\tkind\tversion\tprovides\trequires\n"
+            for plugin in host.plugins {
+                let m = plugin.manifest
+                out.push("${m.id}\t${m.kind}\t${m.version}\t${std.text.join(m.provides, ",")}\t${std.text.join(m.needs_plugins, ",")}\n")
+            }
+            let ok: bool = try {
+                std.sys.Stdio.write_out(out)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return if ok { 0 } else { 1 }
+        }
+        if cli == "help" || cli == "--help" || cli == "-h" {
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_COMPACT_TOKENS, WRIT_MODEL_BASE_URL\n"
+            let ok: bool = try {
+                std.sys.Stdio.write_out(help)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return if ok { 0 } else { 1 }
+        }
+        let cfg = writ.opencode.load_config()
+        let cwd: str = std.sys.Env.var("PWD") ?? "."
+        let session = writ.session.resolve_session()
+        let profile = load_profile()
+        let home: str = std.sys.Env.var("HOME") ?? "."
+        let default_jobs: str = std.path.join(home, ".writ/jobs")
+        let jobs_dir: str = std.sys.Env.var("WRIT_JOBS_DIR") ?? default_jobs
+        let default_mcp: str = std.path.join(home, ".writ/mcp.json")
+        let mcp_path: str = std.sys.Env.var("WRIT_MCP_CONFIG") ?? default_mcp
+        if profile.model == "opencode" && cfg.api_key.len() == 0 {
+            std.sys.Stdio.eprintln("writ: profile model is opencode but no OpenCode credential is available")
+            return 2
+        }
+        let default_compact: u64 = 60_000u64
+        let compact_limit: u64 = if std.sys.Env.var("WRIT_COMPACT_TOKENS") is .Some(v) {
+            try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } => default_compact,
+                std.Overflow { .. } => default_compact,
+            }
+        } else {
+            default_compact
+        }
+        Startup { config: cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "" }
+    }
+    let profile = startup.profile
+    let cwd = startup.cwd
+    let model_label: str = if profile.model == "opencode" || (profile.model == "auto" && startup.config.api_key.len() > 0) {
+        "${startup.config.model} · ${startup.config.effort}"
+    } else {
+        "echo (offline)"
+    }
+    let want_opencode: bool = profile.model == "opencode" || (profile.model == "auto" && startup.config.api_key.len() > 0)
+    let use_builtin: bool = profile.tools != "none"
+    let session_path: str = if profile.session == "memory" { "" } else { startup.session.path.clone() }
+    let session_cfg = writ.session.SessionConfig { path: session_path, id: startup.session.id.clone(), dir: startup.session.dir.clone() }
+    let jobs_dir: str = startup.jobs_dir.clone()
+    let mcp_path: str = startup.mcp_path.clone()
+    let enable_bg: bool = profile.has_plugin("writ.background")
+    let enable_subagent: bool = profile.has_plugin("writ.subagent")
+    let enable_mcp: bool = profile.has_plugin("writ.mcp")
+    let enable_codemode: bool = profile.has_plugin("writ.codemode")
+    let codemode_allow: str = startup.codemode_allow.clone()
+
+    if want_opencode && use_builtin {
+        let opencode_config = startup.config
+        provide {
+            std.sys.Host,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
+            terminal.HostSys,
+            terminal.TermWakeCtlSys,
+            terminal.TermWakeSys,
+            std.os.Libc,
+            std.os.ExitCleanup,
+            writ.opencode.OpenCodeModel(move opencode_config),
+            writ.tools.BuiltinTools(cwd.clone()),
+            writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
+            writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
+            writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
+            writ.codemode.QuickJsSys,
+            writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
+            writ.session.FileSession(session_cfg),
+            writ.core.MinimalPrompt,
+            writ.core.DefaultLoop,
+            writ.core.DefaultSessionHistory,
+        } {
+            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+        }
+    } else if want_opencode {
+        let opencode_config = startup.config
+        provide {
+            std.sys.Host,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            http.DnsLookup,
+            http.Client.Reactor(http.ClientReactorConfig.default().with_allow_private_ips(true).with_allow_http(true)),
+            terminal.HostSys,
+            terminal.TermWakeCtlSys,
+            terminal.TermWakeSys,
+            std.os.Libc,
+            std.os.ExitCleanup,
+            writ.opencode.OpenCodeModel(move opencode_config),
+            writ.core.NoTools,
+            writ.core.NoJobs,
+            writ.session.FileSession(session_cfg),
+            writ.core.MinimalPrompt,
+            writ.core.DefaultLoop,
+            writ.core.DefaultSessionHistory,
+        } {
+            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+        }
+    } else if use_builtin {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.os.ExitCleanup,
+            terminal.HostSys,
+            terminal.TermWakeCtlSys,
+            terminal.TermWakeSys,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            writ.core.EchoModel,
+            writ.tools.BuiltinTools(cwd.clone()),
+            writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
+            writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
+            writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
+            writ.codemode.QuickJsSys,
+            writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
+            writ.session.FileSession(session_cfg),
+            writ.core.MinimalPrompt,
+            writ.core.DefaultLoop,
+            writ.core.DefaultSessionHistory,
+        } {
+            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+        }
+    } else {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.os.ExitCleanup,
+            terminal.HostSys,
+            terminal.TermWakeCtlSys,
+            terminal.TermWakeSys,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            writ.core.EchoModel,
+            writ.core.NoTools,
+            writ.core.NoJobs,
+            writ.session.FileSession(session_cfg),
+            writ.core.MinimalPrompt,
+            writ.core.DefaultLoop,
+            writ.core.DefaultSessionHistory,
+        } {
+            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+        }
+    }
+}

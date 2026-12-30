@@ -1,0 +1,1635 @@
+namespace writ.tui
+
+test "tui manifest parses, validates and declares its core requirement" {
+    let m = manifest()
+    m.validate()?
+    assert m.id == "writ.tui"
+    assert m.kind == "frontend"
+    assert m.entry == "writ.tui.main"
+    assert m.trusted
+    assert m.provides[0] == "frontend.tui"
+    assert m.needs_plugins[0] == "writ.core"
+    assert m.needs_plugins[1] == "writ.session"
+    assert m.needs_plugins[2] == "writ.opencode"
+    assert m.needs_plugins[3] == "writ.tools"
+    assert m.needs_plugins[4] == "writ.background"
+    assert m.needs_plugins[5] == "writ.subagent"
+    assert m.needs_plugins[6] == "writ.mcp"
+    assert m.needs_plugins[7] == "writ.codemode"
+    let from_const = writ.core.Manifest.parse(MANIFEST_JSON)?
+    assert from_const.id == m.id
+    assert from_const.description == m.description
+}
+
+test "plugin host composes core, session, provider, tools and the tui plugin" {
+    let host = writ.core.PluginHost {}
+    host.register(writ.core.core_manifest(), "core")?
+    host.register(writ.session.manifest(), "session")?
+    host.register(writ.opencode.manifest(), "opencode")?
+    host.register(writ.tools.manifest(), "tools")?
+    host.register(writ.background.manifest(), "background")?
+    host.register(writ.subagent.manifest(), "subagent")?
+    host.register(writ.mcp.manifest(), "mcp")?
+    host.register(writ.codemode.manifest(), "codemode")?
+    host.register(manifest(), "tui")?
+    assert host.len() == 9u64
+    let ids = host.ids()
+    assert ids[0] == "writ.core"
+    assert ids[1] == "writ.session"
+    assert ids[2] == "writ.opencode"
+    assert ids[3] == "writ.tools"
+    assert ids[4] == "writ.background"
+    assert ids[5] == "writ.subagent"
+    assert ids[6] == "writ.mcp"
+    assert ids[7] == "writ.codemode"
+    assert ids[8] == "writ.tui"
+    assert host.find("writ.core") is .Some(_)
+}
+
+test "typing and Enter submits a job and appends the user entry" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    assert on_event(mut state, key('h'), b"", sink) is .Redraw
+    assert on_event(mut state, key('i'), b"", sink) is .Redraw
+    assert state.input.text() == "hi"
+    let act = on_event(mut state, key(terminal.KEY_ENTER), b"", sink)
+    assert act is .Redraw
+    assert state.busy
+    assert state.status == "thinking..."
+    assert state.entries.len() == 1u64
+    assert state.entries[0].who == "you"
+    assert state.entries[0].text == "hi"
+    assert state.input.text() == ""
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+    let got = match queued[0] {
+        .Ask { text, cwd } => text == "hi" && cwd == "/work",
+        .Reset => false,
+        .SetModel { .. } => false,
+        .ListSessions => false,
+        .Resume { .. } => false,
+        .NewSession => false,
+        .Compact => false,
+        .ListJobs => false,
+        .KillJob { .. } => false,
+        .ListModels => false,
+        .ListEfforts => false,
+        .SetEffort { .. } => false,
+        .CycleEffort => false,
+        .SetApprovalMode { .. } => false, .Rewind { .. } => false,
+    }
+    assert got
+}
+
+test "slash quit quits without sending a job" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.with_text(tui.TextInputState.single_line(), "/quit") }
+    let act = on_event(mut state, key(terminal.KEY_ENTER), b"", sink)
+    assert act is .Quit
+    assert state.entries.len() == 0u64
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 0u64
+}
+
+test "ctrl-c quits and paste edits the input" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    let ctrl_c = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, ctrl_c, b"", sink) is .Quit
+    let pasted = on_event(mut state, terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: 5u32 } }, b"hello", sink)
+    assert pasted is .Redraw
+    assert state.input.text() == "hello"
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "ui completion updates the transcript, clears busy and draws" {
+    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    assert on_ui(mut state, UiMsg.Done { text: "Echo: hi" }) is .Redraw
+    assert state.status == "ready"
+    assert !state.busy
+    assert state.entries.len() == 1u64
+    assert state.entries[0].who == "writ"
+    assert state.entries[0].text == "Echo: hi"
+    let app = tui.TestApp.new<UiMsg>(60u16, 12u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("writ")
+    assert app.contains("Echo: hi")
+    assert app.contains("ready")
+}
+
+test "typed text is visible in the prompt row before submit" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    let app = tui.TestApp.new<UiMsg>(60u16, 12u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Message writ...")
+    assert on_event(mut state, key('x'), b"", sink) is .Redraw
+    assert on_event(mut state, key('y'), b"", sink) is .Redraw
+    assert on_event(mut state, key('z'), b"", sink) is .Redraw
+    assert state.input.text() == "xyz"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("xyz")
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "transcript follows the newest entry and PgUp/PgDn scroll it" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    for i in 0..24u64 {
+        let _ = on_ui(mut state, UiMsg.Done { text: "message $i" })
+    }
+    let _ = on_ui(mut state, UiMsg.Done { text: "bottom-marker" })
+    let app = tui.TestApp.new<UiMsg>(60u16, 12u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.scroll > 0u32
+    assert app.contains("bottom-marker")
+    let up = terminal.Event.Key { code: terminal.KEY_PAGE_UP, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, up, b"", sink) is .Redraw
+    assert !state.follow_tail
+    let before = state.scroll
+    let down = terminal.Event.Key { code: terminal.KEY_PAGE_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, down, b"", sink) is .Redraw
+    assert state.scroll > before
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "a failed turn is shown as an error entry" {
+    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+    assert on_ui(mut state, UiMsg.Failed { message: "model: offline" }) is .Redraw
+    assert state.status == "error"
+    assert !state.busy
+    assert state.entries[0].who == "error"
+    assert state.entries[0].text == "model: offline"
+}
+
+priv fn key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }
+}
+
+test "worker task runs the core loop and reports through the ui channel" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Clock = std.sys.Clock.Live,
+        writ.core.MemorySession,
+        writ.core.NoTools,
+        writ.core.MinimalPrompt,
+        writ.core.EchoModel,
+        writ.core.DefaultLoop,
+    } {
+        let jobs = std.sync.Channel.new<Job>(4)
+        let inbox = std.sync.Channel.new<UiMsg>(4)
+        let job_sink = jobs.sink()
+        let ui_sink = inbox.sink()
+        let _ = job_sink.send(Job.Ask { text: "hello", cwd: "/work" })
+        scope {
+            let worker = fork {
+                let got: Option<Job> = try {
+                    Option.Some(jobs.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => Option.None,
+                }
+                match got {
+                    .Some(.Ask { text, cwd }) => {
+                        let outcome: Result<writ.core.TurnReport, writ.core.LoopError> = try {
+                            Result.Ok(writ.core.AgentLoop.run_turn(text, cwd)?)
+                        } catch {
+                            writ.core.LoopError { message, .. } => Result.Err(writ.core.LoopError { message }),
+                        }
+                        match outcome {
+                            .Ok(report) => {
+                                let _ = ui_sink.send(UiMsg.Done { text: report.text })
+                            },
+                            .Err(err) => {
+                                let _ = ui_sink.send(UiMsg.Failed { message: err.message })
+                            },
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            let joined = std.tasks.Task.join(move worker)
+            assert joined is .Ok(_)
+        }
+        std.sync.Sink.release(job_sink)
+        std.sync.Sink.release(ui_sink)
+        let msgs = std.sync.Channel.into_vec<UiMsg>(move inbox)
+        assert msgs.len() == 1u64
+        let ok = match msgs[0] {
+            .Done { text } => text == "Echo: hello",
+            .Delta { .. } => false,
+            .ToolStart { .. } => false,
+            .ToolEnd { .. } => false,
+            .Failed { .. } => false,
+            .Cancelled { .. } => false,
+            .ModelChanged { .. } => false,
+            .ApprovalRequest { .. } => false,
+            .Notice { .. } => false,
+            .Compacted { .. } => false,
+            .SessionLoaded { .. } => false,
+            .Usage { .. } => false,
+            .JobsLoaded { .. } => false,
+            .SessionsLoaded { .. } => false,
+            .ModelsLoaded { .. } => false,
+            .JobFinished { .. } => false,
+            .EffortsLoaded { .. } => false,
+            .EffortChanged { .. } => false,
+            .Reasoning { .. } => false,
+            .AssistantEnd { .. } => false,
+            .Retrying { .. } => false,
+            .Retry => false,
+            .CancelFailed => false,
+            .JumpLatest => false,
+            .UndoRequest { .. } => false,
+            .UndoConfirm => false,
+            .UndoCancel => false,
+            .ToggleToolCard { .. } => false,
+            .ToggleThinking { .. } => false,
+            .Tick => false,
+        }
+        assert ok
+        let _ = std.sync.Channel.into_vec<Job>(move jobs)
+    }
+}
+
+test "multiline input inserts newlines with Shift+Enter or trailing backslash" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_event(mut state, key('a'), b"", sink) is .Redraw
+    let shift_enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, shift_enter, b"", sink) is .Redraw
+    assert on_event(mut state, key('b'), b"", sink) is .Redraw
+    assert state.input.text() == "a\nb"
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.entries.len() == 1u64
+    assert state.entries[0].text == "a\nb"
+    assert state.history.len() == 1u64
+    assert state.history[0] == "a\nb"
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+
+    let jobs2 = std.sync.Channel.new<Job>(8)
+    let sink2 = jobs2.sink()
+    let state2 = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_event(mut state2, key('x'), b"", sink2) is .Redraw
+    assert on_event(mut state2, key('\\'), b"", sink2) is .Redraw
+    assert on_event(mut state2, key(terminal.KEY_ENTER), b"", sink2) is .Redraw
+    assert state2.input.text() == "x\n"
+    assert state2.entries.len() == 0u64
+    assert on_event(mut state2, key('y'), b"", sink2) is .Redraw
+    assert on_event(mut state2, key(terminal.KEY_ENTER), b"", sink2) is .Redraw
+    assert state2.entries[0].text == "x\ny"
+    std.sync.Sink.release(move sink2)
+    let queued2 = std.sync.Channel.into_vec<Job>(move jobs2)
+    assert queued2.len() == 1u64
+}
+
+test "up and down browse prompt history and restore the draft" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("first")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    state.input.set_text("second")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.history.len() == 2u64
+    assert on_event(mut state, key(terminal.KEY_UP), b"", sink) is .Redraw
+    assert state.input.text() == "second"
+    assert on_event(mut state, key(terminal.KEY_UP), b"", sink) is .Redraw
+    assert state.input.text() == "first"
+    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
+    assert state.input.text() == "second"
+    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
+    assert state.input.text() == ""
+    assert state.history_ix == -1i64
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 2u64
+}
+
+test "slash commands handle help, model, unknown, clear and quit" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", model: "deepseek-v4.1-flash · low", input: tui.TextInputState.multiline() }
+    state.input.set_text("/help")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.entries[state.entries.len() - 1u64].who == "info"
+    assert state.entries[state.entries.len() - 1u64].text.contains("/model")
+    state.input.set_text("/model")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .Models
+    assert state.panel_loading
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, esc, b"", sink) is .Redraw
+    assert state.panel is .None
+    state.input.set_text("/tmp/hello.txt里是什么？")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.entries[state.entries.len() - 1u64].who == "you"
+    assert state.entries[state.entries.len() - 1u64].text == "/tmp/hello.txt里是什么？"
+    assert state.busy
+    state.input.set_text("hello")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.busy
+    state.input.set_text("/clear")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.entries.len() == 0u64
+    assert !state.busy && state.status == "ready"
+    state.input.set_text("/quit")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Quit
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 4u64
+    let models = match queued[0] { .ListModels => true, .Ask { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false }
+    let path_ask = match queued[1] { .Ask { text, .. } => text == "/tmp/hello.txt里是什么？", .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false }
+    let hello_ask = match queued[2] { .Ask { text, .. } => text == "hello", .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false }
+    let has_reset = match queued[3] { .Reset => true, .Ask { .. } => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false }
+    assert models && path_ask && hello_ask && has_reset
+}
+
+test "streaming deltas build one entry and tool cards update in place" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut state, UiMsg.Delta { text: "hel" }) is .Redraw
+    assert on_ui(mut state, UiMsg.Delta { text: "lo" }) is .Redraw
+    assert state.entries.len() == 1u64
+    assert state.entries[0].who == "writ"
+    assert state.entries[0].streaming
+    assert state.entries[0].text == "hello"
+    assert on_ui(mut state, UiMsg.Done { text: "hello world" }) is .Redraw
+    assert state.entries.len() == 1u64
+    assert state.entries[0].text == "hello world"
+    assert !state.entries[0].streaming
+    assert state.status == "ready"
+
+    assert on_ui(mut state, UiMsg.ToolStart { id: "c1", name: "read", arguments: r#"{"path":"a.txt"}"# }) is .Redraw
+    assert state.entries.len() == 2u64
+    assert state.entries[1].who == "tool"
+    assert state.entries[1].running
+    assert state.status == "running read..."
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("read")
+    assert app.contains("[running]")
+
+    assert on_ui(mut state, UiMsg.ToolEnd { id: "c1", content: "secret-42", is_error: false }) is .Redraw
+    assert state.entries.len() == 2u64
+    assert !state.entries[1].running
+    assert state.entries[1].text == "secret-42"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("secret-42")
+    assert app.contains("[done]")
+
+    assert on_ui(mut state, UiMsg.ToolStart { id: "c2", name: "bash", arguments: r#"{"command":"sleep 99"}"# }) is .Redraw
+    assert on_ui(mut state, UiMsg.Cancelled { message: "turn cancelled" }) is .Redraw
+    assert state.status == "cancelled"
+    assert !state.busy
+    assert !state.entries[2].running
+    assert state.entries[2].is_error
+    assert state.entries[3].who == "info"
+}
+
+test "interrupt keys detect Esc and Ctrl-C but not releases" {
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+    let ctrl_c = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    let release = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_RELEASE }
+    assert is_interrupt_key(esc)
+    assert is_interrupt_key(ctrl_c)
+    assert !is_interrupt_key(release)
+}
+
+test "/model with arguments queues a switch and ModelChanged updates the header" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", model: "iceman-contributor-free · low", input: tui.TextInputState.multiline() }
+    state.input.set_text("/model deepseek-v4.1-flash high")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.busy
+    assert state.status == "switching model..."
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+    let spec_ok = match queued[0] {
+        .SetModel { spec } => spec == "deepseek-v4.1-flash high",
+        .Ask { .. } => false,
+        .Reset => false,
+        .ListSessions => false,
+        .Resume { .. } => false,
+        .NewSession => false,
+        .Compact => false,
+        .ListJobs => false,
+        .KillJob { .. } => false,
+        .ListModels => false,
+        .ListEfforts => false,
+        .SetEffort { .. } => false,
+        .CycleEffort => false,
+        .SetApprovalMode { .. } => false, .Rewind { .. } => false,
+    }
+    assert spec_ok
+    assert on_ui(mut state, UiMsg.ModelChanged { model: "deepseek-v4.1-flash · high", message: "model set to deepseek-v4.1-flash · high" }) is .Redraw
+    assert state.model == "deepseek-v4.1-flash · high"
+    assert !state.busy
+    assert state.status == "ready"
+    assert state.entries[state.entries.len() - 1u64].who == "info"
+}
+
+test "assistant markdown markers are rendered cleanly" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = on_ui(mut state, UiMsg.Done { text: "I am **writ** and use `code`.\n```\nlet x = 1;\n```" })
+    let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("I am writ and use code.")
+    assert app.contains("let x = 1;")
+    assert !app.contains("**")
+}
+
+test "edit diff lines are shown in the tool card" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "e1", name: "edit", arguments: r#"{"path":"a.txt"}"# })
+    let _ = on_ui(mut state, UiMsg.ToolEnd { id: "e1", content: "Edited a.txt (1 replacement)\n- old\n+ new", is_error: false })
+    let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("- old")
+    assert app.contains("+ new")
+}
+
+test "approval request is surfaced in the status row and bash is gated" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "b1", name: "bash", arguments: r#"{"command":"rm -rf /tmp/x"}"# })
+    assert on_ui(mut state, UiMsg.ApprovalRequest { id: "b1", name: "bash", arguments: r#"{"command":"rm -rf /tmp/x"}"# }) is .Redraw
+    assert state.approval_id == "b1"
+    assert state.approval_name == "bash"
+    assert state.status.contains("run bash? y/n")
+    let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("run bash? y/n")
+    assert app.contains("rm -rf /tmp/x")
+}
+
+test "session and compact slash commands queue jobs and UI updates handle them" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("/sessions")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.busy
+    assert state.panel is .Sessions
+    assert on_ui(mut state, UiMsg.SessionsLoaded { sessions: [
+        writ.core.SessionInfo { id: "a", path: "/data/a.jsonl", messages: 2u64, current: false },
+    ] }) is .Redraw
+    assert !state.busy
+    assert state.panel_items.len() == 1u64
+    assert state.panel_items[0].label.contains("2 messages")
+    // Enter on the panel row resumes that session and closes the panel.
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .None
+    assert state.busy
+    assert on_ui(mut state, UiMsg.SessionLoaded {
+        id: "a",
+        messages: [
+            writ.core.Message { role: .User, content: "old question" },
+            writ.core.Message { role: .Assistant, content: "old answer" },
+        ],
+    }) is .Redraw
+    assert state.session == "a"
+    assert state.entries.len() == 2u64
+    assert state.entries[0].who == "you"
+    assert state.entries[0].text == "old question"
+    assert state.entries[1].who == "writ"
+
+    state.input.set_text("/new")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert on_ui(mut state, UiMsg.SessionLoaded { id: "fresh", messages: [] }) is .Redraw
+    assert state.session == "fresh"
+    assert state.entries.len() == 0u64
+
+    state.input.set_text("/compact")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert on_ui(mut state, UiMsg.Usage { tokens: 123u64, messages: 4u64 }) is .Redraw
+    assert state.tokens == 123u64
+    assert state.messages == 4u64
+    assert on_ui(mut state, UiMsg.Notice { text: "compacted" }) is .Redraw
+    assert state.entries[state.entries.len() - 1u64].text == "compacted"
+
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 4u64
+    let j0 = match queued[0] { .ListSessions => true, _ => false }
+    let j1 = match queued[1] { .Resume { id } => id == "a", _ => false }
+    let j2 = match queued[2] { .NewSession => true, _ => false }
+    let j3 = match queued[3] { .Compact => true, _ => false }
+    assert j0 && j1 && j2 && j3
+}
+
+test "Ctrl-E expands collapsed long tool output" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let lines: str = ""
+    for i in 1..13u64 {
+        lines.push("line ${i}\n")
+    }
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "t1", name: "bash", arguments: r#"{"command":"seq 12"}"# })
+    let _ = on_ui(mut state, UiMsg.ToolEnd { id: "t1", content: lines, is_error: false })
+    let app = tui.TestApp.new<UiMsg>(70u16, 24u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("line 1")
+    assert app.contains("more lines")
+    assert !app.contains("line 12")
+    let ctrl_e = terminal.Event.Key { code: 'e', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, ctrl_e, b"", sink) is .Redraw
+    assert state.expand_tools
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("line 12")
+    assert !app.contains("more lines")
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "model and jobs panels populate, select and send their actions" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    // Models panel
+    state.input.set_text("/model")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .Models
+    assert on_ui(mut state, UiMsg.ModelsLoaded { choices: [
+        writ.core.ModelChoice { model: "iceman-contributor-free", label: "free" },
+        writ.core.ModelChoice { model: "deepseek-v4.1-flash", label: "deepseek" },
+    ] }) is .Redraw
+    assert state.panel_items.len() == 2u64
+    assert state.panel_items[0].value == "iceman-contributor-free"
+    assert state.panel_items[0].label == "free"
+    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
+    assert state.panel_cursor == 1u64
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("models")
+    assert app.contains("deepseek")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .None
+    // Jobs panel
+    state.input.set_text("/jobs")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .Jobs
+    assert on_ui(mut state, UiMsg.JobsLoaded { jobs: [
+        writ.core.JobInfo { id: "job-1", command: "sleep 5", pid: 42u64, running: true, log: "/tmp/job-1.log" },
+    ] }) is .Redraw
+    assert state.panel_items.len() == 1u64
+    assert state.panel_items[0].label.contains("running")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.status.contains("killing job-1")
+    assert on_ui(mut state, UiMsg.JobFinished { id: "job-1", command: "sleep 5" }) is .Redraw
+    assert state.entries[state.entries.len() - 1u64].text.contains("background job job-1 finished")
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 4u64
+    let m0 = match queued[0] { .ListModels => true, _ => false }
+    let m1 = match queued[1] { .SetModel { spec } => spec == "deepseek-v4.1-flash", _ => false }
+    let m2 = match queued[2] { .ListJobs => true, _ => false }
+    let m3 = match queued[3] { .KillJob { id } => id == "job-1", _ => false }
+    assert m0 && m1 && m2 && m3
+}
+
+test "mouse wheel scrolls the transcript and disables tail follow" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), scroll: 10u32 }
+    let up = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+    assert on_event(mut state, up, b"", sink) is .Redraw
+    assert !state.follow_tail
+    assert state.scroll == 7u32
+    let down = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+    assert on_event(mut state, down, b"", sink) is .Redraw
+    assert state.scroll == 10u32
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "edit approval shows its full arguments preview" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let args: str = r#"{"path":"a.txt","edits":[{"oldText":"old line","newText":"new line"}]}"#
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "e1", name: "edit", arguments: args.clone() })
+    assert on_ui(mut state, UiMsg.ApprovalRequest { id: "e1", name: "edit", arguments: args }) is .Redraw
+    assert state.approval_id == "e1"
+    assert state.entries[state.entries.len() - 1u64].who == "info"
+    assert state.entries[state.entries.len() - 1u64].text.contains("old line")
+    assert state.entries[state.entries.len() - 1u64].text.contains("new line")
+    assert state.status.contains("run edit? y/n")
+}
+
+test "slash command suggestions filter, highlight and Tab-complete" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("/he")
+    refresh_suggestions(mut state)
+    assert state.suggestions.len() == 1u64
+    assert state.suggestions[0].value == "/help"
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("/help — list commands and keys")
+    assert on_event(mut state, key(terminal.KEY_TAB), b"", sink) is .Redraw
+    assert state.input.text() == "/help"
+    // "/" shows the whole command table; Down moves, Tab completes the selected entry.
+    state.input.set_text("/")
+    refresh_suggestions(mut state)
+    assert state.suggestions.len() >= 8u64
+    assert state.suggestions[0].value == "/help"
+    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
+    assert state.suggestion_cursor == 1u64
+    let want: str = state.suggestions[1].value.clone()
+    assert on_event(mut state, key(terminal.KEY_TAB), b"", sink) is .Redraw
+    assert state.input.text() == want
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "effort panel selects effort and Ctrl-T cycles it" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", model: "deepseek-v4.1-flash · low", current_effort: "low", input: tui.TextInputState.multiline() }
+    state.input.set_text("/effort")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .Efforts
+    assert on_ui(mut state, UiMsg.EffortsLoaded { efforts: ["low", "medium", "high", "max"], current: "low" }) is .Redraw
+    assert state.panel_items.len() == 4u64
+    assert state.panel_items[0].label.contains("(current)")
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("medium")
+    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
+    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .None
+    let ctrl_t = terminal.Event.Key { code: 't', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, ctrl_t, b"", sink) is .Redraw
+    assert on_ui(mut state, UiMsg.EffortChanged { effort: "high", label: "deepseek-v4.1-flash · high", message: "effort set to high" }) is .Redraw
+    assert state.current_effort == "high"
+    assert state.model == "deepseek-v4.1-flash · high"
+    assert state.entries[state.entries.len() - 1u64].text == "effort set to high"
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 3u64
+    let q0 = match queued[0] { .ListEfforts => true, _ => false }
+    let q1 = match queued[1] { .SetEffort { effort } => effort == "high", _ => false }
+    let q2 = match queued[2] { .CycleEffort => true, _ => false }
+    assert q0 && q1 && q2
+}
+
+test "Enter on an unfinished slash command runs the first matching command" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("/he")
+    refresh_suggestions(mut state)
+    assert state.suggestions.len() == 1u64
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.entries.len() == 1u64
+    assert state.entries[0].who == "info"
+    assert state.entries[0].text.contains("commands: /help")
+    assert !state.busy
+
+    state.input.set_text("/mo")
+    refresh_suggestions(mut state)
+    assert state.suggestions[0].value == "/model"
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .Models
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+    let listed = match queued[0] { .ListModels => true, _ => false }
+    assert listed
+}
+
+test "dangerous command detection and /approve cycle the approval policy" {
+    assert is_dangerous_command(r#"{"command":"rm -rf /tmp/x"}"#)
+    assert is_dangerous_command(r#"{"command":"git push --force origin main"}"#)
+    assert !is_dangerous_command(r#"{"command":"echo hello"}"#)
+    assert !is_dangerous_command(r#"{"command":"ls -la /tmp"}"#)
+
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert state.approval_mode == "off"
+    state.input.set_text("/approve")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.approval_mode == "dangerous"
+    assert state.entries[state.entries.len() - 1u64].text.contains("approval mode: dangerous")
+    state.input.set_text("/approve")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.approval_mode == "all"
+    state.input.set_text("/approve")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.approval_mode == "off"
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 3u64
+    let q0 = match queued[0] { .SetApprovalMode { mode } => mode == "dangerous", _ => false }
+    let q1 = match queued[1] { .SetApprovalMode { mode } => mode == "all", _ => false }
+    let q2 = match queued[2] { .SetApprovalMode { mode } => mode == "off", _ => false }
+    assert q0 && q1 && q2
+}
+
+test "reasoning streams into a clickable thinking block" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = on_ui(mut state, UiMsg.Reasoning { text: "step one " })
+    assert state.entries[0].streaming
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("▸ thinking (9 chars)")
+    assert !app.contains("step one")
+    // Expanding while thinking is still streaming shows live reasoning text.
+    let target_row = 0u64
+    for r in 0..20u64 {
+        if app.row(r).contains("thinking (") { target_row = r }
+    }
+    assert target_row > 0u64
+    let clicked = app.click(4u16, target_row.to_u16())
+    assert clicked is .Some(_)
+    if clicked is .Some(ix) {
+        let msg = app.rt.view.msgs[ix.to_u64()].clone()
+        assert on_ui(mut state, msg) is .Redraw
+    }
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("step one")
+    assert app.contains("click to hide")
+    // Later reasoning and answer deltas keep streaming into the open view.
+    let _ = on_ui(mut state, UiMsg.Reasoning { text: "step two" })
+    let _ = on_ui(mut state, UiMsg.Delta { text: "answer" })
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.entries.len() == 1u64
+    assert state.entries[0].who == "writ"
+    assert state.entries[0].reasoning == "step one step two"
+    assert state.entries[0].text == "answer"
+    assert state.entries[0].streaming
+    assert app.contains("step one step two")
+    assert app.contains("answer")
+    let _ = on_ui(mut state, UiMsg.Delta { text: " more" })
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("answer more")
+    // Finishing the turn keeps the thinking block and its state; click hides it.
+    let _ = on_ui(mut state, UiMsg.Done { text: "answer more" })
+    assert !state.entries[0].streaming
+    assert state.entries[0].reasoning == "step one step two"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("step one step two")
+    let hide_row = 0u64
+    for r in 0..20u64 {
+        if app.row(r).contains("click to hide") { hide_row = r }
+    }
+    assert hide_row > 0u64
+    let hide_click = app.click(4u16, hide_row.to_u16())
+    assert hide_click is .Some(_)
+    if hide_click is .Some(ix) {
+        let msg = app.rt.view.msgs[ix.to_u64()].clone()
+        assert on_ui(mut state, msg) is .Redraw
+    }
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("▸ thinking (17 chars)")
+    assert !app.contains("step one step two")
+    assert app.contains("answer more")
+}
+
+test "resumed history restores persisted reasoning as collapsed thinking" {
+    let entries = entries_from_messages([
+        writ.core.Message { role: .User, content: "q" },
+        writ.core.Message { role: .Assistant, content: "answer", reasoning: "plan A", effort: "high" },
+    ])
+    assert entries.len() == 2u64
+    assert entries[1].who == "writ"
+    assert entries[1].text == "answer"
+    assert entries[1].reasoning == "plan A"
+    assert !entries[1].show_reasoning
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), entries }
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("▸ thinking (6 chars)")
+    assert !app.contains("plan A")
+    assert app.contains("answer")
+}
+
+test "overlay scrollbar hides at idle, thins on wheel, thickens on hover and drags" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    for i in 0..24u64 {
+        let _ = on_ui(mut state, UiMsg.Done { text: "entry line ${i} with enough text to overflow the transcript" })
+    }
+    let app = tui.TestApp.new<UiMsg>(40u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_scrollable
+    assert state.transcript_rows == 16u64
+    assert !state.scrollbar_hover
+    assert !app.contains("│")
+    assert !app.contains("█")
+    // Mouse wheel reveals a thin thumb, then it fades away while idle.
+    let up = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+    assert on_event(mut state, up, b"", sink) is .Redraw
+    assert state.scrollbar_visible_until > state.now_ns
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("│")
+    assert !app.contains("█")
+    app.tick(1_300_000_000u64)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("│")
+    assert !app.contains("█")
+    // Hovering the right gutter widens the thumb into a full block.
+    let hover_ev = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0u8, col: 39u32, row: 5u32, mods: 0u8 }
+    assert on_event(mut state, hover_ev, b"", sink) is .Redraw
+    assert state.scrollbar_hover
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("█")
+    // Pressing and dragging the bar scrolls the transcript.
+    let press = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 39u32, row: 2u32, mods: 0u8 }
+    assert on_event(mut state, press, b"", sink) is .Redraw
+    assert state.scrollbar_dragging
+    let pressed_scroll = state.scroll
+    let drag = terminal.Event.Mouse { kind: terminal.MOUSE_DRAG, button: 0u8, col: 39u32, row: 14u32, mods: 0u8 }
+    assert on_event(mut state, drag, b"", sink) is .Redraw
+    assert state.scroll > pressed_scroll
+    assert !state.follow_tail
+    let rel = terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0u8, col: 39u32, row: 14u32, mods: 0u8 }
+    assert on_event(mut state, rel, b"", sink) is .Redraw
+    assert !state.scrollbar_dragging
+    // Leaving the gutter and going idle hides it again.
+    let away = terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+    assert on_event(mut state, away, b"", sink) is .Redraw
+    assert !state.scrollbar_hover
+    app.tick(1_300_000_000u64)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("│")
+    assert !app.contains("█")
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "assistant steps close before tool calls and Done never duplicates final text" {
+    let pure = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut pure, UiMsg.AssistantEnd { text: "" }) is .Redraw
+    assert pure.entries.len() == 0u64
+    assert pure.status == "thinking..."
+
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut state, UiMsg.Delta { text: "Let me check" }) is .Redraw
+    assert state.entries.len() == 1u64 && state.entries[0].streaming
+    assert on_ui(mut state, UiMsg.AssistantEnd { text: "Let me check" }) is .Redraw
+    assert state.entries.len() == 1u64
+    assert !state.entries[0].streaming
+    assert state.entries[0].text == "Let me check"
+    assert !state.streaming
+    assert state.status == "thinking..."
+    assert on_ui(mut state, UiMsg.ToolStart { id: "c1", name: "read", arguments: r#"{"path":"a.txt"}"# }) is .Redraw
+    assert on_ui(mut state, UiMsg.ToolEnd { id: "c1", content: "contents", is_error: false }) is .Redraw
+    assert on_ui(mut state, UiMsg.Delta { text: "Found it" }) is .Redraw
+    assert state.entries.len() == 3u64
+    assert state.entries[2].who == "writ" && state.entries[2].streaming
+    assert on_ui(mut state, UiMsg.AssistantEnd { text: "Found it" }) is .Redraw
+    assert state.entries.len() == 3u64
+    assert !state.entries[2].streaming
+    assert on_ui(mut state, UiMsg.Done { text: "Found it" }) is .Redraw
+    assert state.entries.len() == 3u64
+    assert state.entries[2].who == "writ"
+    assert state.entries[2].text == "Found it"
+    assert !state.entries[2].streaming
+    assert state.status == "ready"
+    assert !state.busy
+}
+
+test "mouse drag selects transcript text and queues clipboard copy" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = on_ui(mut state, UiMsg.Done { text: "hello world\nsecond line" })
+    let app = tui.TestApp.new<UiMsg>(60u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_lines.len() == state.transcript_content_h
+    let row1 = -1i64
+    let row2 = -1i64
+    for i in 0..state.transcript_lines.len() {
+        if state.transcript_lines[i] == "  hello world" { row1 = i.to_i64() }
+        if state.transcript_lines[i] == "  second line" { row2 = i.to_i64() }
+    }
+    assert row1 >= 0i64 && row2 >= 0i64
+    let r1 = state.transcript_top + (row1.to_u64() - state.scroll.to_u64())
+    let r2 = state.transcript_top + (row2.to_u64() - state.scroll.to_u64())
+    // Simple drag selects cells inclusively and queues the copy on release.
+    let press = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 2u32, row: r1.to_u32(), mods: 0u8 }
+    let drag = terminal.Event.Mouse { kind: terminal.MOUSE_DRAG, button: 0u8, col: 6u32, row: r1.to_u32(), mods: 0u8 }
+    let rel = terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0u8, col: 6u32, row: r1.to_u32(), mods: 0u8 }
+    assert on_event(mut state, press, b"", sink) is .Redraw
+    assert state.sel_press_active && !state.sel_valid
+    assert on_event(mut state, drag, b"", sink) is .Redraw
+    assert state.sel_valid
+    assert on_event(mut state, rel, b"", sink) is .Redraw
+    assert state.pending_copy == "hello"
+    assert state.status == "copied 5 chars"
+    assert state.sel_active && state.sel_valid
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("hello world")
+    // Multi-line selection keeps the selected columns per line and trims the padding.
+    state.pending_copy = ""
+    app.tick(600_000_000u64)
+    app.draw { mut v => draw(mut state, mut v) }
+    let press2 = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 2u32, row: r1.to_u32(), mods: 0u8 }
+    let drag2 = terminal.Event.Mouse { kind: terminal.MOUSE_DRAG, button: 0u8, col: 7u32, row: r2.to_u32(), mods: 0u8 }
+    let rel2 = terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0u8, col: 7u32, row: r2.to_u32(), mods: 0u8 }
+    assert on_event(mut state, press2, b"", sink) is .Redraw
+    assert on_event(mut state, drag2, b"", sink) is .Redraw
+    assert on_event(mut state, rel2, b"", sink) is .Redraw
+    assert state.pending_copy == "hello world\nsecond"
+    // Double-click selects a word; triple-click selects the whole line.
+    state.pending_copy = ""
+    app.tick(600_000_000u64)
+    app.draw { mut v => draw(mut state, mut v) }
+    let click = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 9u32, row: r1.to_u32(), mods: 0u8 }
+    let click_rel = terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0u8, col: 9u32, row: r1.to_u32(), mods: 0u8 }
+    let _ = on_event(mut state, click, b"", sink)
+    let _ = on_event(mut state, click_rel, b"", sink)
+    assert state.pending_copy == ""
+    let _ = on_event(mut state, click, b"", sink)
+    let _ = on_event(mut state, click_rel, b"", sink)
+    assert state.pending_copy == "world"
+    assert state.status == "copied 5 chars"
+    state.pending_copy = ""
+    let _ = on_event(mut state, click, b"", sink)
+    let _ = on_event(mut state, click_rel, b"", sink)
+    assert state.pending_copy == "hello world"
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "tool cards show full bash command and resumed sessions reconstruct it" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "c1", name: "bash", arguments: r#"{"command":"blood check && blood test"}"# })
+    assert state.entries[0].who == "tool"
+    assert state.entries[0].title == "blood check && blood test"
+    let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("blood check && blood test")
+    assert app.contains("[running]")
+    let _ = on_ui(mut state, UiMsg.ToolEnd { id: "c1", content: "ok", is_error: false })
+    assert state.entries[0].title == "blood check && blood test"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("[done]")
+    // A long command is kept in full in the card title (no 100-char clip).
+    let long_cmd: str = "blood check"
+    for _ in 0..12u64 { long_cmd.push(" && echo ok") }
+    let long_args: str = "{\"command\":\"${long_cmd}\"}"
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "c2", name: "bash", arguments: long_args })
+    assert state.entries[1].title == long_cmd
+    assert state.entries[1].title.len() > 100u64
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "c3", name: "read", arguments: r#"{"path":"src/main.blood"}"# })
+    assert state.entries[2].title == "read src/main.blood"
+    // Resuming a session recovers the command from the preceding assistant tool_calls.
+    let resumed = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = on_ui(mut resumed, UiMsg.SessionLoaded {
+        id: "s1",
+        messages: [
+            writ.core.Message { role: .User, content: "status" },
+            writ.core.Message {
+                role: .Assistant,
+                content: "",
+                tool_calls: [writ.core.ToolCall { id: "call-9", name: "bash", arguments: r#"{"command":"git status --short"}"# }],
+                effort: "high",
+            },
+            writ.core.Message { role: .Tool, content: "M main.blood", tool_call_id: "call-9", name: "bash", effort: "high" },
+        ],
+    })
+    assert resumed.entries.len() == 2u64
+    assert resumed.entries[1].who == "tool"
+    assert resumed.entries[1].title == "git status --short"
+    assert resumed.entries[1].effort == "high"
+    assert resumed.entries[0].effort == "high"
+    let app2 = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app2.draw { mut v => draw(mut resumed, mut v) }
+    assert app2.contains("git status --short")
+}
+
+fn rl_ev(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "readline emacs motions, kills, yank ring, transpose and undo/redo" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("hello big world")
+    // Alt+B / Alt+F word motion.
+    assert on_event(mut state, rl_ev('b', terminal.MOD_ALT), b"", sink) is .Redraw
+    assert state.input.caret() == 10u64
+    assert on_event(mut state, rl_ev('f', terminal.MOD_ALT), b"", sink) is .Redraw
+    assert state.input.caret() == 15u64
+    // Consecutive Ctrl+W kills merge in the kill ring; Ctrl+Y yanks them back.
+    assert on_event(mut state, rl_ev('w', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "hello big "
+    assert state.kill_ring.len() == 1u64 && state.kill_ring[0] == "world"
+    assert on_event(mut state, rl_ev('w', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "hello "
+    assert state.kill_ring.len() == 1u64 && state.kill_ring[0] == "big world"
+    assert on_event(mut state, rl_ev('y', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "hello big world"
+    assert state.yank_valid
+    // Ctrl+U kill-to-start, then Ctrl+Y yank; Alt+Y cycles older yanks.
+    assert on_event(mut state, rl_ev('u', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == ""
+    assert state.kill_ring.len() == 2u64
+    assert on_event(mut state, rl_ev('y', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "hello big world"
+    assert on_event(mut state, rl_ev('y', terminal.MOD_ALT), b"", sink) is .Redraw
+    assert state.input.text() == "big world"
+    // Ctrl+_ undo and Ctrl+Shift+Z / Alt+Z redo.
+    assert on_event(mut state, rl_ev('_', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "hello big world"
+    assert on_event(mut state, rl_ev('z', terminal.MOD_CTRL | terminal.MOD_SHIFT), b"", sink) is .Redraw
+    assert state.input.text() == "big world"
+    // Ctrl+A/E line motion (Ctrl+E still expands tools only when input is empty).
+    state.input.set_text("abc def")
+    assert on_event(mut state, rl_ev('a', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.caret() == 0u64
+    assert on_event(mut state, rl_ev('e', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.caret() == 7u64
+    assert !state.expand_tools
+    // Ctrl+T transposes chars when there is text; Ctrl+H / Ctrl+D edit.
+    state.input.set_text("ab")
+    assert on_event(mut state, rl_ev('t', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "ba"
+    assert on_event(mut state, rl_ev('h', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "b"
+    state.input.set_text("xy")
+    assert on_event(mut state, rl_ev('a', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert on_event(mut state, rl_ev('d', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "y"
+    // Alt+D kills the next word; Ctrl+K kills to end of line.
+    state.input.set_text("one two three")
+    assert on_event(mut state, rl_ev('b', terminal.MOD_ALT), b"", sink) is .Redraw
+    assert state.input.caret() == 8u64
+    assert on_event(mut state, rl_ev('d', terminal.MOD_ALT), b"", sink) is .Redraw
+    assert state.input.text() == "one two "
+    state.input.set_text("one\ntwo")
+    assert on_event(mut state, rl_ev('a', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.caret() == 4u64
+    assert on_event(mut state, rl_ev('k', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "one\n"
+    // Ctrl+D on empty input still quits.
+    state.input.clear()
+    assert on_event(mut state, rl_ev('d', terminal.MOD_CTRL), b"", sink) is .Quit
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "readline Ctrl+P/N moves lines and browses history" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("line1\nline2")
+    assert on_event(mut state, rl_ev('p', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.caret() == 5u64
+    assert on_event(mut state, rl_ev('n', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.caret() == 11u64
+    state.input.clear()
+    state.history = ["first", "second"]
+    assert on_event(mut state, rl_ev('p', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "second"
+    assert on_event(mut state, rl_ev('p', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "first"
+    assert on_event(mut state, rl_ev('n', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "second"
+    assert on_event(mut state, rl_ev('n', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == ""
+    assert state.history_ix == -1i64
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "readline incremental history search filters and accepts or cancels" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.history = ["first command", "second thing", "third command"]
+    state.input.set_text("draft")
+    assert on_event(mut state, rl_ev('r', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.hist_search_active
+    assert state.input.text() == "third command"
+    // Typing filters the query; Enter accepts without submitting.
+    let q1: str = "command"
+    for i in 0..q1.len() {
+        assert on_event(mut state, rl_ev(q1.byte(i).to_u32(), 0u8), b"", sink) is .Redraw
+    }
+    assert state.hist_search_query == "command"
+    assert state.input.text() == "third command"
+    let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("bck-i-search")
+    assert app.contains("command")
+    // Ctrl+R walks to the older match; Ctrl+S walks forward again.
+    assert on_event(mut state, rl_ev('r', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "first command"
+    assert on_event(mut state, rl_ev('s', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "third command"
+    // Esc restores the original draft.
+    assert on_event(mut state, key(terminal.KEY_ESCAPE), b"", sink) is .Redraw
+    assert !state.hist_search_active
+    assert state.input.text() == "draft"
+    // Enter accepts the current match and leaves it in the editor.
+    assert on_event(mut state, rl_ev('r', terminal.MOD_CTRL), b"", sink) is .Redraw
+    let q2: str = "sec"
+    for i in 0..q2.len() {
+        assert on_event(mut state, rl_ev(q2.byte(i).to_u32(), 0u8), b"", sink) is .Redraw
+    }
+    assert state.input.text() == "second thing"
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert !state.hist_search_active
+    assert state.input.text() == "second thing"
+    assert state.entries.len() == 0u64
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "voice/IME enter is deferred or treated as newline instead of submitting prior input" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), defer_submit: true }
+    state.input.set_text("first phrase")
+    // Enter queued for submit is canceled when the next text event arrives in the same burst.
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .None
+    assert state.pending_submit
+    assert state.entries.len() == 0u64
+    assert on_event(mut state, key('s'), b"", sink) is .Redraw
+    assert !state.pending_submit
+    assert state.entries.len() == 0u64
+    assert state.input.text() == "first phrases"
+    // Without a following text event the deferred Enter submits on the draw-side flush.
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .None
+    assert state.pending_submit
+    flush_pending_submit(mut state, sink)
+    assert !state.pending_submit
+    assert state.entries.len() == 1u64
+    assert state.entries[0].who == "you" && state.entries[0].text == "first phrases"
+    assert state.input.text() == ""
+    // On a Kitty-capable terminal an Enter without physical key identity is a newline, not submit.
+    let kitty_state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    kitty_state.saw_us_keys = true
+    kitty_state.input.set_text("hello")
+    let raw_enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut kitty_state, raw_enter, b"", sink) is .Redraw
+    assert kitty_state.entries.len() == 0u64
+    assert kitty_state.input.text() == "hello\n"
+    let physical_enter = terminal.Event.Key {
+        code: terminal.KEY_ENTER,
+        mods: 0u8,
+        kind: terminal.KEY_PRESS,
+        us_key: std.Option.Some(13u32),
+    }
+    assert on_event(mut kitty_state, physical_enter, b"", sink) is .Redraw
+    assert kitty_state.entries.len() == 1u64
+    assert kitty_state.entries[0].text == "hello"
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 2u64
+    let q0 = match queued[0] { .Ask { text, .. } => text == "first phrases", _ => false }
+    let q1 = match queued[1] { .Ask { text, .. } => text == "hello", _ => false }
+    assert q0 && q1
+}
+
+test "failed provider request restores prompt, classifies errors and stays out of context" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("retry me")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.input.text() == ""
+    assert state.inflight_prompt == "retry me"
+    assert on_ui(mut state, UiMsg.Failed { message: "model: OpenCode returned HTTP 429: insufficient balance", kind: .Quota }) is .Redraw
+    assert state.input.text() == "retry me"
+    assert state.inflight_prompt == ""
+    assert state.failed_prompt == "retry me"
+    assert !state.busy
+    let err = state.entries[state.entries.len() - 1u64]
+    assert err.who == "error"
+    assert err.text.contains("insufficient balance")
+    assert err.text.contains("quota/balance exhausted")
+    assert err.text.contains("not added to conversation history")
+    assert err.text.contains("prompt restored")
+    assert state.status.contains("quota/balance")
+    assert state.status.contains("prompt restored")
+    // A draft typed while waiting is not overwritten; the failed prompt remains in input history.
+    let other = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    other.inflight_prompt = "failed earlier"
+    other.input.set_text("new draft")
+    assert on_ui(mut other, UiMsg.Failed { message: "model: OpenCode returned HTTP 403: forbidden", kind: .Auth }) is .Redraw
+    assert other.input.text() == "new draft"
+    let err2 = other.entries[other.entries.len() - 1u64]
+    assert err2.text.contains("authentication/forbidden")
+    assert err2.text.contains("kept in input history")
+    assert on_ui(mut other, UiMsg.Failed { message: "model: OpenCode request failed: connect timed out", kind: .Network }) is .Redraw
+    assert other.entries[other.entries.len() - 1u64].text.contains("network/service unreachable")
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+    let q0 = match queued[0] { .Ask { text, .. } => text == "retry me", _ => false }
+    assert q0
+}
+
+test "retry and cancel controls appear on failure and disappear on action or new submit" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("retry me")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert on_ui(mut state, UiMsg.Failed { message: "model: HTTP 429 too many requests", kind: .RateLimit, retryable: true }) is .Redraw
+    assert state.input.text() == "retry me"
+    assert state.failed_prompt == "retry me"
+    let app = tui.TestApp.new<UiMsg>(80u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("重试")
+    assert app.contains("取消")
+    // Retry queues the failed prompt again and hides the controls.
+    assert on_ui(mut state, UiMsg.Retry) is .Redraw
+    assert state.failed_prompt == ""
+    assert state.pending_submit
+    assert state.input.text() == "retry me"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("重试")
+    flush_pending_submit(mut state, sink)
+    assert state.entries[state.entries.len() - 1u64].who == "you"
+    assert state.entries[state.entries.len() - 1u64].text == "retry me"
+    // Cancel dismisses the failed state and clears the restored prompt.
+    let cancelled = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    cancelled.input.set_text("drop me")
+    assert on_event(mut cancelled, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert on_ui(mut cancelled, UiMsg.Failed { message: "model: HTTP 403 forbidden", kind: .Auth }) is .Redraw
+    assert cancelled.failed_prompt == "drop me"
+    assert on_ui(mut cancelled, UiMsg.CancelFailed) is .Redraw
+    assert cancelled.failed_prompt == ""
+    assert cancelled.input.text() == ""
+    // Submitting a different message also hides the controls.
+    let typed = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    typed.failed_prompt = "old failed"
+    typed.input.set_text("new message")
+    assert on_event(mut typed, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert typed.failed_prompt == ""
+    assert typed.entries[typed.entries.len() - 1u64].text == "new message"
+    // Retrying status clears partial streamed content from the failed attempt.
+    let streaming = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut streaming, UiMsg.Delta { text: "partial" }) is .Redraw
+    assert streaming.entries.len() == 1u64
+    assert on_ui(mut streaming, UiMsg.Retrying { attempt: 1u64, max_retries: 3u64, delay_ms: 500u64, message: "HTTP 429" }) is .Redraw
+    assert streaming.entries.len() == 0u64
+    assert !streaming.streaming
+    assert streaming.busy
+    assert streaming.status.contains("retry 1/3")
+    assert streaming.status.contains("500ms")
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 4u64
+}
+
+test "effort selects distinct accent and tinted surfaces" {
+    assert effort_accent("low") == ui.tokens.PackedColor.rgb(0x7c, 0xcd, 0x8e)
+    assert effort_accent("medium") == ui.tokens.PackedColor.rgb(0x93, 0xba, 0xed)
+    assert effort_accent("high") == ui.tokens.PackedColor.rgb(0xb7, 0x9c, 0xff)
+    assert effort_accent("max") == ui.tokens.PackedColor.rgb(0xf5, 0x8f, 0x6f)
+    assert effort_accent("") == ui.tokens.PackedColor.default()
+    assert effort_accent("medium") != effort_accent("high")
+    let med = State { cwd: "/work", input: tui.TextInputState.multiline(), current_effort: "medium" }
+    let high = State { cwd: "/work", input: tui.TextInputState.multiline(), current_effort: "high" }
+    let app_med = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    let app_high = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app_med.draw { mut v => draw(mut med, mut v) }
+    app_high.draw { mut v => draw(mut high, mut v) }
+    assert app_med.ansi_str() != app_high.ansi_str()
+    assert app_med.contains("writ")
+    assert app_high.contains("writ")
+}
+
+test "jump to latest indicator shows when scrolled up and click or Ctrl+End returns" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    for i in 0..24u64 {
+        let _ = on_ui(mut state, UiMsg.Done { text: "entry line ${i} for jump indicator" })
+    }
+    let app = tui.TestApp.new<UiMsg>(70u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_scrollable
+    assert state.follow_tail
+    assert !app.contains("Jump to latest message")
+    let up = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+    assert on_event(mut state, up, b"", sink) is .Redraw
+    assert !state.follow_tail
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Jump to latest message")
+    assert app.contains("Ctrl+End")
+    let pill_row = 0u64
+    for r in 0..18u64 {
+        if app.row(r).contains("Jump to latest message") { pill_row = r }
+    }
+    assert pill_row > 0u64
+    let clicked = app.click(20u16, pill_row.to_u16())
+    assert clicked is .Some(_)
+    if clicked is .Some(ix) {
+        let msg = app.rt.view.msgs[ix.to_u64()].clone()
+        assert on_ui(mut state, msg) is .Redraw
+    }
+    assert state.follow_tail
+    assert state.scroll.to_u64() == state.transcript_max_scroll
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("Jump to latest message")
+    // Ctrl+End also jumps back to the latest message.
+    assert on_event(mut state, up, b"", sink) is .Redraw
+    assert !state.follow_tail
+    let ctrl_end = terminal.Event.Key { code: terminal.KEY_END, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert on_event(mut state, ctrl_end, b"", sink) is .Redraw
+    assert state.follow_tail
+    assert state.scroll.to_u64() == state.transcript_max_scroll
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "historical messages keep their effort colors after switching global effort" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), current_effort: "high" }
+    state.entries = [
+        Entry { who: "you", text: "old question", effort: "medium" },
+        Entry { who: "writ", text: "old answer", effort: "medium" },
+        Entry { who: "tool", title: "ls", text: "file.txt", effort: "medium" },
+        Entry { who: "writ", text: "new answer", effort: "high" },
+    ]
+    let app = tui.TestApp.new<UiMsg>(70u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    let raw = app.ansi_str()
+    // Old medium entries still render with the medium blue accent...
+    assert raw.contains("147;186;237")
+    // ...while the chrome and new high entries use the high violet accent.
+    assert raw.contains("183;156;255")
+    // Switching global effort again does not rewrite historical entry effort fields.
+    state.current_effort = "max"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.entries[0].effort == "medium"
+    assert state.entries[1].effort == "medium"
+    assert state.entries[3].effort == "high"
+}
+
+test "user message undo asks for confirmation and queues a rewind job" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), current_effort: "high" }
+    let _ = on_ui(mut state, UiMsg.SessionLoaded {
+        id: "s1",
+        messages: [
+            writ.core.Message { role: .User, content: "old question" },
+            writ.core.Message { role: .Assistant, content: "old answer", effort: "medium" },
+            writ.core.Message { role: .User, content: "newer question" },
+            writ.core.Message { role: .Assistant, content: "newer answer", effort: "high" },
+        ],
+    })
+    let _ = on_ui(mut state, UiMsg.Usage { tokens: 10u64, messages: 4u64 })
+    assert state.entries[0].msg_index == 0i64
+    assert state.entries[2].msg_index == 2i64
+    let app = tui.TestApp.new<UiMsg>(80u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("↶")
+    // Requesting undo opens the yes/no confirmation with the target message preview.
+    assert on_ui(mut state, UiMsg.UndoRequest { index: 2i64 }) is .Redraw
+    assert state.undo_confirm_index == 2i64
+    assert state.undo_confirm_text == "newer question"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("撤销这条消息及其之后的内容？")
+    assert app.contains("是")
+    assert app.contains("否")
+    // Cancel closes the modal without queueing anything.
+    assert on_ui(mut state, UiMsg.UndoCancel) is .Redraw
+    assert state.undo_confirm_index == -1i64
+    // Confirm queues a rewind through the draw-side flush.
+    assert on_ui(mut state, UiMsg.UndoRequest { index: 2i64 }) is .Redraw
+    assert on_ui(mut state, UiMsg.UndoConfirm) is .Redraw
+    assert state.pending_rewind_index == 2i64
+    assert state.undo_confirm_index == -1i64
+    flush_pending_rewind(mut state, sink)
+    assert state.busy
+    assert state.status.contains("rewinding")
+    // Keyboard y confirms, n/Esc cancels.
+    let state2 = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = on_ui(mut state2, UiMsg.SessionLoaded {
+        id: "s2",
+        messages: [
+            writ.core.Message { role: .User, content: "one" },
+            writ.core.Message { role: .Assistant, content: "two" },
+        ],
+    })
+    let _ = on_ui(mut state2, UiMsg.Usage { tokens: 5u64, messages: 2u64 })
+    let _ = on_ui(mut state2, UiMsg.UndoRequest { index: 0i64 })
+    assert on_event(mut state2, key('n'), b"", sink) is .Redraw
+    assert state2.undo_confirm_index == -1i64
+    let _ = on_ui(mut state2, UiMsg.UndoRequest { index: 0i64 })
+    assert on_event(mut state2, key('y'), b"", sink) is .Redraw
+    assert state2.pending_rewind_index == 0i64
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+    let q0 = match queued[0] { .Rewind { index } => index == 2u64, _ => false }
+    assert q0
+}
+
+test "clicking a tool card hint toggles that card's expansion" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let lines: str = ""
+    for i in 1..13u64 { lines.push("line ${i}\n") }
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "t1", name: "bash", arguments: r#"{"command":"seq 12"}"# })
+    let _ = on_ui(mut state, UiMsg.ToolEnd { id: "t1", content: lines, is_error: false })
+    let app = tui.TestApp.new<UiMsg>(70u16, 24u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Ctrl+E or click to expand")
+    let hint_row = 0u64
+    for r in 0..24u64 {
+        if app.row(r).contains("more lines") { hint_row = r }
+    }
+    assert hint_row > 0u64
+    let clicked = app.click(8u16, hint_row.to_u16())
+    assert clicked is .Some(_)
+    if clicked is .Some(ix) {
+        let msg = app.rt.view.msgs[ix.to_u64()].clone()
+        assert on_ui(mut state, msg) is .Redraw
+    }
+    assert state.entries[0].expand_override == 1i8
+    assert !state.expand_tools
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("line 12")
+    assert app.contains("click or Ctrl+E to collapse")
+    let collapse_row = 0u64
+    for r in 0..24u64 {
+        if app.row(r).contains("to collapse") { collapse_row = r }
+    }
+    assert collapse_row > 0u64
+    let clicked2 = app.click(8u16, collapse_row.to_u16())
+    assert clicked2 is .Some(_)
+    if clicked2 is .Some(ix) {
+        let msg = app.rt.view.msgs[ix.to_u64()].clone()
+        assert on_ui(mut state, msg) is .Redraw
+    }
+    assert state.entries[0].expand_override == 0i8
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("line 12")
+    assert app.contains("Ctrl+E or click to expand")
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "streaming updates preserve user scroll position and progress updates usage" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    for i in 0..24u64 {
+        let _ = on_ui(mut state, UiMsg.Done { text: "history line ${i} with enough text to overflow" })
+    }
+    let app = tui.TestApp.new<UiMsg>(70u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_scrollable
+    // Start a new turn, then scroll up while it is streaming.
+    let _ = on_ui(mut state, UiMsg.Done { text: "turn done" })
+    let _ = on_ui(mut state, UiMsg.Usage { tokens: 120u64, messages: 5u64 })
+    assert state.tokens == 120u64
+    assert state.messages == 5u64
+    let up = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+    assert on_event(mut state, up, b"", sink) is .Redraw
+    assert !state.follow_tail
+    let held_scroll = state.scroll
+    // Streaming/reasoning/tool/usage events must not yank the viewport back to the bottom.
+    let _ = on_ui(mut state, UiMsg.Reasoning { text: "thinking..." })
+    let _ = on_ui(mut state, UiMsg.Delta { text: "streaming answer" })
+    let _ = on_ui(mut state, UiMsg.AssistantEnd { text: "streaming answer" })
+    let _ = on_ui(mut state, UiMsg.ToolStart { id: "t9", name: "bash", arguments: r#"{"command":"echo hi"}"# })
+    let _ = on_ui(mut state, UiMsg.ToolEnd { id: "t9", content: "hi", is_error: false })
+    let _ = on_ui(mut state, UiMsg.Usage { tokens: 400u64, messages: 8u64 })
+    let _ = on_ui(mut state, UiMsg.Retrying { attempt: 1u64, max_retries: 3u64, delay_ms: 100u64, message: "HTTP 429" })
+    assert !state.follow_tail
+    assert state.scroll == held_scroll
+    assert state.tokens == 400u64
+    assert state.messages == 8u64
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("Jump to latest message")
+    // JumpLatest still returns to tail and resumes follow.
+    let _ = on_ui(mut state, UiMsg.JumpLatest)
+    assert state.follow_tail
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "readline word and line motion boundaries and reversed history search" {
+    assert rl_prev_word("  one  two", 10u64) == 7u64
+    assert rl_prev_word("  one  two", 7u64) == 2u64
+    assert rl_next_word("  one  two", 0u64) == 5u64
+    assert rl_next_word("  one  two", 2u64) == 5u64
+    assert rl_next_word("  one  two", 5u64) == 10u64
+    assert rl_line_start("ab\ncd", 4u64) == 3u64
+    assert rl_line_end("ab\ncd", 0u64) == 2u64
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.history = ["alpha one", "beta two", "alpha three"]
+    state.input.set_text("draft")
+    // Ctrl+R starts reverse search and Ctrl+S moves forward through matches.
+    assert on_event(mut state, rl_ev('r', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.hist_search_active
+    for i in 0..5u64 {
+        assert on_event(mut state, rl_ev("alpha".byte(i).to_u32(), 0u8), b"", sink) is .Redraw
+    }
+    assert state.input.text() == "alpha three"
+    assert on_event(mut state, rl_ev('r', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "alpha one"
+    assert on_event(mut state, rl_ev('s', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.input.text() == "alpha three"
+    // Esc cancels search and restores the draft.
+    assert on_event(mut state, key(terminal.KEY_ESCAPE), b"", sink) is .Redraw
+    assert state.input.text() == "draft"
+    // Backspace removes a query character; Esc restores the draft.
+    state.input.set_text("draft")
+    assert on_event(mut state, rl_ev('r', terminal.MOD_CTRL), b"", sink) is .Redraw
+    for i in 0..5u64 {
+        assert on_event(mut state, rl_ev("alpha".byte(i).to_u32(), 0u8), b"", sink) is .Redraw
+    }
+    assert on_event(mut state, rl_ev('h', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert state.hist_search_query == "alph"
+    assert on_event(mut state, rl_ev('g', terminal.MOD_CTRL), b"", sink) is .Redraw
+    assert !state.hist_search_active
+    assert state.input.text() == "draft"
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "long input wraps visually and tall input scrolls vertically to the caret" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("one two three four five six seven eight nine")
+    let layout = wrapped_input_layout(state, 12u64, ui.tokens.WidthMethod.Unicode)
+    assert layout.rows > 1u64
+    assert layout.display.contains("\n")
+    assert layout.cursor_row == layout.rows - 1u64
+    let app = tui.TestApp.new<UiMsg>(20u16, 12u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("one two")
+    assert app.contains("nine")
+
+    let state2 = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state2.input.set_text("word ".repeat(40u64))
+    let layout2 = wrapped_input_layout(state2, 10u64, ui.tokens.WidthMethod.Unicode)
+    assert layout2.rows > 5u64
+    assert layout2.cursor_row == layout2.rows - 1u64
+    assert layout2.scroll_y == layout2.cursor_row - 4u64
+    let app2 = tui.TestApp.new<UiMsg>(20u16, 12u16)
+    app2.draw { mut v => draw(mut state2, mut v) }
+    assert app2.contains("word")
+}
+
+test "empty-effort entries fall back to current effort and Tick redraws only while busy" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), current_effort: "medium" }
+    state.entries = [Entry { who: "writ", text: "legacy", reasoning: "why" }]
+    let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.ansi_str().contains("147;186;237")
+
+    let idle = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut idle, UiMsg.Tick) is .None
+    let busy = State { cwd: "/work", input: tui.TextInputState.multiline(), busy: true }
+    assert on_ui(mut busy, UiMsg.Tick) is .Redraw
+}
+
+test "terminal activity maps turn state to OSC 7501 and progress" {
+    let busy = State { cwd: "/work", input: tui.TextInputState.multiline(), busy: true, session: "sess-1", status: "responding..." }
+    assert activity_snapshot(busy).status.state is .Working
+    assert activity_osc_seq(busy).contains("]7501;state=working:app=writ")
+    assert activity_progress_seq(true).contains("]9;4;3")
+    assert activity_progress_seq(false).contains("]9;4;0")
+
+    let blocked = State { cwd: "/work", input: tui.TextInputState.multiline(), busy: true, approval_id: "a1", approval_name: "bash" }
+    let b_osc = activity_osc_seq(blocked)
+    assert b_osc.contains("state=blocked")
+    assert b_osc.contains("kind=permission")
+    let undo = State { cwd: "/work", input: tui.TextInputState.multiline(), undo_confirm_index: 0i64 }
+    let u_osc = activity_osc_seq(undo)
+    assert u_osc.contains("state=blocked")
+    assert u_osc.contains("kind=question")
+
+    let done = State { cwd: "/work", input: tui.TextInputState.multiline(), run_result: "done", session: "sess-2" }
+    assert activity_osc_seq(done).contains("]7501;state=done:app=writ")
+    let failed = State { cwd: "/work", input: tui.TextInputState.multiline(), run_result: "error", run_error: "boom" }
+    let f_osc = activity_osc_seq(failed)
+    assert f_osc.contains("state=error")
+    assert activity_osc_seq(State { cwd: "/work", input: tui.TextInputState.multiline() }).contains("state=idle")
+    assert activity_title("/Users/me/project") == "writ - project"
+    assert activity_title("/") == "writ"
+    let clear = activity_clear_seq()
+    assert clear.contains("state=clear")
+    assert clear.contains("]9;4;0")
+}

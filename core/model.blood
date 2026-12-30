@@ -1,0 +1,131 @@
+/// Model seam: a replaceable service that completes one model request.
+namespace writ.core
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ModelErrorKind {
+    Unknown,
+    Auth,
+    RateLimit,
+    Quota,
+    Network,
+    Server,
+    Cancelled,
+}
+
+@derive(std.Show, std.Eq)
+pub struct ModelError {
+    pub message: str = "",
+    /// Abstract failure class filled by the provider plugin; core/TUI never parse HTTP strings.
+    pub kind: ModelErrorKind = .Unknown,
+    /// Whether retrying the same model request may succeed (rate limit/server/network).
+    pub retryable: bool = false,
+    /// Optional provider hint (e.g. Retry-After) in milliseconds.
+    pub retry_after_ms: Option<u64> = .None,
+}
+
+@derive(std.Show, std.Eq)
+pub enum ModelStreamEvent {
+    Text { delta: str },
+    Reasoning { delta: str },
+}
+
+pub struct ModelRequest {
+    pub system: str,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+}
+
+pub struct ModelReply {
+    pub text: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+    /// Reasoning/thinking text when the provider exposes it; not replayed into later requests.
+    pub reasoning: str = "",
+    /// Effort the provider used for this reply (stored per assistant/tool message for stable UI).
+    pub effort: str = "",
+    /// Provider finish reason (stop/length/tool_calls/...), used to detect empty/truncated replies.
+    pub finish_reason: str = "",
+}
+
+@derive(std.Show, std.Eq)
+pub struct ModelChoice {
+    pub model: str,
+    pub effort: str = "",
+    pub label: str = "",
+}
+
+/// Optional runtime model-selection seam. `/model` uses it; providers that cannot switch return
+/// `false` from `select`.
+pub service ModelSwitch {
+    fn current() -> str
+    fn select(spec: str) -> bool
+    fn choices() -> Vec<ModelChoice>
+    fn current_effort() -> str
+    fn select_model(model: str) -> bool
+    fn select_effort(effort: str) -> bool
+    fn efforts() -> Vec<str>
+}
+
+pub service Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError }
+    /// Streaming completion: `on_event` receives text deltas as they arrive; `cancelled` is polled
+    /// between chunks so an interactive frontend can stop a turn early.
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError }
+}
+
+priv fn echo_complete(req: ModelRequest) -> ModelReply {
+    let last: str = ""
+    for m in req.messages {
+        if m.role is Role.User { last = m.content.clone() }
+    }
+    let text: str = if last.len() > 0 { "Echo: ${last}" } else { "Echo: (no user message)" }
+    ModelReply { text }
+}
+
+/// Minimal default: echoes the last user message. Replace with a provider plugin.
+pub layer EchoModel: Model, ModelSwitch {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        echo_complete(req)
+    }
+
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        if cancelled() {
+            fail ModelError { message: "cancelled" }
+        }
+        let reply = echo_complete(req)
+        if reply.text.len() > 0 {
+            on_event(ModelStreamEvent.Text { delta: reply.text.clone() })
+        }
+        reply
+    }
+
+    fn current() -> str {
+        "echo (offline)"
+    }
+
+    fn select(spec: str) -> bool {
+        let _ = spec
+        false
+    }
+
+    fn choices() -> Vec<ModelChoice> {
+        []
+    }
+
+    fn current_effort() -> str {
+        ""
+    }
+
+    fn select_model(model: str) -> bool {
+        let _ = model
+        false
+    }
+
+    fn select_effort(effort: str) -> bool {
+        let _ = effort
+        false
+    }
+
+    fn efforts() -> Vec<str> {
+        []
+    }
+}

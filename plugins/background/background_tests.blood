@@ -1,0 +1,56 @@
+namespace writ.background
+
+layer InnerTools: writ.core.Tools {
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        [writ.core.ToolSpec { name: "inner", description: "Inner tool" }]
+    }
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "inner:${call.name}".clone(), is_error: false }
+    }
+}
+
+test "background specs wrap the inner tools and delegate others" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, InnerTools, BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let specs = writ.core.Tools.specs()
+        assert specs.len() == 4u64
+        assert specs[0].name == "inner"
+        assert specs[1].name == "bg_start"
+        assert specs[2].name == "bg_status"
+        assert specs[3].name == "bg_kill"
+        let delegated = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "inner", arguments: "{}" })
+        assert !delegated.is_error
+        assert delegated.content == "inner:inner"
+    }
+}
+
+test "bg_start, bg_status and bg_kill manage a detached job" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, InnerTools, BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let start = writ.core.Tools.call(writ.core.ToolCall { id: "s", name: "bg_start", arguments: r#"{"command":"sleep 5"}"# })
+        assert !start.is_error
+        assert start.content.contains("Started background job job-")
+        let marker = "Started background job "
+        let pos = start.content.find(marker)?
+        let rest: str = start.content[pos + marker.len()..start.content.len()].clone()
+        let stop_at: u64 = rest.find(" (pid")?
+        let id: str = rest[0..stop_at].clone()
+        assert id.starts_with("job-")
+        let list = writ.core.Tools.call(writ.core.ToolCall { id: "l", name: "bg_status", arguments: "{}" })
+        assert !list.is_error
+        assert list.content.contains("sleep 5")
+        assert list.content.contains("running")
+        let board = writ.core.JobBoard.list()
+        assert board.len() == 1u64
+        assert board[0].id == id
+        assert board[0].running
+        assert writ.core.JobBoard.poll().len() == 0u64
+        let one = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "bg_status", arguments: "{\"id\":\"${id}\"}" })
+        assert !one.is_error
+        assert one.content.contains("running")
+        assert one.content.contains("sleep 5")
+        let kill = writ.core.Tools.call(writ.core.ToolCall { id: "k", name: "bg_kill", arguments: "{\"id\":\"${id}\"}" })
+        assert !kill.is_error
+        assert kill.content.contains("SIGTERM sent") || kill.content.contains("not running")
+        let missing = writ.core.Tools.call(writ.core.ToolCall { id: "m", name: "bg_status", arguments: r#"{"id":"job-missing"}"# })
+        assert missing.is_error
+    }
+}

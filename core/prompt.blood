@@ -1,0 +1,53 @@
+/// Prompt seam: the compact, classic OPPI-style system prompt. Replace with another layer for a
+/// different prompt style; defaults keep context small and only describe tools that exist.
+namespace writ.core
+
+pub struct PromptInput {
+    pub cwd: str,
+    pub tools: Vec<ToolSpec> = [],
+    pub context_files: Vec<ContextFile> = [],
+}
+
+pub service Prompt {
+    fn build(input: PromptInput) -> str
+}
+
+pub layer MinimalPrompt: Prompt {
+    fn build(input: PromptInput) -> str {
+        let parts: Vec<str> = []
+        parts.push("You are writ, an autonomous coding agent working in a terminal. No one will answer questions: work until the task is fully done, verify the result, then reply with a short summary. If the user asks a question or for an opinion/plan, answer directly instead of running broad experiments.")
+        if input.tools.len() == 0u64 {
+            parts.push("Tools: none.")
+        } else {
+            let names: Vec<str> = []
+            for t in input.tools {
+                names.push(t.name.clone())
+            }
+            let section: str = "Tools: ${std.text.join(names, ", ")}."
+            for t in input.tools {
+                if t.name == "bash" {
+                    section.push("\n- bash: each call runs in a fresh shell in ${input.cwd} (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.")
+                    section.push("\n- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.")
+                } else if t.name == "read" {
+                    section.push("\n- read: view a text file (offset/limit for long ones).")
+                } else if t.name == "edit" {
+                    section.push("\n- edit: exact-text replacements in one file; put several changes to a file in one call.")
+                } else if t.name == "write" {
+                    section.push("\n- write: create or overwrite a file.")
+                } else if t.name == "codemode" {
+                    section.push("\n- codemode: run JavaScript (QuickJS) to call tools/MCP lazily; use await tools.<name>(args), searchTools/describeTool/describeNamespace/api, return/text/console; only script output reaches the model.")
+                } else {
+                    let desc: str = if t.description.len() > 0u64 { t.description.clone() } else { "no description" }
+                    section.push("\n- ${t.name}: ${desc}")
+                }
+            }
+            parts.push(section)
+        }
+        parts.push("Use the facts the task and its files give you (dates, versions, paths, data) over your own assumptions.")
+        for f in input.context_files {
+            parts.push("Instructions from ${f.path}:\n${f.content}")
+        }
+        parts.push("Working directory: ${input.cwd}")
+        std.text.join(parts, "\n\n")
+    }
+}

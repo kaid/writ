@@ -1,0 +1,39 @@
+/// Manifest of the background-jobs plugin. Mirrors `writ.plugin.json`.
+namespace writ.background
+
+pub const MANIFEST_JSON: str = r#"{
+  "id": "writ.background",
+  "name": "Background jobs",
+  "version": "0.1.0",
+  "kind": "tools",
+  "entry": "",
+  "description": "Detached shell background jobs with bg_start, bg_status and bg_kill, wrapping writ.core.Tools.",
+  "provides": ["tools.background"],
+  "requires": ["writ.core"],
+  "capabilities": ["fs", "process"],
+  "trusted": true
+}"#
+
+pub fn manifest() -> writ.core.Manifest {
+    try {
+        writ.core.Manifest.parse(MANIFEST_JSON)?
+    } catch {
+        std.json.Bad { .. } => fallback_manifest(),
+        writ.core.ManifestError { .. } => fallback_manifest(),
+    }
+}
+
+priv fn fallback_manifest() -> writ.core.Manifest {
+    writ.core.Manifest {
+        id: "writ.background",
+        name: "Background jobs",
+        version: "0.1.0",
+        kind: "tools",
+        entry: "",
+        description: "Detached shell background jobs with bg_start, bg_status and bg_kill, wrapping writ.core.Tools.",
+        provides: ["tools.background"],
+        needs_plugins: ["writ.core"],
+        capabilities: ["fs", "process"],
+        trusted: true,
+    }
+}

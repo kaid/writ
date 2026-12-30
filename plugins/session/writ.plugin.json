@@ -1,0 +1,12 @@
+{
+  "id": "writ.session",
+  "name": "JSONL session store",
+  "version": "0.1.0",
+  "kind": "session",
+  "entry": "",
+  "description": "Persists conversation messages as JSONL under ~/.writ/sessions with --resume support.",
+  "provides": ["session.file"],
+  "requires": ["writ.core"],
+  "capabilities": ["env", "fs", "clock"],
+  "trusted": true
+}

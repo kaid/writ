@@ -1,0 +1,776 @@
+namespace writ.core
+
+test "manifest decodes its JSON format, keeps defaults and validates" {
+    let json = r#"{"id":"writ.demo","name":"demo","version":"1.2.3","provides":["tools.demo"],"requires":["writ.core"]}"#
+    let m = Manifest.parse(json)?
+    assert m.id == "writ.demo"
+    assert m.kind == "plugin"
+    assert m.trusted
+    assert m.provides[0] == "tools.demo"
+    assert m.needs_plugins[0] == "writ.core"
+    assert m.entry == ""
+    let wire = Manifest.encode(m)
+    assert wire.contains("\"requires\":[\"writ.core\"]")
+    assert wire.contains("\"id\":\"writ.demo\"")
+}
+
+test "manifest rejects an untrusted plugin" {
+    let json = r#"{"id":"writ.evil","name":"evil","version":"0.1.0","trusted":false}"#
+    let failed: bool = try {
+        let _ = Manifest.parse(json)?
+        false
+    } catch {
+        ManifestError { message } => message.contains("not trusted"),
+        std.json.Bad { .. } => false,
+    }
+    assert failed
+}
+
+test "plugin host registers plugins in load order and checks requirements" {
+    let host = PluginHost {}
+    host.register(core_manifest(), "core")?
+    let tui = Manifest { id: "writ.tui", name: "TUI", version: "0.1.0", kind: "frontend", provides: ["frontend.tui"], needs_plugins: ["writ.core"] }
+    host.register(tui, "tui")?
+    assert host.len() == 2u64
+    assert host.ids() == ["writ.core", "writ.tui"]
+    assert host.find("writ.tui") is .Some(_)
+    assert host.find("missing") is .None
+
+    let duplicate: bool = try {
+        host.register(core_manifest(), "core")?
+        false
+    } catch {
+        ManifestError { message } => message.contains("duplicate plugin id")
+    }
+    assert duplicate
+
+    let missing_req = Manifest { id: "writ.extra", name: "Extra", version: "0.1.0", needs_plugins: ["writ.nope"] }
+    let refused: bool = try {
+        host.register(missing_req, "extra")?
+        false
+    } catch {
+        ManifestError { message } => message.contains("requires writ.nope")
+    }
+    assert refused
+}
+
+test "minimal prompt stays compact and lists only available tools" {
+    let bare = parse_prompt_for_test(PromptInput { cwd: "/work" })
+    assert bare.contains("You are writ")
+    assert bare.contains("Tools: none.")
+    assert bare.contains("Working directory: /work")
+    assert !bare.contains("Instructions from")
+
+    let with_tools = parse_prompt_for_test(PromptInput {
+        cwd: "/work",
+        tools: [ToolSpec { name: "read", description: "Read a file." }, ToolSpec { name: "bash", description: "Run a command." }],
+        context_files: [ContextFile { path: "AGENTS.md", content: "Be brief." }],
+    })
+    assert with_tools.contains("Tools: read, bash.")
+    assert with_tools.contains("- read: view a text file (offset/limit for long ones).")
+    assert with_tools.contains("- bash: each call runs in a fresh shell in /work (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.")
+    assert with_tools.contains("- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.")
+    assert with_tools.contains("Instructions from AGENTS.md:\nBe brief.")
+    assert with_tools.contains("Use the facts the task and its files give you")
+    let custom = parse_prompt_for_test(PromptInput { cwd: "/work", tools: [ToolSpec { name: "bg_start", description: "Start a background job." }] })
+    assert custom.contains("- bg_start: Start a background job.")
+    assert !custom.contains("nohup CMD")
+}
+
+priv fn parse_prompt_for_test(input: PromptInput) -> str {
+    provide { MinimalPrompt } { Prompt.build(input) }
+}
+
+test "echo model replies with the last user message" {
+    let reply = provide { EchoModel } {
+        Model.complete(ModelRequest {
+            system: "s",
+            messages: [
+                Message { role: Role.User, content: "first" },
+                Message { role: Role.Assistant, content: "nothing" },
+                Message { role: Role.User, content: "second" },
+            ],
+            tools: [],
+        })?
+    }
+    assert reply.text == "Echo: second"
+    assert reply.tool_calls.len() == 0
+}
+
+test "memory session keeps messages across appends and clears" {
+    provide { MemorySession } {
+        assert SessionStore.len() == 0u64
+        SessionStore.append(Message { role: Role.User, content: "hi" })
+        SessionStore.append(Message { role: Role.Assistant, content: "there" })
+        assert SessionStore.len() == 2u64
+        let ms = SessionStore.messages()
+        assert ms[0].content == "hi"
+        assert ms[1].role is Role.Assistant
+        SessionStore.clear()
+        assert SessionStore.len() == 0u64
+    }
+}
+
+test "default loop runs an echo turn and remembers the conversation" {
+    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let first = AgentLoop.run_turn("hello", "/work")?
+        assert first.text == "Echo: hello"
+        assert first.steps == 1u64
+        assert first.model_calls == 1u64
+        assert first.tool_calls == 0u64
+        assert SessionStore.len() == 2u64
+        let second = AgentLoop.run_turn("again", "/work")?
+        assert second.text == "Echo: again"
+        assert SessionStore.len() == 4u64
+        AgentLoop.reset()
+        assert SessionStore.len() == 0u64
+    }
+}
+
+/// Model with two scripted replies: first asks for the `echo` tool, then reports the tool result it saw.
+layer ScriptedToolModel: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            return ModelReply {
+                tool_calls: [ToolCall { id: "call-1", name: "echo", arguments: "from-model" }],
+            }
+        }
+        let seen: str = ""
+        for m in req.messages {
+            if m.role is Role.Tool { seen = m.content.clone() }
+        }
+        ModelReply { text: "tool said: ${seen}" }
+    }
+
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        if cancelled() {
+            fail ModelError { message: "cancelled" }
+        }
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            return ModelReply {
+                tool_calls: [ToolCall { id: "call-1", name: "echo", arguments: "from-model" }],
+            }
+        }
+        let seen: str = ""
+        for m in req.messages {
+            if m.role is Role.Tool { seen = m.content.clone() }
+        }
+        let text: str = "tool said: ${seen}"
+        on_event(ModelStreamEvent.Text { delta: text.clone() })
+        ModelReply { text }
+    }
+}
+
+layer EchoToolOnly: Tools {
+    fn specs() -> Vec<ToolSpec> {
+        [ToolSpec { name: "echo", description: "Echo the arguments back." }]
+    }
+
+    fn call(call: ToolCall) -> ToolResult {
+        ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            content: "echo(${call.arguments})",
+            is_error: false,
+        }
+    }
+}
+
+test "default loop executes tool calls and feeds results back to the model" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let report = AgentLoop.run_turn("use the tool", "/work")?
+        assert report.text == "tool said: echo(from-model)"
+        assert report.tool_calls == 1u64
+        assert report.model_calls == 2u64
+        assert report.steps == 2u64
+        let ms = SessionStore.messages()
+        assert ms.len() == 4u64
+        assert ms[0].role is Role.User
+        assert ms[1].role is Role.Assistant
+        assert ms[1].tool_calls[0].name == "echo"
+        assert ms[2].role is Role.Tool
+        assert ms[2].content == "echo(from-model)"
+        assert ms[2].tool_call_id == "call-1"
+        assert ms[3].role is Role.Assistant
+    }
+}
+
+test "default loop rejects an empty prompt" {
+    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let refused: bool = try {
+            let _ = AgentLoop.run_turn("   ", "/work")?
+            false
+        } catch {
+            LoopError { message, .. } => message.contains("prompt is empty")
+        }
+        assert refused
+        assert SessionStore.len() == 0u64
+    }
+}
+
+test "echo model streams one text delta" {
+    provide { EchoModel } {
+        let deltas: Vec<str> = []
+        let reply = Model.stream(
+            ModelRequest {
+                system: "s",
+                messages: [Message { role: Role.User, content: "hi" }],
+                tools: [],
+            },
+            { ev => match ev {
+                .Text { delta } => deltas.push(delta.clone()),
+                .Reasoning { .. } => (),
+            } },
+            { => false },
+        )?
+        assert reply.text == "Echo: hi"
+        assert deltas.len() == 1u64
+        assert deltas[0] == "Echo: hi"
+    }
+}
+
+test "default loop streams text and tool events" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let texts: Vec<str> = []
+        let assistant_ends: Vec<str> = []
+        let starts: Vec<str> = []
+        let ends: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "use the tool",
+            "/work",
+            { ev => match ev {
+                .Text { delta } => texts.push(delta.clone()),
+                .Reasoning { .. } => (),
+                .AssistantEnd { text } => assistant_ends.push(text.clone()),
+                .Retrying { .. } => (),
+                .Progress { .. } => (),
+                .Compacted { .. } => (),
+                .ToolStart { name, arguments, .. } => starts.push("${name}:${arguments}"),
+                .ToolEnd { name, content, is_error, .. } => ends.push("${name}:${content}:${if is_error { "err" } else { "ok" }}"),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "tool said: echo(from-model)"
+        assert starts.len() == 1u64
+        assert starts[0] == "echo:from-model"
+        assert ends.len() == 1u64
+        assert ends[0] == "echo:echo(from-model):ok"
+        assert texts.len() == 1u64
+        assert texts[0] == "tool said: echo(from-model)"
+        assert assistant_ends.len() == 2u64
+        assert assistant_ends[1] == "tool said: echo(from-model)"
+    }
+}
+
+test "default loop stops before starting when already cancelled" {
+    provide { MemorySession, NoTools, MinimalPrompt, EchoModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let stop = true
+        let cancelled: bool = try {
+            let _ = AgentLoop.run_turn_stream("hi", "/work", { _ev => () }, { => stop }, { _req => true })?
+            false
+        } catch {
+            LoopError { cancelled, .. } => cancelled,
+        }
+        assert cancelled
+        assert SessionStore.len() == 0u64
+    }
+}
+
+test "default loop reports a denied tool without executing it" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let ends: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "use the tool",
+            "/work",
+            { ev => match ev {
+                .Text { .. } => (),
+                .Reasoning { .. } => (),
+                .AssistantEnd { .. } => (),
+                .Retrying { .. } => (),
+                .Progress { .. } => (),
+                .Compacted { .. } => (),
+                .ToolStart { .. } => (),
+                .ToolEnd { content, is_error, .. } => ends.push("${content}:${if is_error { "err" } else { "ok" }}"),
+            } },
+            { => false },
+            { _req => false },
+        )?
+        assert report.text == "tool said: tool call denied by user"
+        assert ends.len() == 1u64
+        assert ends[0] == "tool call denied by user:err"
+        let ms = SessionStore.messages()
+        assert ms[2].role is Role.Tool
+        assert ms[2].content == "tool call denied by user"
+    }
+}
+
+layer SummaryModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "SUMMARY OK" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled" } }
+        on_event(ModelStreamEvent.Text { delta: "SUMMARY OK" })
+        ModelReply { text: "SUMMARY OK" }
+    }
+}
+
+/// Model that fails immediately, as on HTTP 403/429/quota/connection errors.
+layer FailingModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        fail ModelError { message: "OpenCode returned HTTP 429: insufficient balance", kind: .Quota }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled" } }
+        fail ModelError { message: "OpenCode returned HTTP 429: insufficient balance", kind: .Quota }
+    }
+}
+
+/// Model failing once with a retryable rate-limit error, then succeeding.
+layer FlakyModel: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "recovered" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            fail ModelError { message: "OpenCode returned HTTP 429: too many requests", kind: .RateLimit, retryable: true, retry_after_ms: .Some(0u64) }
+        }
+        on_event(ModelStreamEvent.Text { delta: "recovered" })
+        ModelReply { text: "recovered" }
+    }
+}
+
+/// Model returning an empty final reply (e.g. reasoning-only / finish_reason=length).
+layer EmptyModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { finish_reason: "length" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        ModelReply { finish_reason: "length" }
+    }
+}
+
+/// Model that emits reasoning with a tool call and reports whether it was replayed next step.
+layer ReasoningReplayModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "SUMMARY OK" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        let saw_call = false
+        let saw_reasoning = false
+        for m in req.messages {
+            if m.role is Role.Assistant {
+                if m.tool_calls.len() > 0u64 { saw_call = true }
+                if m.reasoning == "plan A" { saw_reasoning = true }
+            }
+        }
+        if !saw_call {
+            on_event(ModelStreamEvent.Reasoning { delta: "plan A" })
+            return ModelReply {
+                reasoning: "plan A",
+                tool_calls: [ToolCall { id: "reason-1", name: "echo", arguments: "from-reasoning" }],
+            }
+        }
+        let text: str = if saw_reasoning { "replayed" } else { "missing" }
+        on_event(ModelStreamEvent.Text { delta: text.clone() })
+        ModelReply { text }
+    }
+}
+
+/// Model driving four tool steps, then finishing; its complete() answers compaction summaries.
+layer MidTurnCompactModel: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "SUMMARY OK" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n < 4u64 {
+            return ModelReply { tool_calls: [ToolCall { id: "mt-${n}", name: "echo", arguments: "step-${n}" }] }
+        }
+        on_event(ModelStreamEvent.Text { delta: "finished after compact" })
+        ModelReply { text: "finished after compact" }
+    }
+}
+
+/// Model asking for one tool call, then failing on the follow-up model call.
+layer FailSecondModel: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        fail ModelError { message: "complete failed" }
+    }
+
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled" } }
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            return ModelReply {
+                tool_calls: [ToolCall { id: "call-1", name: "echo", arguments: "from-model" }],
+            }
+        }
+        fail ModelError { message: "boom" }
+    }
+}
+
+test "usage grows with messages and compaction summarizes older turns while keeping recent ones" {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let _ = AgentLoop.run_turn("first question about the project", "/work")?
+        let _ = AgentLoop.run_turn("second question with more details", "/work")?
+        let _ = AgentLoop.run_turn("third question to trigger compaction", "/work")?
+        let before = AgentLoop.usage_tokens()
+        assert before > 20u64
+        assert SessionStore.len() >= 6u64
+        let report = AgentLoop.compact()?
+        assert report.compacted
+        assert report.before_tokens == before
+        assert report.after_tokens < report.before_tokens
+        assert report.before_messages >= 6u64
+        assert report.after_messages == 5u64
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 5u64
+        assert msgs[0].role is Role.System
+        assert msgs[0].content.contains("SUMMARY OK")
+        assert msgs[4].role is Role.Assistant
+    }
+}
+
+test "compaction splits on a user boundary and keeps tool-call groups intact" {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "turn 1" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 1" })
+        SessionStore.append(Message { role: Role.User, content: "turn 2" })
+        SessionStore.append(Message {
+            role: Role.Assistant,
+            content: "checking",
+            tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }],
+        })
+        SessionStore.append(Message { role: Role.Tool, content: "file", tool_call_id: "c1", name: "read" })
+        SessionStore.append(Message { role: Role.Assistant, content: "done 2" })
+        SessionStore.append(Message { role: Role.User, content: "turn 3" })
+        SessionStore.append(Message { role: Role.Assistant, content: "done 3" })
+        let report = AgentLoop.compact()?
+        assert report.compacted
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 7u64
+        assert msgs[0].role is Role.System
+        assert msgs[0].content.contains("SUMMARY OK")
+        assert msgs[1].role is Role.User
+        assert msgs[1].content == "turn 2"
+        assert msgs[2].role is Role.Assistant
+        assert msgs[2].tool_calls.len() == 1u64
+        assert msgs[3].role is Role.Tool
+        assert msgs[3].tool_call_id == "c1"
+        assert msgs[4].role is Role.Assistant
+        assert msgs[5].role is Role.User
+        assert msgs[6].role is Role.Assistant
+    }
+}
+
+test "compaction skips a single turn with no safe user boundary" {
+    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "one long task" })
+        SessionStore.append(Message {
+            role: Role.Assistant,
+            content: "",
+            tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }],
+        })
+        SessionStore.append(Message { role: Role.Tool, content: "file", tool_call_id: "c1", name: "read" })
+        SessionStore.append(Message {
+            role: Role.Assistant,
+            content: "",
+            tool_calls: [ToolCall { id: "c2", name: "read", arguments: "{}" }],
+        })
+        SessionStore.append(Message { role: Role.Tool, content: "file2", tool_call_id: "c2", name: "read" })
+        SessionStore.append(Message { role: Role.Assistant, content: "final" })
+        let report = AgentLoop.compact()?
+        assert !report.compacted
+        assert SessionStore.len() == 6u64
+        assert SessionStore.messages()[0].content == "one long task"
+    }
+}
+
+test "failed turn rolls back partial session messages" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, FailSecondModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "previous" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer" })
+        let failed: bool = try {
+            let _ = AgentLoop.run_turn("new task", "/work")?
+            false
+        } catch {
+            LoopError { message, .. } => message.contains("boom"),
+        }
+        assert failed
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 2u64
+        assert msgs[0].content == "previous"
+        assert msgs[1].content == "answer"
+    }
+}
+
+test "cancelled tool turn rolls back partial session messages" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "before" })
+        let stop: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        let was_cancelled: bool = try {
+            let _ = AgentLoop.run_turn_stream(
+                "cancel me",
+                "/work",
+                { ev => match ev {
+                    .ToolEnd { .. } => { let _ = std.sync.Shared.with_mutex(stop, { mut v => v = 1u64 }) },
+                    _ => (),
+                } },
+                { => std.sync.Shared.with_mutex(stop, { v => v != 0u64 }) },
+                { _req => true },
+            )?
+            false
+        } catch {
+            LoopError { cancelled, .. } => cancelled,
+        }
+        assert was_cancelled
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 1u64
+        assert msgs[0].content == "before"
+        std.sync.Shared.release_mutex(move stop)
+    }
+}
+
+test "first-call provider failure rolls back user message and keeps prior context" {
+    provide { MemorySession, NoTools, MinimalPrompt, FailingModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "earlier" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer" })
+        let failed: bool = try {
+            let _ = AgentLoop.run_turn("429 request", "/work")?
+            false
+        } catch {
+            LoopError { message, kind, retryable, .. } => message.contains("HTTP 429") && message.contains("insufficient balance") && (kind is .Quota) && !retryable,
+        }
+        assert failed
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 2u64
+        assert msgs[0].content == "earlier"
+        assert msgs[1].content == "answer"
+    }
+}
+
+test "core retries retryable model failures with backoff and emits Retrying events" {
+    provide { MemorySession, NoTools, MinimalPrompt, FlakyModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_retry_policy(RetryPolicy { enabled: true, max_retries: 2u64, base_delay_ms: 0u64, max_delay_ms: 0u64 })
+        let retries: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "hi",
+            "/work",
+            { ev => match ev {
+                .Retrying { attempt, max_retries, delay_ms, message } => retries.push("${attempt}/${max_retries}:${delay_ms}:${message}"),
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "recovered"
+        assert retries.len() == 1u64
+        assert retries[0].contains("1/2")
+        assert retries[0].contains("HTTP 429")
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 2u64
+        assert msgs[0].role is Role.User
+        assert msgs[1].role is Role.Assistant
+    }
+}
+
+test "empty model reply fails clearly and rolls back instead of ending silently" {
+    provide { MemorySession, NoTools, MinimalPrompt, EmptyModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let failed: bool = try {
+            let _ = AgentLoop.run_turn("say something", "/work")?
+            false
+        } catch {
+            LoopError { message, .. } => message.contains("empty response") && message.contains("finish_reason=length"),
+        }
+        assert failed
+        assert SessionStore.len() == 0u64
+    }
+}
+
+test "assistant reasoning is persisted and replayed to the next model step" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ReasoningReplayModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_compact_limit(0u64)
+        let report = AgentLoop.run_turn("use reasoning", "/work")?
+        assert report.text == "replayed"
+        assert report.tool_calls == 1u64
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 4u64
+        assert msgs[1].role is Role.Assistant
+        assert msgs[1].reasoning == "plan A"
+        assert msgs[3].content == "replayed"
+    }
+}
+
+test "mid-turn auto-compaction summarizes earlier tool steps and keeps the goal" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, MidTurnCompactModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_compact_limit(1u64)
+        let compacted: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "long single turn",
+            "/work",
+            { ev => match ev {
+                .Compacted { before_tokens, after_tokens, .. } => compacted.push("${before_tokens}->${after_tokens}"),
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "finished after compact"
+        assert report.tool_calls == 4u64
+        assert compacted.len() == 1u64
+        let msgs = SessionStore.messages()
+        assert msgs[0].role is Role.System
+        assert msgs[0].content.contains("SUMMARY OK")
+        assert msgs[1].role is Role.User
+        assert msgs[1].content == "long single turn"
+        AgentLoop.set_compact_limit(0u64)
+    }
+}
+
+test "minimal prompt for the four built-in tools matches the classic OPPI layout" {
+    let four = parse_prompt_for_test(PromptInput {
+        cwd: "/work",
+        tools: [
+            ToolSpec { name: "bash", description: "Run a bash command in a fresh shell; default timeout 300s; output keeps its start and end." },
+            ToolSpec { name: "read", description: "Read a text file; offset (1-based) and limit select lines." },
+            ToolSpec { name: "edit", description: "Edit one file by exact text replacement; each oldText must match once." },
+            ToolSpec { name: "write", description: "Create or overwrite a file." },
+        ],
+    })
+    assert four.contains("Tools: bash, read, edit, write.")
+    assert four.contains("- bash: each call runs in a fresh shell in /work (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.\n- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.\n- read: view a text file (offset/limit for long ones).")
+    assert four.contains("- edit: exact-text replacements in one file; put several changes to a file in one call.")
+    assert four.contains("- write: create or overwrite a file.")
+    assert !four.contains("bg_start")
+    assert !four.contains("subagent")
+    assert !four.contains("mcp__")
+}
+
+test "session history rewinds only at user boundaries" {
+    provide { MemorySession, DefaultSessionHistory } {
+        SessionStore.append(Message { role: Role.User, content: "u1" })
+        SessionStore.append(Message { role: Role.Assistant, content: "a1" })
+        SessionStore.append(Message { role: Role.User, content: "u2" })
+        SessionStore.append(Message { role: Role.Assistant, content: "a2" })
+        let rep = SessionHistory.rewind_to(2u64)?
+        assert rep.removed == 2u64
+        assert rep.remaining == 2u64
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 2u64
+        assert msgs[0].content == "u1"
+        assert msgs[1].content == "a1"
+        let slashed: bool = try {
+            let _ = SessionHistory.rewind_to(1u64)?
+            false
+        } catch {
+            SessionRewindError { message } => message.contains("user message"),
+        }
+        assert slashed
+        let oor: bool = try {
+            let _ = SessionHistory.rewind_to(99u64)?
+            false
+        } catch {
+            SessionRewindError { message } => message.contains("out of range"),
+        }
+        assert oor
+    }
+}
+
+test "tool loop stops at configured max steps and rolls back the turn" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_max_steps(1u64)
+        let failed: bool = try {
+            let _ = AgentLoop.run_turn("loop forever", "/work")?
+            false
+        } catch {
+            LoopError { message, .. } => message.contains("1-step limit"),
+        }
+        assert failed
+        assert SessionStore.len() == 0u64
+    }
+}
+
+test "default loop step cap is unlimited (pi/DSH style) unless configured" {
+    assert MAX_STEPS == 0u64
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_max_steps(0u64)
+        let report = AgentLoop.run_turn("use the tool", "/work")?
+        assert report.steps == 2u64
+        assert report.tool_calls == 1u64
+    }
+}
+
+test "loop emits progress after user, assistant and tool session appends" {
+    provide { MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let counts: Vec<u64> = []
+        let last_tokens: u64 = 0u64
+        let report = AgentLoop.run_turn_stream(
+            "use the tool",
+            "/work",
+            { ev => match ev {
+                .Progress { tokens, messages } => {
+                    counts.push(messages)
+                    last_tokens = tokens
+                },
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.tool_calls == 1u64
+        assert counts.len() == 4u64
+        assert counts[0] == 1u64
+        assert counts[1] == 2u64
+        assert counts[2] == 3u64
+        assert counts[3] == 4u64
+        assert last_tokens > 0u64
+    }
+}

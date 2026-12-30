@@ -1,0 +1,12 @@
+{
+  "id": "writ.mcp",
+  "name": "MCP stdio tools",
+  "version": "0.1.0",
+  "kind": "tools",
+  "entry": "",
+  "description": "Discovers tools from stdio MCP servers in ~/.writ/mcp.json and exposes them as mcp__<server>__<tool>.",
+  "provides": ["tools.mcp"],
+  "requires": ["writ.core"],
+  "capabilities": ["fs", "process"],
+  "trusted": true
+}

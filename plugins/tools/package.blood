@@ -1,0 +1,11 @@
+/// `writ.tools`: the minimal built-in coding tools (bash, read, edit, write) as a replaceable
+/// `writ.core.Tools` layer. Paths resolve against the working directory captured at composition.
+Package {
+    name: "writ.tools"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Fs, .Process, .Clock]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+    ]
+}

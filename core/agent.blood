@@ -1,0 +1,552 @@
+/// Agent-loop seam: the turn loop and its minimal default implementation.
+namespace writ.core
+
+@derive(std.Show, std.Eq)
+pub struct TurnReport {
+    pub text: str,
+    pub steps: u64,
+    pub tool_calls: u64,
+    pub model_calls: u64,
+}
+
+@derive(std.Show, std.Eq)
+pub struct LoopError {
+    pub message: str,
+    /// True when the turn stopped because the caller asked to cancel it.
+    pub cancelled: bool = false,
+    /// Abstract failure class propagated from the model/provider seam.
+    pub kind: ModelErrorKind = .Unknown,
+    /// Whether the underlying model failure is retryable (after retry budget is exhausted).
+    pub retryable: bool = false,
+}
+
+/// Core turn-level retry policy for retryable model failures (rate limit/server/network).
+@derive(Copy, std.Show, std.Eq)
+pub struct RetryPolicy {
+    pub enabled: bool = true,
+    pub max_retries: u64 = 3u64,
+    pub base_delay_ms: u64 = 2000u64,
+    pub max_delay_ms: u64 = 30_000u64,
+}
+
+@derive(Copy, std.Show, std.Eq)
+pub struct CompactionReport {
+    pub compacted: bool,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub before_messages: u64,
+    pub after_messages: u64,
+}
+
+@derive(std.Show, std.Eq)
+pub struct ToolRequest {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+@derive(std.Show, std.Eq)
+pub enum LoopEvent {
+    Text { delta: str },
+    Reasoning { delta: str },
+    /// One model reply finished (before any tool calls from that reply run); closes the streamed block.
+    AssistantEnd { text: str },
+    /// A retryable model call failed and will be attempted again after `delay_ms`.
+    Retrying { attempt: u64, max_retries: u64, delay_ms: u64, message: str },
+    /// Session message count / rough token estimate changed during the turn.
+    Progress { tokens: u64, messages: u64 },
+    /// Context was compacted mid-turn because it exceeded the configured token threshold.
+    Compacted { before_tokens: u64, after_tokens: u64, before_messages: u64, after_messages: u64 },
+    ToolStart { id: str, name: str, arguments: str },
+    ToolEnd { id: str, name: str, content: str, is_error: bool },
+}
+
+/// Default per-turn tool-step safety cap. `0` means unlimited (pi/DSH-style: stop on a reply
+/// without tool calls, model error, or cancellation; set `WRIT_MAX_STEPS` to impose a cap).
+pub const MAX_STEPS: u64 = 0u64
+/// Default token threshold for automatic compaction between model steps (0 disables).
+pub const DEFAULT_COMPACT_TOKENS: u64 = 60_000u64
+
+pub service AgentLoop {
+    fn run_turn(user: str, cwd: str) -> TurnReport fails { LoopError }
+    /// Streaming/cancellable variant: emits text deltas and tool start/end events.
+    fn run_turn_stream(
+        user: str,
+        cwd: str,
+        on_event: |LoopEvent| -> (),
+        cancelled: || -> bool,
+        approve: |ToolRequest| -> bool,
+    ) -> TurnReport fails { LoopError }
+    fn reset() -> ()
+    /// Rough token estimate of the session messages (bytes/4 + per-message overhead).
+    fn usage_tokens() -> u64
+    /// Summarize the session into one system message, keeping recent context compact.
+    fn compact() -> CompactionReport fails { LoopError }
+    /// Configures the turn-level retry policy for this loop layer.
+    fn set_retry_policy(policy: RetryPolicy)
+    /// Configures the per-turn tool-step safety cap (default unlimited).
+    fn set_max_steps(max_steps: u64)
+    /// Configures the token threshold for automatic mid-turn compaction (0 disables).
+    fn set_compact_limit(tokens: u64)
+}
+
+/// Minimal default loop: prompt + session -> model -> tools (if any) -> model until a reply
+/// has no tool calls or `MAX_STEPS` is reached.
+pub fn estimate_messages_tokens(msgs: Vec<Message>) -> u64 {
+    let total = 0u64
+    for m in msgs {
+        total += 8u64 + m.content.len() / 4u64
+        total += m.name.len() / 4u64 + m.tool_call_id.len() / 4u64
+        total += m.reasoning.len() / 4u64
+        for tc in m.tool_calls {
+            total += 8u64 + (tc.name.len() + tc.arguments.len()) / 4u64
+        }
+    }
+    total
+}
+
+priv fn role_name(r: Role) -> str {
+    match r {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+/// Reasoning included per message in a compaction transcript (kept long enough for plans/decisions).
+pub const COMPACT_REASONING_CHARS: u64 = 4_000u64;
+
+priv fn transcript_text(msgs: Vec<Message>) -> str {
+    let out: str = ""
+    for m in msgs {
+        out.push(role_name(m.role))
+        out.push(": ")
+        out.push(m.content)
+        if m.reasoning.len() > 0u64 {
+            let end: u64 = if m.reasoning.len() > COMPACT_REASONING_CHARS {
+                m.reasoning.floor_char_boundary(COMPACT_REASONING_CHARS)
+            } else {
+                m.reasoning.len()
+            }
+            out.push(" [reasoning: ")
+            out.push(m.reasoning[0..end])
+            out.push("]")
+        }
+        if m.tool_calls.len() > 0u64 {
+            out.push(" [tool calls: ")
+            for tc in m.tool_calls {
+                out.push(tc.name)
+                out.push(" ")
+                out.push(tc.arguments)
+                out.push("; ")
+            }
+            out.push("]")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Messages kept verbatim after compaction (the most recent turn or two).
+pub const COMPACT_KEEP_RECENT: u64 = 4u64;
+
+/// Picks a safe compaction split. User boundaries are preferred in multi-turn sessions; for a
+/// long single turn (no later user boundary) an assistant boundary is also safe: recent messages
+/// start at a complete assistant step (assistant(tool_calls) -> tool group included), never with
+/// an orphan tool result. Prefers the newest safe boundary that still keeps at least
+/// `COMPACT_KEEP_RECENT` recent messages; falls back to the next safe boundary after it.
+/// Returns `.None` when the session is too small to benefit.
+priv fn compact_split(msgs: Vec<Message>) -> Option<u64> {
+    let count = msgs.len()
+    if count <= COMPACT_KEEP_RECENT + 1u64 { return Option.None }
+    let desired: u64 = count - COMPACT_KEEP_RECENT
+    let has_user_boundary = false
+    let before: Option<u64> = Option.None
+    let after: Option<u64> = Option.None
+    for i in 1..count {
+        let role = msgs[i].role
+        if role is .User { has_user_boundary = true }
+        if role is .User || role is .Assistant {
+            if i <= desired {
+                before = Option.Some(i)
+            } else if after is .None {
+                after = Option.Some(i)
+            }
+        }
+    }
+    if !has_user_boundary && count <= COMPACT_KEEP_RECENT + 4u64 {
+        return Option.None
+    }
+    match before {
+        .Some(i) => Option.Some(i),
+        .None => match after {
+            .Some(i) => Option.Some(i),
+            .None => Option.None,
+        },
+    }
+}
+
+priv fn compact_loop() -> CompactionReport needs { Model, SessionStore } fails { LoopError } {
+    let msgs = SessionStore.messages()
+    let before: u64 = estimate_messages_tokens(msgs)
+    let count_before: u64 = msgs.len()
+    let split_opt: Option<u64> = compact_split(msgs)
+    if split_opt is .None {
+        return CompactionReport {
+            compacted: false,
+            before_tokens: before,
+            after_tokens: before,
+            before_messages: count_before,
+            after_messages: count_before,
+        }
+    }
+    let split: u64 = match split_opt {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    let older: Vec<Message> = msgs.slice(0u64, split)
+    let recent: Vec<Message> = msgs.slice(split, count_before)
+    let transcript: str = transcript_text(older)
+    let reply: ModelReply = try {
+        Model.complete(ModelRequest {
+            system: "Produce a compact structured summary of the earlier conversation so work can continue. Use short sections: Goal; User instructions/constraints; Decisions; Files/paths (exact); Commands/results; Errors/fixes; Open tasks. Preserve exact paths, identifiers, command lines and user promises; do not invent facts or drop unresolved tasks.",
+            messages: [Message { role: .User, content: transcript }],
+            tools: [],
+        })?
+    } catch {
+        ModelError { message, kind, retryable, .. } => fail LoopError { message: "compact model: ${message}", kind, retryable },
+    }
+    if reply.text.trim().len() == 0u64 {
+        return CompactionReport {
+            compacted: false,
+            before_tokens: before,
+            after_tokens: before,
+            before_messages: count_before,
+            after_messages: count_before,
+        }
+    }
+    let kept: Vec<Message> = [
+        Message { role: .System, content: "Conversation summary:\n${reply.text}" },
+    ]
+    // A single-turn split can start recent at an assistant step; keep the user's goal verbatim
+    // after the summary so the model still sees the exact request.
+    let recent_starts_assistant: bool = recent.len() > 0u64 && recent[0].role is .Assistant
+    if recent_starts_assistant {
+        let last_user: Option<Message> = Option.None
+        for m in older {
+            if m.role is .User { last_user = Option.Some(m.clone()) }
+        }
+        if last_user is .Some(u) {
+            kept.push(u)
+        }
+    }
+    for m in move recent {
+        kept.push(m)
+    }
+    SessionStore.replace(kept)
+    let after_msgs = SessionStore.messages()
+    let after: u64 = estimate_messages_tokens(after_msgs)
+    CompactionReport {
+        compacted: true,
+        before_tokens: before,
+        after_tokens: after,
+        before_messages: count_before,
+        after_messages: after_msgs.len(),
+    }
+}
+
+priv fn retry_delay_ms(hint: Option<u64>, policy: RetryPolicy, attempt: u64) -> u64 {
+    let max_d: u64 = policy.max_delay_ms
+    if hint is .Some(ms) {
+        return if ms > max_d { max_d } else { ms }
+    }
+    let d: u64 = policy.base_delay_ms
+    let i = 1u64
+    while i < attempt && d < max_d {
+        if d > max_d / 2u64 { d = max_d } else { d *= 2u64 }
+        i += 1u64
+    }
+    if d > max_d { max_d } else { d }
+}
+
+priv fn retry_sleep(delay_ms: u64, cancelled: || -> bool) needs { std.sys.Clock } {
+    let remaining: u64 = delay_ms * 1_000_000u64
+    while remaining > 0u64 {
+        if cancelled() { return }
+        let step: u64 = if remaining > 50_000_000u64 { 50_000_000u64 } else { remaining }
+        std.time.sleep(std.time.Duration { ns: step.to_i64() })
+        remaining -= step
+    }
+}
+
+priv fn run_loop_inner(
+    user: str,
+    cwd: str,
+    on_event: |LoopEvent| -> (),
+    cancelled: || -> bool,
+    approve: |ToolRequest| -> bool,
+    policy: RetryPolicy,
+    max_steps: u64,
+    compact_limit: u64,
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, std.sys.Clock } fails { LoopError } {
+    let prompt: str = user.trim().clone()
+    if prompt.len() == 0 {
+        fail LoopError { message: "prompt is empty" }
+    }
+    if cancelled() {
+        fail LoopError { message: "cancelled", cancelled: true }
+    }
+    SessionStore.append(Message { role: Role.User, content: prompt })
+    on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+    let steps = 0u64
+    let model_calls = 0u64
+    let tool_calls = 0u64
+    let final_text = ""
+    let finished = false
+    while !finished && (max_steps == 0u64 || steps < max_steps) {
+        if cancelled() {
+            fail LoopError { message: "cancelled", cancelled: true }
+        }
+        if compact_limit > 0u64 && SessionStore.len() > COMPACT_KEEP_RECENT + 4u64 {
+            let before_compact: u64 = estimate_messages_tokens(SessionStore.messages())
+            if before_compact >= compact_limit {
+                let compact_res: Result<CompactionReport, LoopError> = try {
+                    Result.Ok(compact_loop()?)
+                } catch {
+                    LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
+                        message,
+                        cancelled: was_cancelled,
+                        kind,
+                        retryable,
+                    }),
+                }
+                if compact_res is .Ok(rep) {
+                    if rep.compacted && rep.after_tokens < rep.before_tokens {
+                        on_event(LoopEvent.Compacted {
+                            before_tokens: rep.before_tokens,
+                            after_tokens: rep.after_tokens,
+                            before_messages: rep.before_messages,
+                            after_messages: rep.after_messages,
+                        })
+                        on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+                    }
+                }
+            }
+        }
+        let specs = Tools.specs()
+        let system = Prompt.build(PromptInput {
+            cwd: cwd.clone(),
+            tools: specs.clone(),
+            context_files: [],
+        })
+        let retries = 0u64
+        let reply: ModelReply = ModelReply {}
+        let got_reply = false
+        while !got_reply {
+            if cancelled() { fail LoopError { message: "cancelled", cancelled: true, kind: .Cancelled } }
+            let result: Result<ModelReply, ModelError> = try {
+                Result.Ok(Model.stream(
+                    ModelRequest {
+                        system: system.clone(),
+                        messages: SessionStore.messages(),
+                        tools: specs.clone(),
+                    },
+                    { ev => match ev {
+                        .Text { delta } => on_event(LoopEvent.Text { delta: delta.clone() }),
+                        .Reasoning { delta } => on_event(LoopEvent.Reasoning { delta: delta.clone() }),
+                    } },
+                    cancelled,
+                )?)
+            } catch {
+                ModelError { message, kind, retryable, retry_after_ms } => Result.Err(ModelError { message, kind, retryable, retry_after_ms }),
+            }
+            match result {
+                .Ok(r) => {
+                    reply = r
+                    got_reply = true
+                },
+                .Err(err) => {
+                    if cancelled() || err.kind is .Cancelled {
+                        fail LoopError { message: "cancelled", cancelled: true, kind: .Cancelled }
+                    }
+                    let can_retry: bool = policy.enabled && err.retryable && retries < policy.max_retries
+                    if can_retry {
+                        retries += 1u64
+                        let delay_ms: u64 = retry_delay_ms(err.retry_after_ms, policy, retries)
+                        on_event(LoopEvent.Retrying {
+                            attempt: retries,
+                            max_retries: policy.max_retries,
+                            delay_ms,
+                            message: err.message.clone(),
+                        })
+                        retry_sleep(delay_ms, cancelled)
+                        if cancelled() { fail LoopError { message: "cancelled", cancelled: true, kind: .Cancelled } }
+                    } else {
+                        fail LoopError { message: "model: ${err.message}", kind: err.kind, retryable: err.retryable }
+                    }
+                },
+            }
+        }
+        if reply.tool_calls.len() == 0u64 && reply.text.trim().len() == 0u64 {
+            let fr: str = if reply.finish_reason.len() > 0u64 { reply.finish_reason.clone() } else { "stop" }
+            let hint: str = if fr == "length" {
+                "model returned an empty response (finish_reason=length; increase WRIT_MAX_TOKENS)"
+            } else {
+                "model returned an empty response (finish_reason=${fr})"
+            }
+            fail LoopError { message: hint, kind: .Server, retryable: false }
+        }
+        model_calls += 1u64
+        steps += 1u64
+        SessionStore.append(Message {
+            role: Role.Assistant,
+            content: reply.text.clone(),
+            tool_calls: reply.tool_calls.clone(),
+            effort: reply.effort.clone(),
+            reasoning: reply.reasoning.clone(),
+        })
+        on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+        on_event(LoopEvent.AssistantEnd { text: reply.text.clone() })
+        if reply.tool_calls.len() == 0 {
+            final_text = reply.text.clone()
+            finished = true
+        } else {
+            for call in reply.tool_calls {
+                if cancelled() {
+                    fail LoopError { message: "cancelled", cancelled: true }
+                }
+                on_event(LoopEvent.ToolStart {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                })
+                let allowed: bool = approve(ToolRequest {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                })
+                let result: ToolResult = if allowed {
+                    Tools.call(ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    })
+                } else {
+                    ToolResult {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "tool call denied by user",
+                        is_error: true,
+                    }
+                }
+                on_event(LoopEvent.ToolEnd {
+                    id: result.call_id.clone(),
+                    name: result.name.clone(),
+                    content: result.content.clone(),
+                    is_error: result.is_error,
+                })
+                tool_calls += 1u64
+                SessionStore.append(Message {
+                    role: Role.Tool,
+                    content: result.content,
+                    tool_call_id: result.call_id,
+                    name: result.name,
+                    effort: reply.effort.clone(),
+                })
+                on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+            }
+        }
+    }
+    if !finished {
+        fail LoopError { message: "tool loop reached the ${max_steps}-step limit (set WRIT_MAX_STEPS=0 for unlimited)" }
+    }
+    TurnReport { text: final_text, steps, tool_calls, model_calls }
+}
+
+/// Transactional wrapper: a failed or cancelled turn restores the session snapshot, so no
+/// dangling user prompt or unpaired assistant(tool_calls)/tool messages remain for the next turn.
+priv fn run_loop(
+    user: str,
+    cwd: str,
+    on_event: |LoopEvent| -> (),
+    cancelled: || -> bool,
+    approve: |ToolRequest| -> bool,
+    policy: RetryPolicy,
+    max_steps: u64,
+    compact_limit: u64,
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, std.sys.Clock } fails { LoopError } {
+    let snapshot: Vec<Message> = SessionStore.messages()
+    let outcome: Result<TurnReport, LoopError> = try {
+        Result.Ok(run_loop_inner(user, cwd, on_event, cancelled, approve, policy, max_steps, compact_limit)?)
+    } catch {
+        LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
+            message,
+            cancelled: was_cancelled,
+            kind,
+            retryable,
+        }),
+    }
+    match outcome {
+        .Ok(report) => report,
+        .Err(err) => {
+            SessionStore.replace(snapshot)
+            fail LoopError {
+                message: err.message,
+                cancelled: err.cancelled,
+                kind: err.kind,
+                retryable: err.retryable,
+            }
+        },
+    }
+}
+
+pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, std.sys.Clock } {
+    let retry_policy_state: std.sync.Shared<std.sync.Mutex<RetryPolicy>> = std.sync.Shared.new_mutex<RetryPolicy>(RetryPolicy {})
+    let max_steps_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(MAX_STEPS)
+    let compact_limit_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(DEFAULT_COMPACT_TOKENS)
+
+    fn run_turn(user: str, cwd: str) -> TurnReport fails { LoopError } {
+        let policy: RetryPolicy = std.sync.Shared.with_mutex(retry_policy_state, { p => p })
+        let max_steps: u64 = std.sync.Shared.with_mutex(max_steps_state, { v => v })
+        let compact_limit: u64 = std.sync.Shared.with_mutex(compact_limit_state, { v => v })
+        run_loop(user, cwd, { _ev => () }, { => false }, { _req => true }, policy, max_steps, compact_limit)?
+    }
+
+    fn run_turn_stream(
+        user: str,
+        cwd: str,
+        on_event: |LoopEvent| -> (),
+        cancelled: || -> bool,
+        approve: |ToolRequest| -> bool,
+    ) -> TurnReport fails { LoopError } {
+        let policy: RetryPolicy = std.sync.Shared.with_mutex(retry_policy_state, { p => p })
+        let max_steps: u64 = std.sync.Shared.with_mutex(max_steps_state, { v => v })
+        let compact_limit: u64 = std.sync.Shared.with_mutex(compact_limit_state, { v => v })
+        run_loop(user, cwd, on_event, cancelled, approve, policy, max_steps, compact_limit)?
+    }
+
+    fn set_retry_policy(policy: RetryPolicy) {
+        std.sync.Shared.with_mutex(retry_policy_state, { mut p => p = policy })
+    }
+
+    fn set_max_steps(steps: u64) {
+        std.sync.Shared.with_mutex(max_steps_state, { mut v => v = steps })
+    }
+
+    fn set_compact_limit(tokens: u64) {
+        std.sync.Shared.with_mutex(compact_limit_state, { mut v => v = tokens })
+    }
+
+    fn reset() {
+        SessionStore.clear()
+    }
+
+    fn usage_tokens() -> u64 {
+        estimate_messages_tokens(SessionStore.messages())
+    }
+
+    fn compact() -> CompactionReport fails { LoopError } {
+        compact_loop()?
+    }
+}

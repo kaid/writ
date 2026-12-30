@@ -1,0 +1,180 @@
+/// Terminal activity integration for the TUI frontend: OSC 7501 program status (Rex Program
+/// Activity working dots / done/error notifications and sounds), OSC 9;4 progress and OSC title.
+namespace writ.tui
+
+pub struct ActivitySnapshot {
+    pub key: str = "",
+    pub status: terminal.ProgramStatus,
+    pub active: bool = false,
+}
+
+fn activity_clean(text: str, max: u64) -> str {
+    let s: str = text.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim().clone()
+    if s.len() == 0u64 { return "" }
+    if s.len() <= max { return s }
+    let cut: u64 = s.floor_char_boundary(max)
+    s[0u64..cut].clone()
+}
+
+pub fn activity_title(cwd: str) -> str {
+    let p: str = cwd.trim_end().clone()
+    let end: u64 = p.len()
+    let at = end
+    while at > 0u64 {
+        let b: u8 = p.byte(at - 1u64)
+        if b == '/' || b == '\\' { break }
+        at -= 1u64
+    }
+    let base: str = if at < end { p[at..end].clone() } else { "" }
+    if base.len() == 0u64 { "writ" } else { "writ - ${base}" }
+}
+
+/// Maps the TUI's turn state to the OSC 7501 state Pi reports: working while a turn or
+/// compaction runs, blocked while an approval/undo dialog waits, then done/error/idle.
+pub fn activity_snapshot(s: State) -> ActivitySnapshot {
+    if s.approval_id.len() > 0u64 {
+        let detail: str = if s.approval_name.len() > 0u64 {
+            "Approval required: ${s.approval_name}"
+        } else {
+            "Approval required"
+        }
+        let msg: str = activity_clean(detail, 180u64)
+        return ActivitySnapshot {
+            key: "blocked:permission:${msg}",
+            status: terminal.ProgramStatus {
+                state: .Blocked,
+                kind: .Some(.Permission),
+                app: .Some("writ"),
+                message: .Some(msg),
+            },
+            active: false,
+        }
+    }
+    if s.undo_confirm_index >= 0i64 {
+        let msg: str = "Confirm undo"
+        return ActivitySnapshot {
+            key: "blocked:question:${msg}",
+            status: terminal.ProgramStatus {
+                state: .Blocked,
+                kind: .Some(.Question),
+                app: .Some("writ"),
+                message: .Some(msg),
+            },
+            active: false,
+        }
+    }
+    if s.busy {
+        let detail: str = if s.status.contains("compact") {
+            "Compacting context"
+        } else if s.session.len() > 0u64 {
+            s.session.clone()
+        } else {
+            "Working"
+        }
+        let msg: str = activity_clean(detail, 180u64)
+        return ActivitySnapshot {
+            key: "working:${msg}",
+            status: terminal.ProgramStatus {
+                state: .Working,
+                app: .Some("writ"),
+                message: .Some(msg),
+            },
+            active: true,
+        }
+    }
+    if s.run_result == "error" {
+        let raw: str = if s.run_error.len() > 0u64 { s.run_error.clone() } else { "Error" }
+        let msg: str = activity_clean(raw, 180u64)
+        return ActivitySnapshot {
+            key: "error:${msg}",
+            status: terminal.ProgramStatus {
+                state: .Error,
+                app: .Some("writ"),
+                message: .Some(msg),
+            },
+            active: false,
+        }
+    }
+    if s.run_result == "done" {
+        let raw: str = if s.session.len() > 0u64 { s.session.clone() } else { "Done" }
+        let msg: str = activity_clean(raw, 180u64)
+        return ActivitySnapshot {
+            key: "done:${msg}",
+            status: terminal.ProgramStatus {
+                state: .Done,
+                app: .Some("writ"),
+                message: .Some(msg),
+            },
+            active: false,
+        }
+    }
+    ActivitySnapshot {
+        key: "idle",
+        status: terminal.ProgramStatus {
+            state: .Idle,
+            app: .Some("writ"),
+        },
+        active: false,
+    }
+}
+
+pub fn activity_osc_seq(s: State) -> str {
+    let snap: ActivitySnapshot = activity_snapshot(s)
+    let buf = std.bytes.Bytes.with_capacity(256)
+    if !terminal.write_program_status(mut buf, snap.status) { return "" }
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+pub fn activity_progress_seq(active: bool) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    if active {
+        terminal.write_progress(mut buf, terminal.ProgressState.Indeterminate)
+    } else {
+        terminal.write_progress(mut buf, terminal.ProgressState.Hidden)
+    }
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+pub fn activity_clear_seq() -> str {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let _ = terminal.write_program_status_clear(mut buf, Option.None)
+    let _ = terminal.write_progress(mut buf, terminal.ProgressState.Hidden)
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+priv fn activity_write(seq: str) needs { std.sys.Stdio } {
+    if seq.len() == 0u64 { return }
+    let _ = try {
+        std.sys.Stdio.write_out(seq)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Emits OSC 7501/9;4 only on state transitions, plus a 1s OSC 9;4 keepalive while working.
+pub fn publish_activity(mut s: State) needs { std.sys.Stdio } {
+    if !s.activity_enabled { return }
+    let snap: ActivitySnapshot = activity_snapshot(s)
+    if snap.key != s.activity_last {
+        let progress_changed: bool = snap.active != s.activity_progress_on
+        let progress_off: bool = !snap.active && (s.activity_progress_on || s.activity_last.len() == 0u64)
+        s.activity_last = snap.key.clone()
+        activity_write(activity_osc_seq(s))
+        if progress_changed || progress_off {
+            activity_write(activity_progress_seq(snap.active))
+        }
+        s.activity_progress_on = snap.active
+        s.activity_progress_keepalive_ns = if snap.active { s.now_ns + 1_000_000_000u64 } else { 0u64 }
+    } else if snap.active {
+        if s.now_ns == 0u64 || s.now_ns >= s.activity_progress_keepalive_ns {
+            activity_write(activity_progress_seq(true))
+            s.activity_progress_keepalive_ns = s.now_ns + 1_000_000_000u64
+        }
+    }
+}
+
+pub fn clear_activity(enabled: bool) needs { std.sys.Stdio } {
+    if !enabled { return }
+    activity_write(activity_clear_seq())
+}

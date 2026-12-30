@@ -1,0 +1,12 @@
+{
+  "id": "writ.subagent",
+  "name": "Subagent tool",
+  "version": "0.1.0",
+  "kind": "tools",
+  "entry": "",
+  "description": "Adds a one-shot subagent tool that asks the configured model a focused question in a fresh context.",
+  "provides": ["tools.subagent"],
+  "requires": ["writ.core"],
+  "capabilities": [],
+  "trusted": true
+}

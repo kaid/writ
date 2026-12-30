@@ -1,0 +1,833 @@
+/// QuickJS Code Mode: one fixed `codemode` tool plus an on-demand catalog over the underlying
+/// Tool registry. Provider-facing schemas stay constant even when MCP servers expose hundreds of
+/// tools; discovery/search/description render compact TypeScript-style signatures lazily.
+namespace writ.codemode
+
+@derive(std.Eq)
+pub struct CodeModeConfig {
+    pub enabled: bool = true,
+    /// Optional comma-separated inner-call allowlist; empty allows every tool. Entries are
+    /// exact tool names or prefixes ending in `*` (e.g. `echo,mcp__virtual__*`).
+    pub allowlist: str = "",
+}
+
+@derive(std.Json)
+pub struct CodeModeArgs {
+    pub code: str = "",
+    pub timeout_ms: u64 = 0u64,
+    pub max_output_chars: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct CallReq {
+    pub name: str = "",
+    pub args: str = "{}",
+}
+
+@derive(std.Json)
+struct CallResp {
+    pub value: str = "",
+    pub error: str = "",
+}
+
+@derive(std.Json)
+struct SearchReq {
+    pub query: str = "",
+    @std.Json(rename: "namespace") pub ns: str = "",
+    pub limit: u64 = 8u64,
+}
+
+@derive(std.Json)
+struct NameReq {
+    pub name: str = "",
+}
+
+@derive(std.Json)
+struct DescribeReq {
+    pub name: str = "",
+    pub full: bool = false,
+}
+
+@derive(std.Json)
+struct NamespaceReq {
+    pub name: str = "",
+    pub query: str = "",
+    pub limit: u64 = 40u64,
+}
+
+@derive(std.Json)
+struct ApiReq {
+    pub args: Vec<std.json.Value> = [],
+}
+
+@derive(std.Json)
+struct StoreReq {
+    pub key: str = "",
+    pub value: str = "",
+}
+
+@derive(std.Json)
+struct ErrorResp {
+    pub error: str = "",
+}
+
+@derive(std.Json)
+struct StoreGetResp {
+    pub value: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct CatalogItem {
+    pub name: str = "",
+    @std.Json(rename: "namespace") pub ns: str = "",
+    pub summary: str = "",
+    pub signature: str = "",
+}
+
+@derive(std.Json)
+struct DescribeResp {
+    pub name: str = "",
+    @std.Json(rename: "namespace") pub ns: str = "",
+    pub signature: str = "",
+    pub summary: str = "",
+    pub notes: str = "",
+    pub description: str = "",
+}
+
+@derive(std.Json)
+struct NamespaceResp {
+    pub name: str = "",
+    pub tools: Vec<CatalogItem> = [],
+    pub total: u64 = 0u64,
+}
+
+pub struct StoreKv {
+    pub key: str = "",
+    pub value: str = "",
+}
+
+pub struct CatalogEntry {
+    pub name: str = "",
+    pub ns: str = "",
+    pub summary: str = "",
+    pub signature: str = "",
+    pub notes: str = "",
+    pub description: str = "",
+}
+
+pub shareable extern service QuickJsSys {
+    fn start(code: [u8], mem_limit: u64, timeout_ms: u64) -> u64 = "writ_cm_start";
+    fn step(handle: u64) -> i64 = "writ_cm_step";
+    fn op_len(handle: u64) -> u64 = "writ_cm_op_len";
+    fn payload_len(handle: u64) -> u64 = "writ_cm_payload_len";
+    fn op_copy(handle: u64, mut out: [u8]) -> u64 = "writ_cm_op_copy";
+    fn payload_copy(handle: u64, mut out: [u8]) -> u64 = "writ_cm_payload_copy";
+    fn resolve(handle: u64, resp: [u8]) = "writ_cm_resolve";
+    fn result_copy(handle: u64, mut out: [u8]) -> u64 = "writ_cm_result_copy";
+    fn free(handle: u64) = "writ_cm_free";
+}
+
+pub const CODEMODE_DESC: str = "Run JavaScript in a QuickJS sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. Only script output reaches the model."
+pub const CODEMODE_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"JavaScript async function body; use await tools.<name>(args), searchTools, describeTool, return/text/console."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."}},"required":["code"]}"#
+
+priv fn compact_one_line(text: str, max_chars: u64) -> str {
+    let s: str = text.replace("\r", " ").replace("\n", " ").replace("\t", " ").replace("**", "").replace("`", "")
+    while s.contains("  ") { s = s.replace("  ", " ") }
+    let t: str = s.trim().clone()
+    if t.len() <= max_chars { return t }
+    let cut: u64 = t.floor_char_boundary(max_chars)
+    "${t[0u64..cut]}…"
+}
+
+priv fn summary_text(desc: str) -> str {
+    let clean: str = compact_one_line(desc, 160u64)
+    // Prefer the first sentence when it is reasonably short.
+    let i = 0u64
+    let n = clean.len()
+    while i < n {
+        let b: u8 = clean.byte(i)
+        if (b == '.' || b == '!') && i + 1u64 < n && clean.byte(i + 1u64) == ' ' {
+            if i >= 24u64 { return clean[0u64..i + 1u64].clone() }
+        }
+        if b == 0xE3u8 && i + 2u64 < n && clean.byte(i + 1u64) == 0x80u8 && clean.byte(i + 2u64) == 0x82u8 {
+            if i >= 8u64 { return clean[0u64..i + 3u64].clone() }
+        }
+        i += 1u64
+    }
+    clean
+}
+
+priv fn namespace_of(tool_name: str) -> str {
+    if tool_name.starts_with("mcp__") {
+        let rest: str = tool_name[5u64..tool_name.len()].clone()
+        let i = 0u64
+        while i + 1u64 < rest.len() {
+            if rest.byte(i) == '_' && rest.byte(i + 1u64) == '_' {
+                return rest[0u64..i].clone()
+            }
+            i += 1u64
+        }
+        return "mcp"
+    }
+    "tools"
+}
+
+priv fn node_str(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(child) {
+        if child.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn schema_literal(n: std.json.DocNode) -> str {
+    std.text.from_utf8_lossy(n.raw_bytes())
+}
+
+priv fn schema_type(n: std.json.DocNode, root: std.json.DocNode, depth: u64) -> str {
+    if depth > 4u64 { return "any" }
+    let ref: str = node_str(n, "$$ref")
+    if ref.starts_with("#/$$defs/") || ref.starts_with("#/definitions/") {
+        let slash: u64 = if ref.starts_with("#/$$defs/") { 8u64 } else { 14u64 }
+        let name: str = ref[slash..ref.len()].clone()
+        let defs_key: str = if ref.starts_with("#/$$defs/") { "$$defs" } else { "definitions" }
+        if root.get(defs_key) is .Some(defs) {
+            if defs.get(name) is .Some(target) {
+                return schema_type(target, root, depth + 1u64)
+            }
+        }
+        return "any"
+    }
+    if n.get("const") is .Some(c) { return schema_literal(c) }
+    if n.get("enum") is .Some(en) {
+        if en.is_array() {
+            let out: str = ""
+            let it = en.elems()
+            let count = 0u64
+            while it.next(en) is .Some(item) {
+                if count >= 8u64 { out.push(" | ..."); break }
+                if count > 0u64 { out.push(" | ") }
+                out.push(schema_literal(item))
+                count += 1u64
+            }
+            if count > 0u64 { return out }
+        }
+    }
+    for branch_key in ["anyOf", "oneOf"] {
+        if n.get(branch_key) is .Some(branches) {
+            if branches.is_array() {
+                let out: str = ""
+                let it = branches.elems()
+                let count = 0u64
+                while it.next(branches) is .Some(item) {
+                    if count >= 4u64 { out.push(" | ..."); break }
+                    if count > 0u64 { out.push(" | ") }
+                    out.push(schema_type(item, root, depth + 1u64))
+                    count += 1u64
+                }
+                if count > 0u64 { return out }
+            }
+        }
+    }
+    if n.get("allOf") is .Some(parts) {
+        if parts.is_array() {
+            let out: str = ""
+            let it = parts.elems()
+            let count = 0u64
+            while it.next(parts) is .Some(item) {
+                if count >= 3u64 { break }
+                if count > 0u64 { out.push(" & ") }
+                out.push(schema_type(item, root, depth + 1u64))
+                count += 1u64
+            }
+            if count > 0u64 { return out }
+        }
+    }
+    let typ: str = node_str(n, "type")
+    if typ == "string" { return "string" }
+    if typ == "integer" || typ == "number" { return "number" }
+    if typ == "boolean" { return "boolean" }
+    if typ == "null" { return "null" }
+    if typ == "array" {
+        if n.get("items") is .Some(items) {
+            return "${schema_type(items, root, depth + 1u64)}[]"
+        }
+        return "any[]"
+    }
+    if typ == "object" || n.get("properties") is .Some(_) {
+        if n.get("properties") is .Some(props) {
+            if props.is_object() && props.len() > 0u64 {
+                let out: str = "{ "
+                let it = props.fields()
+                let count = 0u64
+                while it.next(props) is .Some(field) {
+                    if count >= 12u64 { out.push(", ..."); break }
+                    let key: str = std.text.from_utf8_lossy(field.key())
+                    let req: bool = is_required(n, key)
+                    if count > 0u64 { out.push(", ") }
+                    out.push("${key}${if req { "" } else { "?" }}: ${schema_type(field.value, root, depth + 1u64)}")
+                    count += 1u64
+                }
+                if count == 0u64 { return "object" }
+                out.push(" }")
+                return out
+            }
+        }
+        if n.get("additionalProperties") is .Some(extra) {
+            if !extra.is_bool() {
+                return "Record<string, ${schema_type(extra, root, depth + 1u64)}>"
+            }
+        }
+        return "object"
+    }
+    if n.get("items") is .Some(items) {
+        return "${schema_type(items, root, depth + 1u64)}[]"
+    }
+    "any"
+}
+
+priv fn is_required(parent: std.json.DocNode, key: str) -> bool {
+    if parent.get("required") is .Some(req) {
+        if req.is_array() {
+            let it = req.elems()
+            while it.next(req) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    if s == key { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn schema_param_notes(root: std.json.DocNode) -> str {
+    let out: str = ""
+    if root.get("properties") is .Some(props) {
+        if props.is_object() {
+            let it = props.fields()
+            let count = 0u64
+            while it.next(props) is .Some(field) {
+                if count >= 6u64 { break }
+                let key: str = std.text.from_utf8_lossy(field.key())
+                let desc: str = node_str(field.value, "description")
+                if desc.trim().len() > 0u64 {
+                    if count > 0u64 { out.push("; ") }
+                    out.push("${key}: ${compact_one_line(desc, 120u64)}")
+                    count += 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn tool_signature(name: str, parameters: str) -> str {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(parameters)?
+    } catch {
+        std.json.Bad { .. } => return "${name}(...args: any)",
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() { return "${name}(...args: any)" }
+    if root.get("properties") is .Some(props) {
+        if props.is_object() {
+            let out: str = ""
+            let it = props.fields()
+            let count = 0u64
+            while it.next(props) is .Some(field) {
+                if count >= 16u64 { out.push(", ..."); break }
+                let key: str = std.text.from_utf8_lossy(field.key())
+                let req: bool = is_required(root, key)
+                let typ: str = schema_type(field.value, root, 0u64)
+                if count > 0u64 { out.push(", ") }
+                out.push("${key}${if req { "" } else { "?" }}: ${typ}")
+                count += 1u64
+            }
+            if count == 0u64 { return "${name}()" }
+            return "${name}(${out})"
+        }
+    }
+    let typ: str = schema_type(root, root, 0u64)
+    "${name}(...args: ${typ})"
+}
+
+priv fn tool_notes(parameters: str) -> str {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(parameters)?
+    } catch {
+        std.json.Bad { .. } => return "",
+    }
+    schema_param_notes(doc.root())
+}
+
+priv fn build_catalog(specs: Vec<writ.core.ToolSpec>) -> Vec<CatalogEntry> {
+    let out: Vec<CatalogEntry> = []
+    for spec in specs {
+        let desc: str = spec.description.clone()
+        out.push(CatalogEntry {
+            name: spec.name.clone(),
+            ns: namespace_of(spec.name),
+            summary: summary_text(desc),
+            signature: tool_signature(spec.name, spec.parameters),
+            notes: tool_notes(spec.parameters),
+            description: desc,
+        })
+    }
+    out
+}
+
+priv fn catalog_item(e: CatalogEntry) -> CatalogItem {
+    CatalogItem {
+        name: e.name.clone(),
+        ns: e.ns.clone(),
+        summary: e.summary.clone(),
+        signature: e.signature.clone(),
+    }
+}
+
+priv fn score_entry(e: CatalogEntry, query: str) -> i64 {
+    let q: str = std.text.lower(query.trim())
+    if q.len() == 0u64 { return 1i64 }
+    let name: str = std.text.lower(e.name)
+    let summary: str = std.text.lower(e.summary)
+    let sig: str = std.text.lower(e.signature)
+    let score: i64 = 0i64
+    if name == q { score += 100i64 }
+    if name.contains(q) { score += 40i64 }
+    if summary.contains(q) { score += 12i64 }
+    if sig.contains(q) { score += 6i64 }
+    let tokens: Vec<str> = q.split(" ")
+    for tok in tokens {
+        let w: str = tok.trim()
+        if w.len() == 0u64 { continue }
+        if name.contains(w) { score += 18i64 }
+        if summary.contains(w) { score += 6i64 }
+        if sig.contains(w) { score += 3i64 }
+    }
+    score
+}
+
+priv fn search_catalog(catalog: Vec<CatalogEntry>, query: str, ns: str, limit: u64) -> Vec<CatalogEntry> {
+    let scored: Vec<CatalogEntry> = []
+    let scores: Vec<i64> = []
+    let ns_lower: str = std.text.lower(ns.trim())
+    for e in catalog {
+        if ns_lower.len() > 0u64 && std.text.lower(e.ns) != ns_lower { continue }
+        let sc: i64 = score_entry(e, query)
+        if sc <= 0i64 { continue }
+        // insertion sort by descending score, keep at most 64 candidates
+        let pos = scored.len()
+        let i = pos
+        while i > 0u64 && scores[i - 1u64] < sc {
+            i -= 1u64
+        }
+        scored.push(e.clone())
+        scores.push(sc)
+        let j = scored.len() - 1u64
+        while j > i {
+            let tmp: CatalogEntry = scored[j - 1u64].clone()
+            scored[j - 1u64] = scored[j].clone()
+            scored[j] = tmp
+            let st: i64 = scores[j - 1u64]
+            scores[j - 1u64] = scores[j]
+            scores[j] = st
+            j -= 1u64
+        }
+    }
+    let max_n: u64 = if limit == 0u64 { 8u64 } else if limit > 50u64 { 50u64 } else { limit }
+    if scored.len() > max_n {
+        return scored.slice(0u64, max_n)
+    }
+    scored
+}
+
+priv fn find_entry(catalog: Vec<CatalogEntry>, name: str) -> Option<CatalogEntry> {
+    for e in catalog {
+        if e.name == name { return .Some(e.clone()) }
+    }
+    Option.None
+}
+
+priv fn namespaces_summary(catalog: Vec<CatalogEntry>) -> str {
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for e in catalog {
+        let ns: str = e.ns.clone()
+        let found = -1i64
+        for i in 0..names.len() {
+            if names[i] == ns { found = i.to_i64() }
+        }
+        if found >= 0i64 {
+            let idx = found.to_u64()
+            counts[idx] += 1u64
+        } else {
+            names.push(ns)
+            counts.push(1u64)
+        }
+    }
+    if names.len() == 0u64 { return "no tools" }
+    let out: str = ""
+    for i in 0..names.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push("${names[i]} (${counts[i]} tools)")
+    }
+    out
+}
+
+priv fn describe_text(e: CatalogEntry) -> str {
+    let out: str = e.signature.clone()
+    if e.summary.len() > 0u64 { out.push("\n${e.summary}") }
+    if e.notes.len() > 0u64 { out.push("\nnotes: ${e.notes}") }
+    out
+}
+
+priv fn encode_error(msg: str) -> str {
+    std.json.encode<ErrorResp>(ErrorResp { error: msg.clone() })
+}
+
+priv fn read_c_buf(handle: u64, is_payload: bool, mut scratch: [u8]) -> (str, bool) needs { QuickJsSys } {
+    let n: u64 = if is_payload { QuickJsSys.payload_len(handle) } else { QuickJsSys.op_len(handle) }
+    if n > scratch.len() {
+        return ("", false)
+    }
+    if n > 0u64 {
+        if is_payload {
+            let _ = QuickJsSys.payload_copy(handle, mut scratch[0u64..n])
+        } else {
+            let _ = QuickJsSys.op_copy(handle, mut scratch[0u64..n])
+        }
+    }
+    (std.text.from_utf8_lossy(scratch[0u64..n]), true)
+}
+
+fn read_string(buf: [u8], n: u64) -> str {
+    std.text.from_utf8_lossy(buf[0u64..std.num.min<u64>(n, buf.len())])
+}
+
+pub fn run_script(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, str| -> str) -> str needs { QuickJsSys } {
+    let code_bytes: Vec<u8> = std.bytes.of_str(code)
+    let handle: u64 = QuickJsSys.start(code_bytes, mem_limit, timeout_ms)
+    if handle == 0u64 { return "Script failed\nScript error: cannot start QuickJS" }
+    let scratch: [u8; 65536] = [0u8; 65536]
+    let result: str = ""
+    let done = false
+    while !done {
+        let status: i64 = QuickJsSys.step(handle)
+        if status == 0i64 {
+            let op_res = read_c_buf(handle, false, mut scratch)
+            let payload_res = read_c_buf(handle, true, mut scratch)
+            let (op, op_ok) = op_res
+            let (payload, payload_ok) = payload_res
+            let resp: str = if !op_ok || !payload_ok {
+                encode_error("host request too large")
+            } else {
+                dispatch(op, payload)
+            }
+            let rb: Vec<u8> = std.bytes.of_str(resp)
+            QuickJsSys.resolve(handle, rb)
+        } else {
+            let got: u64 = QuickJsSys.result_copy(handle, mut scratch)
+            result = read_string(scratch, got)
+            done = true
+        }
+    }
+    QuickJsSys.free(handle)
+    result
+}
+
+priv fn clip_chars(text: str, max_chars: u64) -> str {
+    if max_chars == 0u64 || text.len() <= max_chars { return text.clone() }
+    let cut: u64 = text.floor_char_boundary(max_chars)
+    "${text[0u64..cut]}\n[... output clipped to ${max_chars} chars ...]"
+}
+
+fn normalize_tool_query(catalog: Vec<CatalogEntry>, name: str) -> Option<CatalogEntry> {
+    let trimmed: str = name.trim().clone()
+    if find_entry(catalog, trimmed) is .Some(e) { return .Some(e) }
+    // Accept server.tool for mcp__server__tool.
+    let dot: u64 = try { trimmed.find(".")? } catch { std.NotFound { .. } => trimmed.len() }
+    if dot < trimmed.len() {
+        let server: str = trimmed[0u64..dot].clone()
+        let tool: str = trimmed[dot + 1u64..trimmed.len()].clone()
+        let full: str = "mcp__${server}__${tool}"
+        if find_entry(catalog, full) is .Some(e) { return .Some(e) }
+    }
+    // Unique suffix match (tool name only).
+    let found: Option<CatalogEntry> = .None
+    let matches = 0u64
+    for e in catalog {
+        if e.name.ends_with("__${trimmed}") {
+            found = .Some(e.clone())
+            matches += 1u64
+        }
+    }
+    if matches == 1u64 { return found }
+    Option.None
+}
+
+priv fn tool_allowed(allowlist: str, name: str) -> bool {
+    let rule: str = allowlist.trim().clone()
+    if rule.len() == 0u64 { return true }
+    for part in rule.split(",") {
+        let entry: str = part.trim().clone()
+        if entry.len() == 0u64 { continue }
+        if entry == "*" || entry == name { return true }
+        if entry.ends_with("*") {
+            let prefix: str = entry[0u64..entry.len() - 1u64].clone()
+            if name.starts_with(prefix) { return true }
+        }
+    }
+    false
+}
+
+pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, QuickJsSys } {
+    let store_state: std.sync.Shared<std.sync.Mutex<Vec<StoreKv>>> = std.sync.Shared.new_mutex<Vec<StoreKv>>([])
+
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        let base: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
+        if !config.enabled { return base }
+        let out: Vec<writ.core.ToolSpec> = []
+        for s in base {
+            if !s.name.starts_with("mcp__") { out.push(s.clone()) }
+        }
+        out.push(writ.core.ToolSpec {
+            name: "codemode",
+            description: CODEMODE_DESC,
+            prompt: "",
+            parameters: CODEMODE_PARAMS,
+        })
+        out
+    }
+
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        if !config.enabled || call.name != "codemode" {
+            return writ.core.Tools.call(call)
+        }
+        let args: CodeModeArgs = try {
+            std.json.decode<CodeModeArgs>(call.arguments)?
+        } catch {
+            std.json.Bad { .. } => return writ.core.ToolResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: "codemode: invalid arguments; expected {\"code\": string, \"timeout_ms\"?: number, \"max_output_chars\"?: number}",
+                is_error: true,
+            },
+        }
+        if args.code.trim().len() == 0u64 {
+            return writ.core.ToolResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: "codemode: empty code",
+                is_error: true,
+            }
+        }
+        let timeout_ms: u64 = if args.timeout_ms == 0u64 { 60000u64 } else if args.timeout_ms > 300000u64 { 300000u64 } else { args.timeout_ms }
+        let mem_limit: u64 = 64u64 * 1024u64 * 1024u64
+        let out: str = clip_chars(run_script(args.code, mem_limit, timeout_ms, { (op: str, payload: str) -> str => {
+                if op == "call" {
+                    let req: CallReq = try {
+                        std.json.decode<CallReq>(payload)?
+                    } catch {
+                        std.json.Bad { .. } => return encode_error("invalid call payload"),
+                    }
+                    if req.name.len() == 0u64 { return encode_error("tool name is empty") }
+                    if !tool_allowed(config.allowlist, req.name) {
+                        return encode_error("tool not allowed by WRIT_CODEMODE_ALLOW: ${req.name}")
+                    }
+                    let args: str = if req.args.trim().len() == 0u64 { "{}" } else { req.args.clone() }
+                    let res = writ.core.Tools.call(writ.core.ToolCall {
+                        id: "codemode",
+                        name: req.name.clone(),
+                        arguments: args,
+                    })
+                    if res.is_error {
+                        return std.json.encode<CallResp>(CallResp { value: "", error: res.content })
+                    }
+                    return std.json.encode<CallResp>(CallResp { value: res.content, error: "" })
+                }
+                if op == "store_set" {
+                    let req: StoreReq = try {
+                        std.json.decode<StoreReq>(payload)?
+                    } catch {
+                        std.json.Bad { .. } => return "{}",
+                    }
+                    let _ = std.sync.Shared.with_mutex(store_state, { mut items =>
+                        let found = false
+                        for i in 0..items.len() {
+                            if items[i].key == req.key {
+                                items[i].value = req.value.clone()
+                                found = true
+                            }
+                        }
+                        if !found {
+                            items.push(StoreKv { key: req.key.clone(), value: req.value.clone() })
+                        }
+                    })
+                    return "{}"
+                }
+                if op == "store_get" {
+                    let req: StoreReq = try {
+                        std.json.decode<StoreReq>(payload)?
+                    } catch {
+                        std.json.Bad { .. } => return std.json.encode<StoreGetResp>(StoreGetResp {}),
+                    }
+                    let val: Option<str> = .None
+                    let _ = std.sync.Shared.with_mutex(store_state, { items =>
+                        for item in items {
+                            if item.key == req.key { val = .Some(item.value.clone()) }
+                        }
+                    })
+                    return std.json.encode<StoreGetResp>(StoreGetResp { value: val })
+                }
+                // Discovery ops build the catalog on demand from the underlying Tool registry.
+                let specs: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
+                let catalog: Vec<CatalogEntry> = build_catalog(specs)
+                if op == "list" {
+                    let items: Vec<CatalogItem> = []
+                    for e in catalog { items.push(catalog_item(e)) }
+                    return std.json.encode<Vec<CatalogItem>>(items)
+                }
+                if op == "search" {
+                    let req: SearchReq = try {
+                        std.json.decode<SearchReq>(payload)?
+                    } catch {
+                        std.json.Bad { .. } => return encode_error("invalid search payload"),
+                    }
+                    let hits: Vec<CatalogEntry> = search_catalog(catalog, req.query, req.ns, req.limit)
+                    let items: Vec<CatalogItem> = []
+                    for e in hits { items.push(catalog_item(e)) }
+                    return std.json.encode<Vec<CatalogItem>>(items)
+                }
+                if op == "describe" {
+                    let req: DescribeReq = try {
+                        std.json.decode<DescribeReq>(payload)?
+                    } catch {
+                        std.json.Bad { .. } => return encode_error("invalid describe payload"),
+                    }
+                    let found = normalize_tool_query(catalog, req.name)
+                    if found is .Some(e) {
+                        return std.json.encode<DescribeResp>(DescribeResp {
+                            name: e.name.clone(),
+                            ns: e.ns.clone(),
+                            signature: e.signature.clone(),
+                            summary: e.summary.clone(),
+                            notes: e.notes.clone(),
+                            description: if req.full { e.description.clone() } else { e.summary.clone() },
+                        })
+                    }
+                    return encode_error("unknown tool: ${req.name}")
+                }
+                if op == "namespace" {
+                    let req: NamespaceReq = try {
+                        std.json.decode<NamespaceReq>(payload)?
+                    } catch {
+                        std.json.Bad { .. } => return encode_error("invalid namespace payload"),
+                    }
+                    let ns: str = std.text.lower(req.name.trim())
+                    let filtered: Vec<CatalogItem> = []
+                    let total = 0u64
+                    let max_n: u64 = if req.limit == 0u64 { 40u64 } else if req.limit > 200u64 { 200u64 } else { req.limit }
+                    let q: str = std.text.lower(req.query.trim())
+                    for e in catalog {
+                        if std.text.lower(e.ns) != ns { continue }
+                        if q.len() > 0u64 && !std.text.lower(e.name).contains(q) && !std.text.lower(e.summary).contains(q) { continue }
+                        total += 1u64
+                        if filtered.len() < max_n { filtered.push(catalog_item(e)) }
+                    }
+                    if total == 0u64 { return encode_error("unknown ns: ${req.name}") }
+                    return std.json.encode<NamespaceResp>(NamespaceResp { name: req.name.clone(), tools: filtered, total })
+                }
+                if op == "api" {
+                    let req: ApiReq = try {
+                        std.json.decode<ApiReq>(payload)?
+                    } catch {
+                        std.json.Bad { .. } => return "api: invalid arguments",
+                    }
+                    if req.args.len() == 0u64 {
+                        return "Available namespaces:\n${namespaces_summary(catalog)}"
+                    }
+                    let first = req.args[0]
+                    if first.as_str() is .Some(name) {
+                        let trimmed: str = name.trim().clone()
+                        if normalize_tool_query(catalog, trimmed) is .Some(e) {
+                            return describe_text(e)
+                        }
+                        let ns: str = std.text.lower(trimmed)
+                        let lines: Vec<str> = []
+                        let total = 0u64
+                        for e in catalog {
+                            if std.text.lower(e.ns) == ns {
+                                total += 1u64
+                                if lines.len() < 40u64 {
+                                    lines.push("${e.signature}${if e.summary.len() > 0u64 { " — ${e.summary}" } else { "" }}")
+                                }
+                            }
+                        }
+                        if total > 0u64 {
+                            let out: str = "namespace ${trimmed} (${total} tools):"
+                            for line in lines { out.push("\n${line}") }
+                            if total > lines.len() { out.push("\n... ${total - lines.len()} more; use describeNamespace('${trimmed}', {query, limit})") }
+                            return out
+                        }
+                        // Otherwise treat string as a search query.
+                        let hits: Vec<CatalogEntry> = search_catalog(catalog, trimmed, "", 8u64)
+                        let out: str = ""
+                        for e in hits {
+                            if out.len() > 0u64 { out.push("\n") }
+                            out.push(describe_text(e))
+                        }
+                        if out.len() == 0u64 { return "no matching tools" }
+                        return out
+                    }
+                    if first.is_object() {
+                        let q: str = ""
+                        let ns: str = ""
+                        let lim = 8u64
+                        if first.get_view("query") is .Some(qv) {
+                            if qv.as_str() is .Some(s) { q = s.clone() }
+                        }
+                        if first.get_view("namespace") is .Some(nv) {
+                            if nv.as_str() is .Some(s) { ns = s.clone() }
+                        }
+                        if first.get_view("limit") is .Some(lv) {
+                            if lv.as_u64() is .Some(v) { lim = v }
+                        }
+                        let hits: Vec<CatalogEntry> = search_catalog(catalog, q, ns, lim)
+                        let out: str = ""
+                        for e in hits {
+                            if out.len() > 0u64 { out.push("\n") }
+                            out.push(describe_text(e))
+                        }
+                        if out.len() == 0u64 { return "no matching tools" }
+                        return out
+                    }
+                    return "usage: api(), api(namespace), api(tool), api({query, namespace?, limit?})"
+                }
+                encode_error("unknown host op: ${op}")
+        } }), args.max_output_chars)
+        let failed: bool = out.starts_with("Script failed")
+        writ.core.ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            content: out,
+            is_error: failed,
+        }
+    }
+}
+
+test "codemode schemas are compacted to TypeScript-like signatures" {
+    let sig: str = tool_signature("search", r#"{"type":"object","properties":{"query":{"type":"string","description":"Search text"},"limit":{"type":"integer"},"filters":{"type":"object","properties":{"lang":{"enum":["zh","en"]}},"required":["lang"]}},"required":["query"]}"#)
+    assert sig == "search(query: string, limit?: number, filters?: { lang: \"zh\" | \"en\" })"
+    let notes: str = tool_notes(r#"{"type":"object","properties":{"query":{"type":"string","description":"Search text for items"}}}"#)
+    assert notes.contains("query: Search text for items")
+}
+
+test "codemode summary trims long descriptions" {
+    let s: str = summary_text("List invoices for an account. Returns paginated rows with amounts.")
+    assert s == "List invoices for an account."
+    assert compact_one_line("a\nb\tc  d", 200u64) == "a b c d"
+}
+
+test "codemode namespace parser handles MCP and builtin names" {
+    assert namespace_of("mcp__virtual__list") == "virtual"
+    assert namespace_of("bash") == "tools"
+}

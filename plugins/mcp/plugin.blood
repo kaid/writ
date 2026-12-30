@@ -1,0 +1,39 @@
+/// Manifest of the MCP plugin. Mirrors `writ.plugin.json`.
+namespace writ.mcp
+
+pub const MANIFEST_JSON: str = r#"{
+  "id": "writ.mcp",
+  "name": "MCP stdio tools",
+  "version": "0.1.0",
+  "kind": "tools",
+  "entry": "",
+  "description": "Discovers tools from stdio MCP servers in ~/.writ/mcp.json and exposes them as mcp__<server>__<tool>.",
+  "provides": ["tools.mcp"],
+  "requires": ["writ.core"],
+  "capabilities": ["fs", "process"],
+  "trusted": true
+}"#
+
+pub fn manifest() -> writ.core.Manifest {
+    try {
+        writ.core.Manifest.parse(MANIFEST_JSON)?
+    } catch {
+        std.json.Bad { .. } => fallback_manifest(),
+        writ.core.ManifestError { .. } => fallback_manifest(),
+    }
+}
+
+priv fn fallback_manifest() -> writ.core.Manifest {
+    writ.core.Manifest {
+        id: "writ.mcp",
+        name: "MCP stdio tools",
+        version: "0.1.0",
+        kind: "tools",
+        entry: "",
+        description: "Discovers tools from stdio MCP servers in ~/.writ/mcp.json and exposes them as mcp__<server>__<tool>.",
+        provides: ["tools.mcp"],
+        needs_plugins: ["writ.core"],
+        capabilities: ["fs", "process"],
+        trusted: true,
+    }
+}

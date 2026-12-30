@@ -1,0 +1,109 @@
+namespace writ.codemode
+
+layer FakeBaseTools: writ.core.Tools {
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        [
+            writ.core.ToolSpec {
+                name: "echo",
+                description: "Echo text back to the caller.",
+                parameters: r#"{"type":"object","properties":{"text":{"type":"string","description":"Text to echo"}},"required":["text"]}"#,
+            },
+            writ.core.ToolSpec {
+                name: "mcp__virtual__list_invoices",
+                description: "List invoices for a customer account. Returns a paged list of invoice records with amounts in integer cents and status.",
+                parameters: r#"{"type":"object","properties":{"account_slug":{"type":"string","description":"Account slug"},"limit":{"type":"integer"},"status":{"enum":["open","paid","void"]}},"required":["account_slug"]}"#,
+            },
+            writ.core.ToolSpec {
+                name: "mcp__virtual__get_invoice",
+                description: "Get one invoice by id.",
+                parameters: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+            },
+        ]
+    }
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        if call.name == "echo" {
+            return writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "echo:${call.arguments}", is_error: false }
+        }
+        writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "mcp-result:${call.name}", is_error: false }
+    }
+}
+
+priv fn run_code(code: str) -> str needs { writ.core.Tools } {
+    let res = writ.core.Tools.call(writ.core.ToolCall { id: "c1", name: "codemode", arguments: std.json.encode<CodeModeArgs>(CodeModeArgs { code: code.clone(), timeout_ms: 1000u64, max_output_chars: 0u64 }) })
+    res.content
+}
+
+test "quickjs sandbox executes async code and basic output" {
+    provide { QuickJsSys } {
+        let out: str = run_script("return 1 + 2", 64u64 * 1024u64 * 1024u64, 1000u64, { (_op: str, _payload: str) -> str => "{}" })
+        assert out.contains("Script completed")
+        assert out.contains("3")
+        let t: str = run_script("text('a'); console.log('hi'); return 42;", 64u64 * 1024u64 * 1024u64, 1000u64, { (_op: str, _payload: str) -> str => "{}" })
+        assert t.contains("==> text 1/2 <==")
+        assert t.contains("42")
+        assert t.contains("<console_output>")
+        assert t.contains("hi")
+        let err: str = run_script("throw new Error('boom');", 64u64 * 1024u64 * 1024u64, 1000u64, { (_op: str, _payload: str) -> str => "{}" })
+        assert err.starts_with("Script failed")
+        assert err.contains("boom")
+        let timed: str = run_script("while (true) {}", 64u64 * 1024u64 * 1024u64, 30u64, { (_op: str, _payload: str) -> str => "{}" })
+        assert timed.contains("timed out")
+    }
+}
+
+test "codemode hides MCP schemas from provider specs and calls base tools through JS" {
+    provide { QuickJsSys, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+        let specs = writ.core.Tools.specs()
+        let has_codemode = false
+        for s in specs {
+            assert !s.name.starts_with("mcp__")
+            if s.name == "codemode" { has_codemode = true }
+        }
+        assert has_codemode
+        let out: str = run_code("const r = await tools.echo({text: 'hi'}); return r;")
+        assert out.contains("Script completed")
+        assert out.contains("echo:")
+        assert out.contains("hi")
+    }
+}
+
+test "codemode discovers MCP tools lazily with compact signatures" {
+    provide { QuickJsSys, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+        let hits: str = run_code("const hits = await searchTools('invoices'); return hits.map(h => h.name + '|' + h.signature).join('\\n');")
+        assert hits.contains("mcp__virtual__list_invoices")
+        assert hits.contains("list_invoices(account_slug: string") || hits.contains("mcp__virtual__list_invoices(account_slug: string")
+        assert hits.contains("string[]") == false
+        let desc: str = run_code("const d = await describeTool('virtual.list_invoices'); return d.signature + '\\n' + d.summary;")
+        assert desc.contains("account_slug: string")
+        assert desc.contains("limit?: number")
+        assert desc.contains("status?: \"open\" | \"paid\" | \"void\"")
+        assert desc.contains("List invoices for a customer account.")
+        let ns: str = run_code("const n = await describeNamespace('virtual'); return n.total + ':' + n.tools.length;")
+        assert ns.contains("2:2")
+        let api: str = run_code("return await api('virtual');")
+        assert api.contains("get_invoice(id: string)")
+        assert api.contains("list_invoices(account_slug: string")
+        let all: str = run_code("const all = await loadAllTools(); return all.length;")
+        assert all.contains("3")
+    }
+}
+
+test "codemode host store persists across script calls" {
+    provide { QuickJsSys, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+        let first: str = run_code("await store('k', {n: 7}); return (await load('k')).n;")
+        assert first.contains("7")
+        let second: str = run_code("return await load('k');")
+        assert second.contains("7")
+    }
+}
+
+test "codemode inner-call allowlist blocks unlisted tools while allowing listed ones" {
+    provide { QuickJsSys, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true, allowlist: "echo,mcp__virtual__get_*" }) } {
+        let ok: str = run_code("return await tools.echo({text: 'yes'});")
+        assert ok.contains("echo:")
+        let denied: str = run_code("try { await tools.mcp__virtual__list_invoices({account_slug: 'x'}); return 'unexpected'; } catch (e) { return String(e.message || e); }")
+        assert denied.contains("not allowed") || denied.contains("unexpected") == false
+        let allowed: str = run_code("return await tools.mcp__virtual__get_invoice({id: '1'});")
+        assert allowed.contains("mcp-result:mcp__virtual__get_invoice")
+    }
+}

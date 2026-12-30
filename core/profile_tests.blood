@@ -1,0 +1,76 @@
+namespace writ.core
+
+priv fn full_host() -> PluginHost fails { ManifestError } {
+    let host = PluginHost {}
+    host.register(core_manifest(), "core")?
+    host.register(Manifest { id: "writ.session", name: "session", version: "0.1.0", kind: "session" }, "session")?
+    host.register(Manifest { id: "writ.opencode", name: "opencode", version: "0.1.0", kind: "model" }, "opencode")?
+    host.register(Manifest { id: "writ.tools", name: "tools", version: "0.1.0", kind: "tools" }, "tools")?
+    host.register(Manifest { id: "writ.background", name: "background", version: "0.1.0", kind: "tools" }, "background")?
+    host.register(Manifest { id: "writ.subagent", name: "subagent", version: "0.1.0", kind: "tools" }, "subagent")?
+    host.register(Manifest { id: "writ.mcp", name: "mcp", version: "0.1.0", kind: "tools" }, "mcp")?
+    host.register(Manifest { id: "writ.codemode", name: "codemode", version: "0.1.0", kind: "tools" }, "codemode")?
+    host.register(Manifest { id: "writ.tui", name: "tui", version: "0.1.0", kind: "frontend" }, "tui")?
+    host
+}
+
+test "profile parses JSON and keeps defaults for omitted fields" {
+    let p = Profile.parse(r#"{"model":"opencode","tools":"none"}"#)?
+    assert p.model == "opencode"
+    assert p.tools == "none"
+    assert p.prompt == "minimal"
+    assert p.session == "file"
+    assert p.plugins.len() == 0u64
+}
+
+test "default profile validates against the full manifest host" {
+    let host = full_host()?
+    let p = default_profile()
+    p.validate(host)?
+    assert p.has_plugin("writ.session")
+    assert !p.has_plugin("writ.missing")
+}
+
+test "profile validation reports missing plugins and invalid layer choices" {
+    let host = full_host()?
+    let missing = Profile { plugins: ["writ.core", "writ.session", "writ.opencode", "writ.tools", "writ.background", "writ.subagent", "writ.mcp", "writ.tui", "writ.nope"] }
+    let missing_ok: bool = try {
+        missing.validate(host)?
+        false
+    } catch {
+        ProfileError { message } => message.contains("writ.nope"),
+    }
+    assert missing_ok
+
+    let bad_model = Profile { plugins: ["writ.core"], model: "gpt" }
+    let bad_model_ok: bool = try {
+        bad_model.validate(host)?
+        false
+    } catch {
+        ProfileError { message } => message.contains("profile model"),
+    }
+    assert bad_model_ok
+
+    let no_tools = Profile { plugins: ["writ.core", "writ.session", "writ.tui"], tools: "builtin" }
+    let no_tools_ok: bool = try {
+        no_tools.validate(host)?
+        false
+    } catch {
+        ProfileError { message } => message.contains("requires writ.tools"),
+    }
+    assert no_tools_ok
+}
+
+test "profile defaults approval to off and rejects unknown policies" {
+    let p = Profile.parse(r#"{"model":"echo"}"#)?
+    assert p.approval == "off"
+    let host = full_host()?
+    let bad = Profile { approval: "sometimes" }
+    let refused: bool = try {
+        bad.validate(host)?
+        false
+    } catch {
+        ProfileError { message } => message.contains("profile approval"),
+    }
+    assert refused
+}

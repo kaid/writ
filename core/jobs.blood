@@ -1,0 +1,25 @@
+/// Background-job inspection seam used by panels and completion notices.
+namespace writ.core
+
+@derive(std.Show, std.Eq)
+pub struct JobInfo {
+    pub id: str,
+    pub command: str = "",
+    pub pid: u64 = 0u64,
+    pub running: bool = false,
+    pub log: str = "",
+}
+
+pub service JobBoard {
+    fn list() -> Vec<JobInfo>
+    fn kill(id: str) -> bool
+    /// Returns jobs that finished since the previous poll (each reported once).
+    fn poll() -> Vec<JobInfo>
+}
+
+/// Default when no background plugin is composed.
+pub layer NoJobs: JobBoard {
+    fn list() -> Vec<JobInfo> { [] }
+    fn kill(id: str) -> bool { let _ = id; false }
+    fn poll() -> Vec<JobInfo> { [] }
+}

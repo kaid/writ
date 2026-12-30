@@ -1,0 +1,45 @@
+namespace writ.mcp
+
+layer InnerToolsMcp: writ.core.Tools {
+    fn specs() -> Vec<writ.core.ToolSpec> { [writ.core.ToolSpec { name: "inner", description: "inner" }] }
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "inner:${call.name}".clone(), is_error: false }
+    }
+}
+
+priv fn fake_script() -> str {
+    "while IFS= read -r line; do\n  id=$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}\\n' \"$$id\" ;;\n    *'\"name\":\"structured\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"structuredContent\":{\"ok\":true,\"n\":3}}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/call\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"mcp-ok\"}]}}\\n' \"$$id\" ;;\n  esac\ndone\n"
+}
+
+test "mcp plugin lists and calls tools from a stdio server" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/tmp/writ-mcp-test")?
+        std.sys.Fs.write("/tmp/writ-mcp-test/server.sh", std.bytes.of_str(fake_script()))?
+        let cfg: McpConfigFile = McpConfigFile { servers: [
+            McpServerSpec { name: "fake", command: "sh", args: ["/tmp/writ-mcp-test/server.sh"] },
+        ] }
+        std.sys.Fs.write("/tmp/writ-mcp-test/mcp.json", std.bytes.of_str(std.json.encode<McpConfigFile>(cfg)))? 
+        let mcfg = McpConfig { cwd: "/tmp", config_path: "/tmp/writ-mcp-test/mcp.json" }
+        provide { InnerToolsMcp, McpTools(mcfg) } {
+            let specs = writ.core.Tools.specs()
+            assert specs.len() == 2u64
+            assert specs[0].name == "inner"
+            assert specs[1].name == "mcp__fake__echo"
+            assert specs[1].description == "Echo text"
+            let delegated = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "inner", arguments: "{}" })
+            assert delegated.content == "inner:inner"
+            let called = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "mcp__fake__echo", arguments: r#"{"text":"hi"}"# })
+            assert !called.is_error
+            assert called.content == "mcp-ok"
+            let called_again = writ.core.Tools.call(writ.core.ToolCall { id: "2b", name: "mcp__fake__echo", arguments: r#"{"text":"again"}"# })
+            assert !called_again.is_error
+            assert called_again.content == "mcp-ok"
+            let missing = writ.core.Tools.call(writ.core.ToolCall { id: "3", name: "mcp__nope__echo", arguments: "{}" })
+            assert missing.is_error
+            let structured = writ.core.Tools.call(writ.core.ToolCall { id: "4", name: "mcp__fake__structured", arguments: "{}" })
+            assert !structured.is_error
+            assert structured.content.contains("\"ok\":true")
+            assert structured.content.contains("\"n\":3")
+        }
+    }
+}

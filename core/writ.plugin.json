@@ -1,0 +1,12 @@
+{
+  "id": "writ.core",
+  "name": "writ core",
+  "version": "0.1.0",
+  "kind": "core",
+  "entry": "",
+  "description": "Core seams and minimal defaults for writ: model, tools, prompt, session and agent loop.",
+  "provides": ["core", "model.echo", "tools.empty", "prompt.minimal", "session.memory", "loop.default", "jobs.empty"],
+  "requires": [],
+  "capabilities": [],
+  "trusted": true
+}

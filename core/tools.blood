@@ -1,0 +1,20 @@
+/// Tool seam: a replaceable service that declares model-facing tools and executes calls.
+namespace writ.core
+
+pub service Tools {
+    fn specs() -> Vec<ToolSpec>
+    fn call(call: ToolCall) -> ToolResult
+}
+
+/// Minimal default: no tools are exposed. Add a plugin layer to replace it.
+pub layer NoTools: Tools {
+    fn specs() -> Vec<ToolSpec> { [] }
+    fn call(call: ToolCall) -> ToolResult {
+        ToolResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            content: "unknown tool: ${call.name}",
+            is_error: true,
+        }
+    }
+}

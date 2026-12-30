@@ -1,0 +1,11 @@
+/// writ — a small, replaceable harness. Every capability is a service or plugin project;
+/// `core` holds the seams and minimal defaults, `tui` is the terminal frontend plugin, and
+/// `plugins/opencode` is the first real model provider plugin.
+Workspace {
+    members: ["core", "tui", "plugins/opencode", "plugins/tools", "plugins/session", "plugins/background", "plugins/subagent", "plugins/mcp", "plugins/codemode"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

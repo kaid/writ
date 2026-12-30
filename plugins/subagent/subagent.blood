@@ -1,0 +1,76 @@
+/// One-shot subagent tool: a fresh model call with a focused system prompt, no tools, and a
+/// bounded prompt. It wraps another `writ.core.Tools` layer and delegates all other calls.
+namespace writ.subagent
+
+@derive(Copy)
+pub struct SubagentConfig {
+    pub max_prompt_chars: u64 = 12_000u64,
+    /// False keeps only the wrapped tools; subagent is opt-in via the profile.
+    pub enabled: bool = true,
+}
+
+@derive(std.Json)
+struct SubagentArgs {
+    pub prompt: str,
+}
+
+pub fn subagent_specs() -> Vec<writ.core.ToolSpec> {
+    [
+        writ.core.ToolSpec {
+            name: "subagent",
+            description: "Ask a focused subagent (fresh context, no tools) to analyze something and return a concise answer. Give it all needed context in the prompt.",
+            parameters: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete self-contained task for the subagent"}},"required":["prompt"]}"#,
+        },
+    ]
+}
+
+pub layer SubagentTools(move config: SubagentConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Model } {
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
+        if !config.enabled { return out }
+        let extra = subagent_specs()
+        for s in move extra {
+            out.push(s)
+        }
+        out
+    }
+
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        if !config.enabled || call.name != "subagent" {
+            return writ.core.Tools.call(call)
+        }
+        let args: SubagentArgs = try {
+            std.json.decode<SubagentArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
+        } catch {
+            std.json.Bad { .. } => return err_result(call, "subagent: invalid arguments; expected {\"prompt\": string}"),
+        }
+        let prompt: str = args.prompt.trim().clone()
+        if prompt.len() == 0u64 {
+            return err_result(call, "subagent: prompt is empty")
+        }
+        let clipped: str = if prompt.len() > config.max_prompt_chars {
+            let cut: u64 = prompt.floor_char_boundary(config.max_prompt_chars)
+            prompt[0..cut].clone()
+        } else {
+            prompt
+        }
+        let reply = try {
+            writ.core.Model.complete(writ.core.ModelRequest {
+                system: "You are a focused subagent working in a fresh context. Answer the task using only the information provided and your own reasoning. Be concise, factual, and say what is uncertain.",
+                messages: [writ.core.Message { role: .User, content: clipped }],
+                tools: [],
+            })?
+        } catch {
+            writ.core.ModelError { message, .. } => return err_result(call, "subagent model failed: ${message}"),
+        }
+        ok_result(call, reply.text)
+    }
+}
+
+priv fn ok_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
+    writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text.clone(), is_error: false }
+}
+
+priv fn err_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
+    writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text.clone(), is_error: true }
+}

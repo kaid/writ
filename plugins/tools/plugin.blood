@@ -1,0 +1,39 @@
+/// Manifest of the built-in tools plugin. Mirrors `writ.plugin.json`.
+namespace writ.tools
+
+pub const MANIFEST_JSON: str = r#"{
+  "id": "writ.tools",
+  "name": "Built-in coding tools",
+  "version": "0.1.0",
+  "kind": "tools",
+  "entry": "",
+  "description": "Minimal bash, read, edit and write tools implementing writ.core.Tools.",
+  "provides": ["tools.builtin"],
+  "requires": ["writ.core"],
+  "capabilities": ["fs", "process"],
+  "trusted": true
+}"#
+
+pub fn manifest() -> writ.core.Manifest {
+    try {
+        writ.core.Manifest.parse(MANIFEST_JSON)?
+    } catch {
+        std.json.Bad { .. } => fallback_manifest(),
+        writ.core.ManifestError { .. } => fallback_manifest(),
+    }
+}
+
+priv fn fallback_manifest() -> writ.core.Manifest {
+    writ.core.Manifest {
+        id: "writ.tools",
+        name: "Built-in coding tools",
+        version: "0.1.0",
+        kind: "tools",
+        entry: "",
+        description: "Minimal bash, read, edit and write tools implementing writ.core.Tools.",
+        provides: ["tools.builtin"],
+        needs_plugins: ["writ.core"],
+        capabilities: ["fs", "process"],
+        trusted: true,
+    }
+}

@@ -1,0 +1,79 @@
+/// Composition profile: selects which linked plugins and layer implementations the host uses.
+namespace writ.core
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct Profile {
+    /// Plugin ids this profile expects to be present in the manifest host.
+    pub plugins: Vec<str> = [],
+    /// `auto` (OpenCode when credentials exist, else echo), `opencode`, or `echo`.
+    pub model: str = "auto",
+    /// `builtin` (bash/read/edit/write) or `none`.
+    pub tools: str = "builtin",
+    /// `minimal` (the compact oppi/pi-style prompt).
+    pub prompt: str = "minimal",
+    /// `file` (JSONL persistence) or `memory`.
+    pub session: str = "file",
+    /// Tool approval policy: `off` (default, pi-like), `dangerous` (only risky bash), or `all`.
+    pub approval: str = "off",
+}
+
+@derive(std.Show, std.Eq)
+pub struct ProfileError {
+    pub message: str,
+}
+
+pub fn default_profile() -> Profile {
+    Profile {
+        plugins: ["writ.core", "writ.session", "writ.opencode", "writ.tools", "writ.codemode", "writ.tui"],
+        model: "auto",
+        tools: "builtin",
+        prompt: "minimal",
+        session: "file",
+    }
+}
+
+pub fn Profile.parse(json: str) -> Profile fails { std.json.Bad } {
+    std.json.decode<Profile>(json)?
+}
+
+pub fn Profile.has_plugin(p: Profile, id: str) -> bool {
+    for x in p.plugins {
+        if x == id { return true }
+    }
+    false
+}
+
+pub fn Profile.validate(p: Profile, host: PluginHost) -> () fails { ProfileError } {
+    for id in p.plugins {
+        if host.find(id) is .None {
+            fail ProfileError { message: "profile requires plugin ${id}, which is not compiled into this binary" }
+        }
+    }
+    if p.model != "auto" && p.model != "opencode" && p.model != "echo" {
+        fail ProfileError { message: "profile model must be auto, opencode or echo (got ${p.model})" }
+    }
+    if p.tools != "builtin" && p.tools != "none" {
+        fail ProfileError { message: "profile tools must be builtin or none (got ${p.tools})" }
+    }
+    if p.prompt != "minimal" {
+        fail ProfileError { message: "profile prompt must be minimal (got ${p.prompt})" }
+    }
+    if p.session != "file" && p.session != "memory" {
+        fail ProfileError { message: "profile session must be file or memory (got ${p.session})" }
+    }
+    if p.approval != "dangerous" && p.approval != "all" && p.approval != "off" {
+        fail ProfileError { message: "profile approval must be dangerous, all or off (got ${p.approval})" }
+    }
+    if p.model == "opencode" && !p.has_plugin("writ.opencode") {
+        fail ProfileError { message: "profile model opencode requires writ.opencode in plugins" }
+    }
+    if p.model == "echo" && !p.has_plugin("writ.core") {
+        fail ProfileError { message: "profile model echo requires writ.core in plugins" }
+    }
+    if p.tools == "builtin" && !p.has_plugin("writ.tools") {
+        fail ProfileError { message: "profile tools builtin requires writ.tools in plugins" }
+    }
+    if p.session == "file" && !p.has_plugin("writ.session") {
+        fail ProfileError { message: "profile session file requires writ.session in plugins" }
+    }
+}

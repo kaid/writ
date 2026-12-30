@@ -1,0 +1,19 @@
+/// `writ.codemode`: QuickJS Code Mode plugin. Vendors quickjs-ng core sources and exposes a
+/// single `codemode` tool backed by a fixed host API (`tools`, `searchTools`, `describeTool`,
+/// `describeNamespace`, `api`, `store/load`) over the active Tool registry.
+Package {
+    name: "writ.codemode"
+    version: "0.1.0"
+    caps: [.Fs, .Process, .Clock]
+    test_caps: [.Fs, .Process, .Clock]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+    ]
+    ffi: Ffi {
+        symbols: ["writ_cm_*"]
+        common: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["writ_codemode", "m"]
+        }
+    }
+}

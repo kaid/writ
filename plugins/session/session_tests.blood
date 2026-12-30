@@ -1,0 +1,168 @@
+namespace writ.session
+
+test "file session persists JSONL messages and reloads them" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/sess-1.jsonl", id: "sess-1" }
+        provide { FileSession(cfg) } {
+            assert writ.core.SessionStore.len() == 0u64
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "hi" })
+            writ.core.SessionStore.append(writ.core.Message {
+                role: .Assistant,
+                content: "hello",
+                reasoning: "thought",
+                tool_calls: [writ.core.ToolCall { id: "c1", name: "read", arguments: "{\"path\":\"a\"}" }],
+            })
+            writ.core.SessionStore.append(writ.core.Message { role: .Tool, content: "secret", tool_call_id: "c1", name: "read" })
+        }
+        let file_text: str = std.sys.Fs.read_text("/data/sess-1.jsonl")?
+        assert file_text.lines().len() == 3u64
+        assert file_text.contains("\"role\":\"User\"")
+        assert file_text.contains("\"reasoning\":\"thought\"")
+        let cfg2 = SessionConfig { path: "/data/sess-1.jsonl", id: "sess-1" }
+        provide { FileSession(cfg2) } {
+            assert writ.core.SessionStore.len() == 3u64
+            let ms = writ.core.SessionStore.messages()
+            assert ms[0].role is .User
+            assert ms[0].content == "hi"
+            assert ms[1].role is .Assistant
+            assert ms[1].reasoning == "thought"
+            assert ms[1].tool_calls[0].name == "read"
+            assert ms[2].role is .Tool
+            assert ms[2].tool_call_id == "c1"
+            writ.core.SessionStore.clear()
+            assert writ.core.SessionStore.len() == 0u64
+        }
+        assert std.sys.Fs.read_text("/data/sess-1.jsonl")? == ""
+    }
+}
+
+test "an empty path keeps the session in memory only" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "", id: "memory" }
+        provide { FileSession(cfg) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "hi" })
+            assert writ.core.SessionStore.len() == 1u64
+        }
+    }
+}
+
+test "resolve_session honours --session and --resume" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Env.Test.push_arg("writ")
+        std.sys.Env.Test.push_arg("--session")
+        std.sys.Env.Test.push_arg("named")
+        let cfg = resolve_session()
+        assert cfg.id == "named"
+        assert cfg.path == "/home/t/.writ/sessions/named.jsonl"
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Fs.make_dir_all("/home/t/.writ/sessions")?
+        std.sys.Fs.write("/home/t/.writ/sessions/sess-1.jsonl", std.bytes.of_str(""))?
+        std.sys.Fs.write("/home/t/.writ/sessions/sess-2.jsonl", std.bytes.of_str(""))?
+        std.sys.Env.Test.push_arg("writ")
+        std.sys.Env.Test.push_arg("--resume")
+        let cfg = resolve_session()
+        assert cfg.id == "sess-2"
+        assert cfg.path == "/home/t/.writ/sessions/sess-2.jsonl"
+    }
+}
+
+test "session control lists, resumes and creates sessions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Fs.make_dir_all("/data")?
+        let cfg = SessionConfig { path: "/data/a.jsonl", id: "a", dir: "/data" }
+        provide { FileSession(cfg) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "a1" })
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "a2" })
+            assert writ.core.SessionControl.current_id() == "a"
+            let initial = writ.core.SessionControl.list()
+            assert initial.len() == 1u64
+            assert initial[0].id == "a"
+            assert initial[0].messages == 2u64
+            assert initial[0].current
+
+            let new_id: str = writ.core.SessionControl.new_session()
+            assert new_id.len() > 0u64
+            assert new_id != "a"
+            assert writ.core.SessionControl.current_id() == new_id
+            assert writ.core.SessionStore.len() == 0u64
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "b1" })
+            let listed = writ.core.SessionControl.list()
+            assert listed.len() == 2u64
+            let saw_new = false
+            for item in listed {
+                if item.id == new_id { saw_new = item.current && item.messages == 1u64 }
+            }
+            assert saw_new
+
+            assert writ.core.SessionControl.resume("a")
+            assert writ.core.SessionControl.current_id() == "a"
+            assert writ.core.SessionStore.len() == 2u64
+            assert writ.core.SessionStore.messages()[0].content == "a1"
+            assert !writ.core.SessionControl.resume("missing")
+        }
+    }
+}
+
+test "file session replace swaps the log and persists it in one write" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/replace.jsonl", id: "replace" }
+        provide { FileSession(cfg) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "old one" })
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "old two" })
+            writ.core.SessionStore.replace([
+                writ.core.Message { role: .System, content: "summary" },
+                writ.core.Message { role: .User, content: "recent" },
+            ])
+            assert writ.core.SessionStore.len() == 2u64
+            let msgs = writ.core.SessionStore.messages()
+            assert msgs[0].role is .System
+            assert msgs[0].content == "summary"
+            assert msgs[1].content == "recent"
+        }
+        let file_text: str = std.sys.Fs.read_text("/data/replace.jsonl")?
+        assert file_text.lines().len() == 2u64
+        assert file_text.contains("summary")
+        assert file_text.contains("recent")
+        assert !file_text.contains("old one")
+    }
+}
+
+test "branch_to copies a prefix into a new session and keeps the old session file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Fs.make_dir_all("/data")?
+        let cfg = SessionConfig { path: "/data/main.jsonl", id: "main", dir: "/data" }
+        provide { FileSession(cfg) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "u1" })
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "a1" })
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "u2" })
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "a2" })
+            let rep = writ.core.SessionControl.branch_to(2u64)?
+            assert rep.removed == 2u64
+            assert rep.remaining == 2u64
+            let new_id: str = writ.core.SessionControl.current_id()
+            assert new_id != "main"
+            assert writ.core.SessionStore.len() == 2u64
+            let ms = writ.core.SessionStore.messages()
+            assert ms[0].content == "u1"
+            assert ms[1].content == "a1"
+            let files = std.sys.Fs.list("/data")?
+            assert files.len() == 2u64
+        }
+        let old: str = std.sys.Fs.read_text("/data/main.jsonl")?
+        assert old.lines().len() == 4u64
+        let new_id = "main-b-"
+        let files = std.sys.Fs.list("/data")?
+        let branch = ""
+        for f in files { if f.name.starts_with(new_id) { branch = f.name.clone() } }
+        assert branch.len() > 0u64
+        let branch_text = std.sys.Fs.read_text(std.path.join("/data", branch))?
+        assert branch_text.lines().len() == 2u64
+        assert branch_text.contains("u1")
+        assert !branch_text.contains("u2")
+    }
+}
