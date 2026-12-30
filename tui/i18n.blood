@@ -93,11 +93,6 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "btn.retry" { return pick(zh, "Retry", "重试") }
     if key == "btn.cancel" { return pick(zh, "Cancel", "取消") }
     if key == "jump.latest" { return pick(zh, "↓ Jump to latest message · Ctrl+End", "↓ 跳到最新消息 · Ctrl+End") }
-    if key == "hint.send" { return pick(zh, "send", "发送") }
-    if key == "hint.complete" { return pick(zh, "complete", "补全") }
-    if key == "hint.effort" { return pick(zh, "effort", "effort") }
-    if key == "hint.stop" { return pick(zh, "stop", "停止") }
-    if key == "hint.clear" { return pick(zh, "clear", "清空") }
     if key == "slash.help" { return pick(zh, "/help — list commands and keys", "/help — 查看命令和快捷键") }
     if key == "slash.model" { return pick(zh, "/model — switch model (provider/model)", "/model — 切换模型（provider/model）") }
     if key == "slash.provider" { return pick(zh, "/provider — switch active provider", "/provider — 切换激活的 provider") }

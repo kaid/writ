@@ -1815,30 +1815,6 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
             }
         }
 
-        // Key hints.
-        v.row_keyed("hints", width: .Fill, height: .fixed(1), padding: .x(1), background: th.base) { v =>
-            let key_st: tui.Style = .{ foreground: th.accent.foreground, bold: true }
-            let txt_st: tui.Style = .{ foreground: th.faint.foreground }
-            let hint_send: str = " ${tr(s.lang, "hint.send")}  "
-            let hint_complete: str = " ${tr(s.lang, "hint.complete")}  "
-            let hint_effort: str = " ${tr(s.lang, "hint.effort")}  "
-            let hint_ctrl_c: str = if s.busy {
-                " ${tr(s.lang, "hint.stop")}"
-            } else {
-                " ${tr(s.lang, "hint.clear")}"
-            }
-            v.rich { v =>
-                v.span("Enter", key_st)
-                v.span(hint_send, txt_st)
-                v.span("Tab", key_st)
-                v.span(hint_complete, txt_st)
-                v.span("Ctrl-T", key_st)
-                v.span(hint_effort, txt_st)
-                v.span("Ctrl-C", key_st)
-                v.span(hint_ctrl_c, txt_st)
-            }
-        }
-
         draw_selection(mut v, s, th)
         draw_undo_buttons(mut v, s, th)
         draw_jump_indicator(mut v, s, th)
