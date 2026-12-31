@@ -19,6 +19,7 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 | `writ.core.JobMetadataStore` | `NoJobMetadata` (inert), `writ.store.SqliteJobMetadata` | optional derived job records (`JobRecord`: id/owner/kind/label/status/exit code/pid/log path/cursor); written on register/settle only |
 | `writ.core.JobRunner` | `NoJobRunner` (inert), `writ.background.QueueJobRunner` | data-only queue of background tool tasks (`JobTask`: id/kind/tool/arguments) drained by the frontend's runner task, which executes `writ.core.Tools.call` and settles the job (`codemode` / `subagent` `run_in_background`) |
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction; drains pending background-job completion notices (`writ.core.Jobs.take_notices`) at step boundaries as user messages |
+| `writ.core.Inbox` *(design draft)* | `NoInbox` (inert), future `DefaultInbox` over the session log | durable pending input (`next-step` steering / injected context, `next-turn` queued prompts): `deliver`/`state`/`claim`/`return_claim`/`replace`/`remove`; see [INBOX.md](INBOX.md) |
 | `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
 
 TUI startup activates **every** provider whose credential is reachable: OpenCode when its
@@ -32,6 +33,10 @@ credential-backed routes. Tools are always the built-in layer in the current com
 Today's wiring is static (Blood compiles trusted plugins into the binary). The manifest host is
 the contract for composition and validation; a future CLI/profile loader can use it to select
 and check plugins before `provide` runs.
+
+Pending input admission (human prompts, mid-turn steering, job notices, injected context) is
+being consolidated into the `Inbox` seam described in [INBOX.md](INBOX.md); that document also
+records the current split and the migration phases.
 
 ## Plugins and manifests (trusted)
 
