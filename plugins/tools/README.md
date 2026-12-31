@@ -8,14 +8,19 @@ Built-in coding tools (`bash`, `read`, `read_image`, `edit`, `write`). Part of [
 
 - `bash` — fresh shell in the working directory, default 300 s timeout (`timeout` seconds, capped
   at 24 h), combined stdout/stderr, head+tail clip at 12,000 chars, exit/timeout notes. Output is
-  captured through a file, and timeouts abort only the foreground shell (not its process group),
-  so background jobs started with `nohup CMD > log 2>&1 &` survive both normal return and
-  timeout (OPPI-style). When output exceeds 12,000 chars the complete output is saved to
-  `/tmp/writ-output/bash-<ns>.log` and the inline marker names the file plus `grep -n` /
-  `sed -n 'START,ENDp'` hints. Common argument aliases are accepted (`cmd` for bash,
-  `file_path`/`filePath`/`filename`/`file`/`absolute_path` for path, `old_string`/`new_string`/
-  `old`/`new` for edit fields, `contents`/`text`/`data` for write content); missing required
-  arguments report the parameter name and expected signature.
+  captured through a file (`/tmp/writ-output/.writ-bash-<ns>.log`); above 4 MiB the tool reads a
+  bounded head/tail preview instead of loading the file, and long output is copied to
+  `/tmp/writ-output/bash-<ns>.log` with `grep -n` / `sed -n 'START,ENDp'` hints.
+  **With `writ.core.Jobs` composed** (the `writ.background` plugin) every call is a job: the
+  schema advertises `run_in_background: true` (returns the job id at once, no timeout), a
+  foreground command that outlives its timeout is *promoted* to the background job instead of
+  being killed (same id, `job_output` collects it), and the shell wrapper writes the exit code to
+  `<capture>.exit` with an `EXIT` trap so a detached job settles after the tool returned. Without
+  a job registry the tool is foreground-only and a timeout aborts the foreground shell (not its
+  process group), so `nohup CMD > log 2>&1 &` jobs survive. Common argument aliases are accepted
+  (`cmd` for bash, `file_path`/`filePath`/`filename`/`file`/`absolute_path` for path,
+  `old_string`/`new_string`/`old`/`new` for edit fields, `contents`/`text`/`data` for write
+  content); missing required arguments report the parameter name and expected signature.
 - `read` — UTF-8 text, 1-based `offset` and `limit` (default 2000 lines), clipped output. Text
   only: when the bytes turn out to be an image, the error names the format and size and points at
   `read_image`.

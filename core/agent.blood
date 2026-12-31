@@ -364,7 +364,7 @@ priv fn run_loop_inner(
     config: CompactionConfig,
     initial_prompt: Option<u64>,
     initial_cut_seq: u64,
-) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, std.sys.Clock } fails { LoopError } {
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Jobs, std.sys.Clock } fails { LoopError } {
     let prompt: str = user.trim().clone()
     if prompt.len() == 0 {
         fail LoopError { message: "prompt is empty" }
@@ -389,6 +389,14 @@ priv fn run_loop_inner(
     while !finished && (max_steps == 0u64 || steps < max_steps) {
         if cancelled() {
             fail LoopError { message: "cancelled", cancelled: true }
+        }
+        // Step boundary: deliver pending background-job completion notices as user messages.
+        // Appending here (the previous step's tool results are already in the log) keeps
+        // tool-call/result pairs intact; nothing appends to the log mid-step.
+        let pending_notices: Vec<str> = Jobs.take_notices("")
+        for notice in pending_notices {
+            SessionStore.append(Message { role: .User, content: notice.clone() })
+            on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
         }
         let view: CompactionView = build_compaction_view(cwd)
         let tail: u64 = if actual_prompt is .Some(_) {
@@ -661,7 +669,7 @@ priv fn run_loop(
     config: CompactionConfig,
     initial_prompt: Option<u64>,
     initial_cut_seq: u64,
-) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, std.sys.Clock } fails { LoopError } {
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Jobs, std.sys.Clock } fails { LoopError } {
     let baseline_seq: u64 = next_event_seq(SessionStore.events())
     let outcome: Result<TurnReport, LoopError> = try {
         Result.Ok(run_loop_inner(user, cwd, on_event, cancelled, approve, policy, max_steps, config, initial_prompt, initial_cut_seq)?)
@@ -715,7 +723,7 @@ priv fn release_loop_bool(move s: std.sync.Shared<std.sync.Mutex<bool>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
-pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, std.sys.Clock } {
+pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Jobs, std.sys.Clock } {
     let retry_policy_state: std.sync.Shared<std.sync.Mutex<RetryPolicy>> = std.sync.Shared.new_mutex<RetryPolicy>(RetryPolicy {})
     let max_steps_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(MAX_STEPS)
     let compact_limit_state: std.sync.Shared<std.sync.Mutex<Option<u64>>> = std.sync.Shared.new_mutex<Option<u64>>(Option.None)

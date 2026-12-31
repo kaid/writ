@@ -22,6 +22,15 @@ implementation; no FFI is required.
 - `remove_session(path, id) -> bool`
 - `save_session_prefs(path, session_id, provider, model, effort) -> bool`
 - `load_session_prefs(path, session_id) -> Option<StoredPrefs>`
+- `save_job(path, StoredJob)`, `load_job(path, id) -> Option<StoredJob>`,
+  `list_jobs(path, owner) -> Vec<StoredJob>`, `remove_job(path, id) -> bool`,
+  `prune_jobs(path, now_ms, max_age_ms, max_count) -> u64`, `job_schema_version(path) -> u64`
+
+Layers: `SqliteMetadataStore(path)` implements `writ.core.SessionMetadata` +
+`writ.core.ModelCatalogCache`; `SqliteJobMetadata(path)` implements `writ.core.JobMetadataStore`
+(the `jobs` table). Schema version 2 adds `jobs` and `schema_meta` (`schema_version` row);
+additive `CREATE TABLE IF NOT EXISTS` statements bring an older database forward, and any
+column-level change must add an explicit migration step there.
 
 ## Guidance for jobs and other metadata
 
@@ -37,19 +46,19 @@ backend, and session listing falls back to scanning JSONL. Preferences no longer
 - **Live job registry stays in memory** (`core/jobs.blood` / its implementation layer). It is the
   authority while the process lives: pid, process status, output ring/cursor, cancellation,
   wait/read. Do not round-trip live process state through SQLite on every poll.
-- **Canonical conversation stays in the session log.** Job lifecycle events that the model must
-  see or replay (`job/registered`, `job/settled` or completion notices) belong in
-  `SessionStore.append_event(...)` as versioned `SessionEvent` payloads (with defaulted JSON
-  fields so old logs decode unchanged). They must go through `SessionStore`, never by touching
-  `.jsonl` directly, and must survive `project_log` / compaction as non-message events unless a
-  surface message is intentionally injected.
-- **Derived job metadata is optional persistence.** If jobs should survive a TUI/process restart
-  for inspection (id, owner session id, kind, label, status, detail/exit code, pid, started_at,
-  finished_at, log path, read cursor), add a narrow metadata API (`JobMetadataStore` or
-  equivalent seam) with layers such as `NoJobStore` (default/memory), legacy JSON, and a future
-  `SqliteJobStore` backed by `writ.store`. `writ.session`/`writ.openai`/`writ.background` should
-  depend on that seam, not on `bsqlite` directly. `writ.store` is currently the backend under
-  construction; extend it with `job_*` functions/schema rather than adding another SQLite opener.
+- **Canonical conversation stays in the session log.** Job lifecycle records live in
+  `SessionStore.append_event(...)` as versioned `SessionEvent` payloads: `EVENT_JOB = "job"` with
+  a defaulted `job: Option<JobEventRecord>` field (`job/registered` / `job/settled`, JSON fields
+  defaulted so old logs decode unchanged; `project_log` ignores non-message kinds). They go
+  through `SessionStore`, never by touching `.jsonl` directly. The model-facing completion notice
+  is a separate `EVENT_MESSAGE` the loop injects; the `job/*` records cost no context tokens.
+  The registry seam + record shape live in `core/jobs.blood`; `LocalJobs` appends the records on
+  register/settlement (and the completion notice is built at settlement / taken by the loop).
+- **Derived job metadata is optional persistence.** `writ.core.JobMetadataStore` is the narrow
+  seam (`list(owner)` / `get` / `save` / `remove` / `prune`), with `NoJobMetadata` as the inert
+  default and `SqliteJobMetadata(path)` backed by this package's `jobs` table (the `job_*`
+  functions above). `plugins/background` depends on the seam only — never on `bsqlite` or
+  `writ.store` — and writes a record on register/settlement, never on poll/read.
 - **Do not persist large output blobs in metadata.** Keep output in the job log file
   (`~/.writ/jobs/<id>.log`) and keep runtime cursors/ring in the registry; persist at most the log
   path, final status/exit code and maybe a bounded tail/fingerprint.

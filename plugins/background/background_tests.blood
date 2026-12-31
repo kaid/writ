@@ -9,48 +9,641 @@ layer InnerTools: writ.core.Tools {
     }
 }
 
-test "background specs wrap the inner tools and delegate others" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, InnerTools, BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+/// Fixed session owner for the job tools' `job_list`.
+layer TestSessionControl: writ.core.SessionControl {
+    fn current_id() -> str { "sess-1" }
+    fn list() -> Vec<writ.core.SessionInfo> { [] }
+    fn resume(id: str) -> bool { let _ = id; false }
+    fn new_session() -> str { "sess-1" }
+    fn branch_to(index: u64) -> writ.core.RewindReport fails { writ.core.SessionRewindError } {
+        let _ = index
+        fail writ.core.SessionRewindError { message: "test" }
+    }
+}
+
+/// In-memory `JobMetadataStore` capturing the records the registry writes.
+layer CaptureStore: writ.core.JobMetadataStore {
+    let records: std.sync.Shared<std.sync.Mutex<Vec<writ.core.JobRecord>>> = std.sync.Shared.new_mutex<Vec<writ.core.JobRecord>>([])
+    defer release_capture(move records);
+
+    fn list(owner: str) -> Vec<writ.core.JobRecord> {
+        std.sync.Shared.with_mutex(records, { rs =>
+            let out: Vec<writ.core.JobRecord> = []
+            for r in rs {
+                if owner.len() == 0u64 || r.owner == owner { out.push(r.clone()) }
+            }
+            out
+        })
+    }
+    fn get(id: str) -> Option<writ.core.JobRecord> {
+        std.sync.Shared.with_mutex(records, { rs =>
+            let found: Option<writ.core.JobRecord> = Option.None
+            for r in rs {
+                if r.id == id { found = Option.Some(r.clone()) }
+            }
+            found
+        })
+    }
+    fn save(record: writ.core.JobRecord) {
+        std.sync.Shared.with_mutex(records, { mut rs =>
+            let next: Vec<writ.core.JobRecord> = []
+            let replaced: bool = false
+            for r in rs {
+                if r.id == record.id {
+                    next.push(record.clone())
+                    replaced = true
+                } else {
+                    next.push(r.clone())
+                }
+            }
+            if !replaced { next.push(record.clone()) }
+            rs = next
+        })
+    }
+    fn remove(id: str) -> bool {
+        std.sync.Shared.with_mutex(records, { mut rs =>
+            let next: Vec<writ.core.JobRecord> = []
+            let removed: bool = false
+            for r in rs {
+                if r.id == id { removed = true } else { next.push(r.clone()) }
+            }
+            rs = next
+            removed
+        })
+    }
+    fn prune(now_ms: u64, max_age_ms: u64, max_count: u64) -> u64 {
+        let _ = now_ms
+        let _ = max_age_ms
+        let _ = max_count
+        0u64
+    }
+}
+
+priv fn release_capture(move s: std.sync.Shared<std.sync.Mutex<Vec<writ.core.JobRecord>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+test "job tools wrap the inner tools and delegate others" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, InnerTools, TestSessionControl, writ.core.NoJobMetadata, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let specs = writ.core.Tools.specs()
         assert specs.len() == 4u64
         assert specs[0].name == "inner"
-        assert specs[1].name == "bg_start"
-        assert specs[2].name == "bg_status"
-        assert specs[3].name == "bg_kill"
+        assert specs[1].name == "job_output"
+        assert specs[2].name == "job_list"
+        assert specs[3].name == "job_kill"
         let delegated = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "inner", arguments: "{}" })
         assert !delegated.is_error
         assert delegated.content == "inner:inner"
     }
 }
 
-test "bg_start, bg_status and bg_kill manage a detached job" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, InnerTools, BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
-        let start = writ.core.Tools.call(writ.core.ToolCall { id: "s", name: "bg_start", arguments: r#"{"command":"sleep 5"}"# })
-        assert !start.is_error
-        assert start.content.contains("Started background job job-")
-        let marker = "Started background job "
-        let pos = start.content.find(marker)?
-        let rest: str = start.content[pos + marker.len()..start.content.len()].clone()
-        let stop_at: u64 = rest.find(" (pid")?
-        let id: str = rest[0..stop_at].clone()
-        assert id.starts_with("job-")
-        let list = writ.core.Tools.call(writ.core.ToolCall { id: "l", name: "bg_status", arguments: "{}" })
-        assert !list.is_error
-        assert list.content.contains("sleep 5")
-        assert list.content.contains("running")
-        let board = writ.core.JobBoard.list()
-        assert board.len() == 1u64
-        assert board[0].id == id
-        assert board[0].running
-        assert writ.core.JobBoard.poll().len() == 0u64
-        let one = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "bg_status", arguments: "{\"id\":\"${id}\"}" })
-        assert !one.is_error
-        assert one.content.contains("running")
-        assert one.content.contains("sleep 5")
-        let kill = writ.core.Tools.call(writ.core.ToolCall { id: "k", name: "bg_kill", arguments: "{\"id\":\"${id}\"}" })
-        assert !kill.is_error
-        assert kill.content.contains("SIGTERM sent") || kill.content.contains("not running")
-        let missing = writ.core.Tools.call(writ.core.ToolCall { id: "m", name: "bg_status", arguments: r#"{"id":"job-missing"}"# })
+test "NoJobs and NoJobMetadata are inert" {
+    provide { writ.core.NoJobs, writ.core.NoJobMetadata } {
+        assert !writ.core.Jobs.available()
+        assert writ.core.Jobs.register("bash", "x", "o", false, "durable", "") is .None
+        assert writ.core.Jobs.list("o").len() == 0u64
+        assert writ.core.Jobs.get("bash-1") is .None
+        assert writ.core.Jobs.kill("bash-1", "") is .Unknown
+        assert writ.core.Jobs.poll("o").len() == 0u64
+        assert writ.core.Jobs.read("bash-1").chunks.len() == 0u64
+        assert writ.core.JobMetadataStore.list("o").len() == 0u64
+        assert !writ.core.JobMetadataStore.remove("x")
+        assert writ.core.JobMetadataStore.prune(0u64, 0u64, 0u64) == 0u64
+    }
+}
+
+test "registry lifecycle: register, output ring, cursors, owner, kill, settle, poll" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, InnerTools, TestSessionControl, writ.core.NoJobMetadata, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let id_opt = writ.core.Jobs.register("bash", "sleep 5", "sess-1", false, "durable", "/tmp/writ-bg-test/bash-1.log")
+        assert id_opt is .Some("bash-1")
+        let id: str = "bash-1"
+        writ.core.Jobs.append(id, "hello\n", "stdout")
+        writ.core.Jobs.append(id, "oops\n", "stderr")
+        writ.core.Jobs.append(id, "preparing\n", "log")
+        writ.core.Jobs.progress(id, "3/10")
+
+        // owner fencing + label/kind
+        assert writ.core.Jobs.list("sess-1").len() == 1u64
+        assert writ.core.Jobs.list("sess-2").len() == 0u64
+        assert writ.core.Jobs.list("sess-1")[0u64].kind == "bash"
+
+        // model tool list
+        let listed = writ.core.Tools.call(writ.core.ToolCall { id: "l", name: "job_list", arguments: "{}" })
+        assert !listed.is_error
+        assert listed.content == "bash-1 [bash] running — sleep 5"
+
+        // consuming read: stdout + stderr section + status line; log narration hidden
+        let first = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: r#"{"job_id":"bash-1"}"# })
+        assert !first.is_error
+        assert first.content.contains("hello")
+        assert first.content.contains("[stderr]\noops")
+        assert !first.content.contains("preparing")
+        assert first.content.contains("[status: running")
+        assert first.content.contains("3/10")
+        // second read is the empty delta
+        let second = writ.core.Tools.call(writ.core.ToolCall { id: "o2", name: "job_output", arguments: r#"{"job_id":"bash-1"}"# })
+        assert second.content.contains("(no new output)")
+
+        // non-consuming observer read from offset 0 still sees everything
+        let observed = writ.core.Jobs.read_at(id, 0u64)
+        assert observed.chunks.len() == 3u64
+        assert observed.next == 21u64
+
+        // kill requests cancellation; the producer sees it and status becomes stopping
+        let killed = writ.core.Tools.call(writ.core.ToolCall { id: "k", name: "job_kill", arguments: r#"{"job_id":"bash-1","reason":"not needed"}"# })
+        assert !killed.is_error
+        assert killed.content == "requested cancellation of job bash-1"
+        assert writ.core.Jobs.cancel_requested(id)
+        assert writ.core.Jobs.get(id) is .Some(info) && info.status is .Stopping
+        let stopping = writ.core.Tools.call(writ.core.ToolCall { id: "o3", name: "job_output", arguments: r#"{"job_id":"bash-1"}"# })
+        assert stopping.content.contains("[status: stopping")
+
+        // producer settles; the registry emits exactly one Settled event for this owner
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let settled = writ.core.Jobs.get(id)
+        assert settled is .Some(info) && info.status is .Completed && info.finished_at > 0u64
+        let events = writ.core.Jobs.poll("sess-1")
+        assert events.len() > 0u64
+        let settled_events = 0u64
+        for ev in events {
+            match ev {
+                .Settled { job, cause, awaited } => {
+                    assert job.status is .Completed
+                    assert cause == "producer"
+                    assert !awaited
+                    settled_events += 1u64
+                }
+                _ => (),
+            }
+        }
+        assert settled_events == 1u64
+        assert writ.core.Jobs.poll("sess-1").len() == 0u64
+        let done = writ.core.Tools.call(writ.core.ToolCall { id: "o4", name: "job_output", arguments: r#"{"job_id":"bash-1"}"# })
+        assert done.content.contains("(no new output)")
+        assert done.content.contains("[status: completed · exit code: 0")
+
+        // killing a settled job reports its terminal state
+        let again = writ.core.Tools.call(writ.core.ToolCall { id: "k2", name: "job_kill", arguments: r#"{"job_id":"bash-1"}"# })
+        assert !again.is_error
+        assert again.content == "job bash-1 is already completed"
+
+        // unknown ids
+        let missing = writ.core.Tools.call(writ.core.ToolCall { id: "m", name: "job_output", arguments: r#"{"job_id":"bash-9"}"# })
         assert missing.is_error
+        let missing_kill = writ.core.Tools.call(writ.core.ToolCall { id: "m2", name: "job_kill", arguments: r#"{"job_id":"bash-9"}"# })
+        assert missing_kill.is_error
+    }
+}
+
+test "result is delivered exactly once and retention marks lossy reads" {
+    provide { writ.core.MemorySession, std.sys.SystemProcess, std.sys.MemFs, writ.core.NoJobMetadata, std.sys.Clock = std.sys.Clock.Live, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let id: str = match writ.core.Jobs.register("codemode", "script", "sess-1", false, "process", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert id == "codemode-1"
+        // a chunk larger than the live retention cap evicts itself; the small tail survives
+        let big: str = "x"
+        let i = 0u64
+        while i < 300_000u64 { big.push("x"); i += 1u64 }
+        writ.core.Jobs.append(id, big, "stdout")
+        writ.core.Jobs.append(id, "tail\n", "stdout")
+        let from_zero = writ.core.Jobs.read_at(id, 0u64)
+        assert from_zero.lossy
+        assert from_zero.chunks.len() == 1u64
+        assert from_zero.chunks[0u64].text == "tail\n"
+
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "ok", exit_code: Option.None, result: Option.Some("final answer") })
+        let first = writ.core.Jobs.read(id)
+        assert first.chunks.len() == 1u64
+        assert first.result is .Some("final answer")
+        assert first.job is .Some(info) && info.status is .Completed
+        let second = writ.core.Jobs.read(id)
+        assert second.result is .None
+        assert second.chunks.len() == 0u64
+    }
+}
+
+test "attached foreground jobs stay hidden until detached" {
+    provide { writ.core.MemorySession, std.sys.SystemProcess, std.sys.MemFs, writ.core.NoJobMetadata, std.sys.Clock = std.sys.Clock.Live, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let id: str = match writ.core.Jobs.register("bash", "sleep 9", "sess-1", true, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert id == "bash-1"
+        assert writ.core.Jobs.list("sess-1").len() == 0u64
+        assert writ.core.Jobs.detach(id)
+        assert writ.core.Jobs.list("sess-1").len() == 1u64
+        assert !writ.core.Jobs.detach(id)
+    }
+}
+
+test "capturing metadata store receives the register and settle records" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, CaptureStore, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert id == "bash-1"
+        let registered = writ.core.JobMetadataStore.list("sess-1")
+        assert registered.len() == 1u64
+        assert registered[0u64].status == "running"
+        assert registered[0u64].log_path == "/tmp/writ-bg-test/bash-1.log"
+        assert registered[0u64].kind == "bash"
+        writ.core.Jobs.set_pid(id, 77u64)
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Failed, detail: "exit code: 2", exit_code: Option.Some(2i64) })
+        assert writ.core.Jobs.get(id) is .Some(info) && info.status is .Failed
+        let settled = writ.core.JobMetadataStore.list("sess-1")
+        assert settled.len() == 1u64
+        assert settled[0u64].status == "failed"
+        assert settled[0u64].exit_code is .Some(2i64)
+        assert settled[0u64].pid == 77u64
+        assert settled[0u64].finished_at > 0u64
+        assert writ.core.JobMetadataStore.list("sess-2").len() == 0u64
+    }
+}
+
+
+/// Poll until the job settles (or a bounded wait elapses); shared by the producer tests.
+priv fn wait_terminal(owner: str, id: str, tries: u64) -> writ.core.JobInfo needs { std.sys.Clock, writ.core.Jobs } {
+    let i = 0u64
+    while i < tries {
+        let _ = writ.core.Jobs.poll(owner)
+        match writ.core.Jobs.get(id) {
+            .Some(info) => if writ.background.is_terminal(info.status) { return info },
+            .None => (),
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+        i += 1u64
+    }
+    match writ.core.Jobs.get(id) {
+        .Some(info) => info,
+        .None => writ.core.JobInfo { id: "" },
+    }
+}
+
+test "bash runs as a job: run_in_background returns an id, the pump settles it from the exit sidecar" {
+    provide {
+        writ.core.MemorySession,
+        writ.core.NoJobMetadata,
+        TestSessionControl,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock = std.sys.Clock.Live,
+        writ.tools.BuiltinTools("/tmp"),
+        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+    } {
+        let started = writ.core.Tools.call(writ.core.ToolCall {
+            id: "s",
+            name: "bash",
+            arguments: r#"{"command":"printf 'bg-out\n'; exit 3","run_in_background":true}"#,
+        })
+        assert !started.is_error
+        assert started.content.contains("started background job bash-1")
+        let id: str = "bash-1"
+        let info = wait_terminal("sess-1", id, 120u64)
+        assert writ.background.is_terminal(info.status)
+        assert info.status is .Failed
+        assert info.detail == "exit code: 3"
+        assert info.exit_code is .Some(3i64)
+        let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"bash-1\"}" })
+        assert read.content.contains("bg-out")
+        assert read.content.contains("[status: failed · exit code: 3")
+    }
+}
+
+test "bash foreground timeout promotes the running command instead of killing it" {
+    provide {
+        writ.core.MemorySession,
+        writ.core.NoJobMetadata,
+        TestSessionControl,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock = std.sys.Clock.Live,
+        writ.tools.BuiltinTools("/tmp"),
+        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+    } {
+        let promoted = writ.core.Tools.call(writ.core.ToolCall {
+            id: "p",
+            name: "bash",
+            arguments: r#"{"command":"sleep 1; printf 'promoted-done\n'","timeout":1}"#,
+        })
+        assert !promoted.is_error
+        assert promoted.content.contains("still running as background job bash-1")
+        let jobs = writ.core.Jobs.list("sess-1")
+        assert jobs.len() == 1u64
+        assert jobs[0].id == "bash-1"
+        assert !jobs[0].attached
+        let info = wait_terminal("sess-1", "bash-1", 160u64)
+        assert info.status is .Completed
+        assert info.exit_code is .Some(0i64)
+        let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"bash-1\"}" })
+        assert read.content.contains("promoted-done")
+        assert read.content.contains("[status: completed · exit code: 0")
+    }
+}
+
+test "job_kill reaches a detached bash job and settles it as killed" {
+    provide {
+        writ.core.MemorySession,
+        writ.core.NoJobMetadata,
+        TestSessionControl,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock = std.sys.Clock.Live,
+        writ.tools.BuiltinTools("/tmp"),
+        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+    } {
+        let started = writ.core.Tools.call(writ.core.ToolCall {
+            id: "s",
+            name: "bash",
+            arguments: r#"{"command":"sleep 30","run_in_background":true}"#,
+        })
+        assert !started.is_error
+        let killed = writ.core.Tools.call(writ.core.ToolCall { id: "k", name: "job_kill", arguments: "{\"job_id\":\"bash-1\",\"reason\":\"not needed\"}" })
+        assert !killed.is_error
+        assert killed.content == "requested cancellation of job bash-1"
+        let info = wait_terminal("sess-1", "bash-1", 160u64)
+        assert info.status is .Killed
+        assert info.detail == "killed"
+    }
+}
+
+test "producer log pull is bounded per chunk and resumes at the exact byte offset" {
+    provide { std.sys.MemFs } {
+        let body: str = ""
+        let i = 0u64
+        while i < 400u64 {
+            body.push("abcdefghij")
+            i += 1u64
+        }
+        std.sys.Fs.write("/spill.log", std.bytes.of_str(body))?
+        let first: str = read_log_chunk("/spill.log", 0u64, 128u64)
+        assert first.len() == 128u64
+        assert first == body[0u64..128u64].clone()
+        let second: str = read_log_chunk("/spill.log", 128u64, 64u64)
+        assert second.len() == 64u64
+        assert read_log_chunk("/spill.log", 4_000u64, 64u64) == ""
+    }
+}
+
+test "completion notice carries unread output inline once and spends the read" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        writ.core.Jobs.append(id, "hello\n", "stdout")
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let notices = writ.core.Jobs.take_notices("")
+        assert notices.len() == 1u64
+        assert notices[0u64].contains("background job bash-1 (bash: make) finished")
+        assert notices[0u64].contains("[status: completed · exit code: 0")
+        assert notices[0u64].contains("Output:\nhello")
+        // taken exactly once
+        assert writ.core.Jobs.take_notices("").len() == 0u64
+        // the inline notice spent the consuming read: job_output has nothing left to add
+        let read = writ.core.Jobs.read(id)
+        assert read.chunks.len() == 0u64
+        assert read.result is .None
+        // owner scoping: another session has no notices, an empty owner takes everybody's
+        let id2: str = match writ.core.Jobs.register("bash", "other", "sess-2", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        writ.core.Jobs.settle(id2, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        assert writ.core.Jobs.take_notices("sess-1").len() == 0u64
+        assert writ.core.Jobs.take_notices("sess-2").len() == 1u64
+    }
+}
+
+test "oversized output notice points at job_output and leaves the read intact" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, TestSessionControl, InnerTools, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let id: str = match writ.core.Jobs.register("bash", "big", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let big: str = ""
+        let i = 0u64
+        while i < 300u64 {
+            big.push("0123456789")
+            i += 1u64
+        }
+        writ.core.Jobs.append(id, big, "stdout")
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let notices = writ.core.Jobs.take_notices("")
+        assert notices.len() == 1u64
+        assert notices[0u64].contains("Output exceeds the inline limit; collect it with job_output")
+        assert !notices[0u64].contains("0123456789")
+        // the read was not consumed: job_output still delivers the output
+        let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"bash-1\"}" })
+        assert read.content.contains("0123456789")
+        assert read.content.contains("[status: completed · exit code: 0")
+    }
+}
+
+test "reading a terminal job through job_output suppresses its notice" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, TestSessionControl, InnerTools, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        writ.core.Jobs.append(id, "xyz\n", "stdout")
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"bash-1\"}" })
+        assert read.content.contains("xyz")
+        assert writ.core.Jobs.take_notices("").len() == 0u64
+    }
+}
+
+test "job lifecycle records go through SessionStore as non-message events" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert id == "bash-1"
+        assert writ.core.SessionStore.messages().len() == 0u64
+        writ.core.Jobs.append(id, "out\n", "stdout")
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Failed, detail: "exit code: 2", exit_code: Option.Some(2i64) })
+        let records = writ.core.job_records(writ.core.SessionStore.events())
+        assert records.len() == 2u64
+        assert records[0u64].event == "registered"
+        assert records[0u64].job_id == "bash-1"
+        assert records[0u64].owner == "sess-1"
+        assert records[1u64].event == "settled"
+        assert records[1u64].status == "failed"
+        assert records[1u64].detail == "exit code: 2"
+        assert records[1u64].exit_code is .Some(2i64)
+        assert records[1u64].cause == "producer"
+        assert records[1u64].finished_at > 0u64
+        // non-message events never reach the projection (model messages stay empty)
+        assert writ.core.SessionStore.messages().len() == 0u64
+        // a killed job records the kill cause
+        let id2: str = match writ.core.Jobs.register("bash", "long", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let _ = writ.core.Jobs.kill(id2, "not needed")
+        writ.core.Jobs.settle(id2, writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.None })
+        let after = writ.core.job_records(writ.core.SessionStore.events())
+        assert after[after.len() - 1u64].cause == "kill"
+        assert after[after.len() - 1u64].status == "killed"
+    }
+}
+
+test "the agent loop drains a pending completion notice into the conversation at a step boundary" {
+    provide {
+        writ.core.MemorySession,
+        writ.core.NoTools,
+        writ.core.MinimalPrompt,
+        writ.core.EchoModel,
+        writ.core.PiCompactionStrategy,
+        writ.core.PiSummarizer,
+        writ.core.NoJobMetadata,
+        TestSessionControl,
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock = std.sys.Clock.Live,
+        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }),
+        writ.core.DefaultLoop,
+    } {
+        let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        writ.core.Jobs.append(id, "built\n", "stdout")
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let report = writ.core.AgentLoop.run_turn("hello", "/tmp")?
+        assert report.steps >= 1u64
+        let msgs = writ.core.SessionStore.messages()
+        assert msgs.len() == 3u64
+        assert msgs[0u64].role is .User
+        assert msgs[0u64].content == "hello"
+        assert msgs[1u64].role is .User
+        assert msgs[1u64].content.contains("background job bash-1 (bash: make) finished")
+        assert msgs[1u64].content.contains("Output:\nbuilt")
+        assert msgs[2u64].role is .Assistant
+        // the notice was consumed, so another turn sees none
+        let _ = writ.core.AgentLoop.run_turn("again", "/tmp")?
+        let after = writ.core.SessionStore.messages()
+        let notices = 0u64
+        for m in after {
+            if m.role is .User && m.content.contains("background job bash-1") { notices += 1u64 }
+        }
+        assert notices == 1u64
+    }
+}
+
+/// Fixed durable records for the recovery test: one terminal row, one live orphan (pid 1 is
+/// always alive), one dead orphan whose exit sidecar settles it.
+layer SeedJobStore: writ.core.JobMetadataStore {
+    fn list(owner: str) -> Vec<writ.core.JobRecord> {
+        if owner != "sess-1" { return [] }
+        [
+            writ.core.JobRecord {
+                id: "bash-1", owner: "sess-1", kind: "bash", label: "make", status: "failed",
+                detail: "exit code: 2", exit_code: Option.Some(2i64), pid: 111u64,
+                started_at: 1_000u64, finished_at: 2_000u64, log_path: "/recover/bash-1.log",
+                durability: "durable",
+            },
+            writ.core.JobRecord {
+                id: "bash-2", owner: "sess-1", kind: "bash", label: "sleep 30", status: "running",
+                pid: 1u64, started_at: 3_000u64, log_path: "", durability: "durable",
+            },
+            writ.core.JobRecord {
+                id: "bash-3", owner: "sess-1", kind: "bash", label: "orphan", status: "running",
+                pid: 99_999_999u64, started_at: 4_000u64, log_path: "/recover/bash-3.log",
+                durability: "durable",
+            },
+        ]
+    }
+    fn get(id: str) -> Option<writ.core.JobRecord> { let _ = id; Option.None }
+    fn save(record: writ.core.JobRecord) { let _ = record }
+    fn remove(id: str) -> bool { let _ = id; false }
+    fn prune(now_ms: u64, max_age_ms: u64, max_count: u64) -> u64 {
+        let _ = now_ms
+        let _ = max_age_ms
+        let _ = max_count
+        0u64
+    }
+}
+
+test "recover adopts durable records: history rows, live orphans and sidecar-settled dead ones" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, SeedJobStore, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        std.sys.Fs.make_dir_all("/recover")?
+        std.sys.Fs.write("/recover/bash-3.log", std.bytes.of_str("orphan output\n"))?
+        std.sys.Fs.write("/recover/bash-3.log.exit", std.bytes.of_str("0"))?
+        assert writ.core.Jobs.recover("sess-1") == 3u64
+        let jobs = writ.core.Jobs.list("sess-1")
+        assert jobs.len() == 3u64
+        // terminal history row is adopted as-is
+        let j1 = match writ.core.Jobs.get("bash-1") {
+            .Some(j) => j,
+            .None => writ.core.JobInfo { id: "" },
+        }
+        assert j1.status is .Failed
+        assert j1.exit_code is .Some(2i64)
+        assert j1.finished_at == 2_000u64
+        assert j1.detail == "exit code: 2"
+        // a still-alive pid keeps running so the pump can pull its log and settle it later
+        let j2 = match writ.core.Jobs.get("bash-2") {
+            .Some(j) => j,
+            .None => writ.core.JobInfo { id: "" },
+        }
+        assert j2.status is .Running
+        // a dead orphan settles from its exit sidecar with the output pulled from its log
+        let j3 = match writ.core.Jobs.get("bash-3") {
+            .Some(j) => j,
+            .None => writ.core.JobInfo { id: "" },
+        }
+        assert j3.status is .Completed
+        assert j3.exit_code is .Some(0i64)
+        assert j3.finished_at > 0u64
+        let read = writ.core.Jobs.read_at("bash-3", 0u64)
+        assert read.chunks.len() == 1u64
+        assert read.chunks[0u64].text == "orphan output\n"
+        // idempotent: nothing new is adopted twice
+        assert writ.core.Jobs.recover("sess-1") == 0u64
+        // new ids continue after the adopted ones
+        let id: str = match writ.core.Jobs.register("bash", "next", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert id == "bash-4"
+    }
+}
+
+test "QueueJobRunner queues, hands out in order and cancels only unstarted tasks" {
+    provide { QueueJobRunner } {
+        assert writ.core.JobRunner.available()
+        assert writ.core.JobRunner.next() is .None
+        assert writ.core.JobRunner.submit(writ.core.JobTask { id: "codemode-1", kind: "codemode", tool: "codemode", arguments: "{}" })
+        assert writ.core.JobRunner.submit(writ.core.JobTask { id: "subagent-1", kind: "subagent", tool: "subagent", arguments: "{\"prompt\":\"x\"}" })
+        assert writ.core.JobRunner.cancel("subagent-1")
+        assert !writ.core.JobRunner.cancel("missing")
+        let t = match writ.core.JobRunner.next() {
+            .Some(t) => t,
+            .None => writ.core.JobTask {},
+        }
+        assert t.id == "codemode-1"
+        assert t.tool == "codemode"
+        // a started task is no longer cancellable, and the queue is empty
+        assert !writ.core.JobRunner.cancel("codemode-1")
+        assert writ.core.JobRunner.next() is .None
+        writ.core.JobRunner.finish("codemode-1")
+    }
+}
+
+test "NoJobRunner is inert" {
+    provide { writ.core.NoJobRunner } {
+        assert !writ.core.JobRunner.available()
+        assert !writ.core.JobRunner.submit(writ.core.JobTask { id: "x", kind: "codemode", tool: "codemode", arguments: "{}" })
+        assert writ.core.JobRunner.next() is .None
+        assert !writ.core.JobRunner.cancel("x")
+        writ.core.JobRunner.finish("x")
     }
 }

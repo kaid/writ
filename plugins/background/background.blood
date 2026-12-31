@@ -1,166 +1,389 @@
-/// Background job tools. Wraps another `writ.core.Tools` layer and appends `bg_start`,
-/// `bg_status`, `bg_kill`. Jobs are detached processes with logs in the jobs directory; metadata
-/// is kept in memory for the current process (the log files outlive it).
+/// Background jobs: the in-memory job registry (`LocalJobs`, providing `writ.core.Jobs`) and the
+/// model-facing job tools (`job_output`, `job_list`, `job_kill`) as a `writ.core.Tools` wrapper.
+/// Producers (today `bash` in `writ.tools`) own their execution resources, register through the
+/// registry, append output to its ring and report the terminal outcome; the registry owns
+/// identity, ownership, lifecycle, output ring/cursors and the commit events. Derived metadata is
+/// persisted through `writ.core.JobMetadataStore` (never by calling `writ.store` from here).
 namespace writ.background
+
+pub const RETAIN_BYTES: u64 = 262_144u64
+pub const SETTLED_RETAIN_BYTES: u64 = 16_384u64
+/// Largest complete model-facing output read/notice carried inline.
+pub const INLINE_OUTPUT_BYTES: u64 = 2_048u64
+pub const DEFAULT_WAIT_MS: u64 = 30_000u64
+pub const MAX_WAIT_MS: u64 = 600_000u64
 
 pub struct JobsConfig {
     pub cwd: str = "",
     pub dir: str = "/tmp/writ-jobs",
-    /// False keeps only the wrapped tools; background tools are opt-in via the profile.
+    /// False keeps the registry inert (`available()` is false) and exposes no job tools.
     pub enabled: bool = true,
 }
 
-@derive(std.Json)
-pub struct BgJob {
-    pub id: str,
-    pub command: str,
-    pub pid: u64,
-    pub log: str,
-    pub cwd: str,
+// ---------------------------------------------------------------------------------------------
+// Status helpers (model-facing wording lives here so tools, UI and records agree)
+// ---------------------------------------------------------------------------------------------
+
+pub fn status_text(status: writ.core.JobStatus) -> str {
+    match status {
+        .Running => "running",
+        .Stopping => "stopping",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Killed => "killed",
+    }
 }
 
-@derive(std.Json)
-struct BgStartArgs {
-    pub command: str,
+pub fn status_from_text(text: str) -> writ.core.JobStatus {
+    if text == "stopping" { return .Stopping }
+    if text == "completed" { return .Completed }
+    if text == "failed" { return .Failed }
+    if text == "killed" { return .Killed }
+    .Running
 }
 
-@derive(std.Json)
-struct BgIdArgs {
-    pub id: Option<str> = .None,
+pub fn is_terminal(status: writ.core.JobStatus) -> bool {
+    match status {
+        .Completed => true,
+        .Failed => true,
+        .Killed => true,
+        _ => false,
+    }
 }
 
-priv fn ok_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
-    writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text.clone(), is_error: false }
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
 }
 
-priv fn err_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
-    writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text.clone(), is_error: true }
+pub fn elapsed_ms(info: writ.core.JobInfo, now: u64) -> u64 {
+    let end: u64 = if info.finished_at > 0u64 { info.finished_at } else { now }
+    if end > info.started_at { end - info.started_at } else { 0u64 }
 }
 
-priv fn clip_tail(text: str, max: u64) -> str {
-    if text.len() <= max { return text.clone() }
-    let start: u64 = text.len() - max
-    let cut: u64 = text.floor_char_boundary(start)
-    "[... earlier output truncated ...]\n${text[cut..text.len()]}"
+/// `[status: running · 12.4s · 3/10]` — always the last line of a model-facing read.
+pub fn status_line(info: writ.core.JobInfo, now: u64) -> str {
+    let word: str = status_text(info.status)
+    let detail: str = if info.detail.len() > 0u64 { " · ${info.detail}" } else { "" }
+    let progress: str = if info.progress.len() > 0u64 && !is_terminal(info.status) { " · ${info.progress}" } else { "" }
+    let ms: u64 = elapsed_ms(info, now)
+    let secs: u64 = ms / 1_000u64
+    let tenths: u64 = (ms % 1_000u64) / 100u64
+    "[status: ${word}${detail}${progress} · ${secs}.${tenths}s]"
 }
 
-pub fn background_specs() -> Vec<writ.core.ToolSpec> {
-    [
-        writ.core.ToolSpec {
-            name: "bg_start",
-            description: "Start a detached shell command in the background and return its job id and log path immediately. Use bg_status to read output and bg_kill to stop it.",
-            parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run in the background"}},"required":["command"]}"#,
+// ---------------------------------------------------------------------------------------------
+// Registry state (in memory for the life of the process)
+// ---------------------------------------------------------------------------------------------
+
+struct JobSlot {
+    pub info: writ.core.JobInfo,
+    pub pid: u64 = 0u64,
+    pub chunks: Vec<writ.core.JobChunk> = [],
+    /// Offset the next appended chunk starts at (ring total).
+    pub next_at: u64 = 0u64,
+    /// Oldest retained byte (> 0 exactly when retention dropped the head).
+    pub earliest: u64 = 0u64,
+    /// Model consuming cursor.
+    pub cursor: u64 = 0u64,
+    pub result: Option<str> = .None,
+    pub result_delivered: bool = false,
+    /// Set by kill(); producers poll cancel_requested() inside their wait loop.
+    pub cancel: bool = false,
+    pub kill_reason: str = "",
+    /// Unix ms when the pump first signalled the cancelled process group (0 = not yet).
+    pub cancel_at: u64 = 0u64,
+    /// True once the pump escalated to SIGKILL.
+    pub kill_sent: bool = false,
+    /// Model-facing completion notice built once at settlement (inline output when it fits).
+    pub notice: Option<str> = .None,
+    /// True once the notice was taken by the loop/TUI or consumed by a terminal `read`.
+    pub notice_taken: bool = false,
+}
+
+struct RegState {
+    pub slots: Vec<JobSlot> = [],
+    pub events: Vec<writ.core.JobEvent> = [],
+}
+
+priv fn retain_cap(status: writ.core.JobStatus) -> u64 {
+    if is_terminal(status) { SETTLED_RETAIN_BYTES } else { RETAIN_BYTES }
+}
+
+priv fn slot_of(st: RegState, id: str) -> Option<JobSlot> {
+    for s in st.slots {
+        if s.info.id == id { return Option.Some(s.clone()) }
+    }
+    Option.None
+}
+
+/// Drop whole chunks from the head until the retained ring is within `cap` bytes. Trimming only
+/// advances `earliest` to a chunk boundary, so consumers can always concatenate under `next`.
+priv fn trim_chunks(move chunks: Vec<writ.core.JobChunk>, next_at: u64, earliest: u64, cap: u64) -> (Vec<writ.core.JobChunk>, u64) {
+    let cur: Vec<writ.core.JobChunk> = chunks
+    let e: u64 = earliest
+    let trimming: bool = true
+    while trimming {
+        if cur.len() == 0u64 { return (cur, e) }
+        if next_at - e <= cap { return (cur, e) }
+        let first = cur[0u64].clone()
+        e = first.at + first.text.len()
+        let rest: Vec<writ.core.JobChunk> = []
+        let i = 1u64
+        while i < cur.len() {
+            rest.push(cur[i].clone())
+            i += 1u64
+        }
+        cur = rest
+    }
+    (cur, e)
+}
+
+/// Chunks at or after `from`; `lossy` is true when `from` slid below the retained window.
+priv fn collect_chunks(slot: JobSlot, from: u64) -> (Vec<writ.core.JobChunk>, bool) {
+    let lossy: bool = from < slot.earliest
+    let floor: u64 = if lossy { slot.earliest } else { from }
+    let out: Vec<writ.core.JobChunk> = []
+    for c in slot.chunks {
+        if c.at >= floor { out.push(c.clone()) }
+    }
+    (out, lossy)
+}
+
+priv fn slot_with(s: JobSlot, info: writ.core.JobInfo, chunks: Vec<writ.core.JobChunk>, next_at: u64, earliest: u64) -> JobSlot {
+    JobSlot {
+        info: info.clone(),
+        pid: s.pid,
+        chunks: chunks.clone(),
+        next_at,
+        earliest,
+        cursor: s.cursor,
+        result: s.result.clone(),
+        result_delivered: s.result_delivered,
+        cancel: s.cancel,
+        kill_reason: s.kill_reason.clone(),
+        cancel_at: s.cancel_at,
+        kill_sent: s.kill_sent,
+        notice: s.notice.clone(),
+        notice_taken: s.notice_taken,
+    }
+}
+
+priv fn replace_slots(st: RegState, id: str, replacement: JobSlot) -> Vec<JobSlot> {
+    let out: Vec<JobSlot> = []
+    for s in st.slots {
+        if s.info.id == id { out.push(replacement.clone()) } else { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn event_owner(ev: writ.core.JobEvent) -> str {
+    match ev {
+        .Registered { job } => job.owner.clone(),
+        .Progress { job } => job.owner.clone(),
+        .Stopping { job } => job.owner.clone(),
+        .Detached { job } => job.owner.clone(),
+        .Settled { job, cause, awaited } => {
+            let _ = cause
+            let _ = awaited
+            job.owner.clone()
         },
-        writ.core.ToolSpec {
-            name: "bg_status",
-            description: "Show one background job (status and log tail) when id is given, or list all jobs otherwise.",
-            parameters: r#"{"type":"object","properties":{"id":{"type":"string","description":"Job id; omit to list all jobs"}}}"#,
-        },
-        writ.core.ToolSpec {
-            name: "bg_kill",
-            description: "Request termination of a background job by id.",
-            parameters: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
-        },
-    ]
+        .Removed { job } => job.owner.clone(),
+    }
 }
 
-priv fn initial_jobs() -> std.sync.Shared<std.sync.Mutex<Vec<BgJob>>> {
-    std.sync.Shared.new_mutex<Vec<BgJob>>([])
+priv fn record_of(info: writ.core.JobInfo, pid: u64, log_path: str, cursor: u64) -> writ.core.JobRecord {
+    writ.core.JobRecord {
+        id: info.id.clone(),
+        owner: info.owner.clone(),
+        kind: info.kind.clone(),
+        label: info.label.clone(),
+        status: status_text(info.status),
+        detail: info.detail.clone(),
+        exit_code: info.exit_code,
+        pid,
+        started_at: info.started_at,
+        finished_at: info.finished_at,
+        log_path: log_path.clone(),
+        read_cursor: cursor,
+        durability: info.durability.clone(),
+    }
 }
 
-priv fn initial_reported() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
-    std.sync.Shared.new_mutex<Vec<str>>([])
+priv fn info_with_output(info: writ.core.JobInfo, total: u64, earliest: u64) -> writ.core.JobInfo {
+    writ.core.JobInfo {
+        id: info.id.clone(),
+        kind: info.kind.clone(),
+        label: info.label.clone(),
+        owner: info.owner.clone(),
+        status: info.status,
+        detail: info.detail.clone(),
+        exit_code: info.exit_code,
+        progress: info.progress.clone(),
+        started_at: info.started_at,
+        finished_at: info.finished_at,
+        durability: info.durability.clone(),
+        attached: info.attached,
+        output_total: total,
+        output_earliest: earliest,
+        spill_path: info.spill_path.clone(),
+    }
 }
 
-priv fn snapshot_jobs(jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>) -> Vec<BgJob> {
-    std.sync.Shared.with_mutex(jobs, { js => js.clone() })
+/// Append one chunk to a slot's ring (retention-trimmed).
+priv fn append_chunk_to_slot(s: JobSlot, text: str, channel: str) -> JobSlot {
+    if text.len() == 0u64 { return s.clone() }
+    if is_terminal(s.info.status) { return s.clone() }
+    let at: u64 = s.next_at
+    let chunks: Vec<writ.core.JobChunk> = s.chunks.clone()
+    chunks.push(writ.core.JobChunk { at, text: text.clone(), channel: channel.clone(), gap_before: false })
+    let next_at: u64 = at + text.len()
+    let (trimmed, earliest) = trim_chunks(chunks, next_at, s.earliest, retain_cap(s.info.status))
+    let info: writ.core.JobInfo = info_with_output(s.info, next_at, earliest)
+    slot_with(s, info, trimmed, next_at, earliest)
 }
 
-priv fn to_info(job: BgJob, running: bool) -> writ.core.JobInfo {
-    writ.core.JobInfo { id: job.id.clone(), command: job.command.clone(), pid: job.pid, running, log: job.log.clone() }
+/// Settle a slot in place (no event): terminal status/detail/exit code, trimmed ring to the
+/// settled cap, result kept for the once-only delivery.
+priv fn settle_slot(s: JobSlot, outcome: writ.core.JobOutcome, finished: u64) -> JobSlot {
+    let info: writ.core.JobInfo = writ.core.JobInfo {
+        id: s.info.id.clone(),
+        kind: s.info.kind.clone(),
+        label: s.info.label.clone(),
+        owner: s.info.owner.clone(),
+        status: outcome.status,
+        detail: outcome.detail.clone(),
+        exit_code: outcome.exit_code,
+        progress: "",
+        started_at: s.info.started_at,
+        finished_at: finished,
+        durability: s.info.durability.clone(),
+        attached: false,
+        output_total: s.next_at,
+        output_earliest: s.earliest,
+        spill_path: s.info.spill_path.clone(),
+    }
+    let (trimmed, earliest) = trim_chunks(s.chunks.clone(), s.next_at, s.earliest, retain_cap(outcome.status))
+    JobSlot {
+        info,
+        pid: s.pid,
+        chunks: trimmed,
+        next_at: s.next_at,
+        earliest,
+        cursor: s.cursor,
+        result: outcome.result.clone(),
+        result_delivered: false,
+        cancel: s.cancel,
+        kill_reason: s.kill_reason.clone(),
+    }
 }
 
-priv fn kill_job(jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>, id: str) -> bool needs { std.sys.Process } {
-    let current: Vec<BgJob> = snapshot_jobs(jobs)
-    for job in current {
-        if job.id == id {
-            return try {
-                std.sys.Process.kill(job.pid, 15)?
-                true
-            } catch {
-                std.os.Errno { .. } => false,
-            }
+/// Build the model-facing completion notice once a slot is terminal. When the unread output (plus
+/// the once-only result) fits the inline cap the notice carries it and the consuming read is
+/// spent (cursor advanced, result delivered); otherwise the notice only points at `job_output`
+/// and the read is left untouched. A notice never consumes output twice.
+priv fn finish_notice(s: JobSlot, now: u64) -> JobSlot {
+    if !is_terminal(s.info.status) { return s.clone() }
+    match s.notice {
+        .Some(_) => return s.clone(),
+        .None => (),
+    }
+    let (chunks, _lossy) = collect_chunks(s, s.cursor)
+    let out: str = ""
+    let err: str = ""
+    for c in chunks {
+        if c.channel == "log" { continue }
+        if c.channel == "stderr" { err.push(c.text) } else { out.push(c.text) }
+    }
+    let out_trim: str = out.trim_end().clone()
+    let err_trim: str = err.trim_end().clone()
+    let unread: str = if out_trim.len() == 0u64 && err_trim.len() == 0u64 {
+        ""
+    } else if err_trim.len() == 0u64 {
+        out_trim.clone()
+    } else if out_trim.len() == 0u64 {
+        "[stderr]\n${err_trim}"
+    } else {
+        "${out_trim}\n[stderr]\n${err_trim}"
+    }
+    let res: str = match s.result {
+        .Some(r) => r.clone(),
+        .None => "",
+    }
+    let head: str = "background job ${s.info.id} (${s.info.kind}: ${s.info.label}) finished ${status_line(s.info, now)}"
+    if unread.len() + res.len() <= INLINE_OUTPUT_BYTES {
+        let body: str = if res.len() == 0u64 && unread.len() == 0u64 {
+            head.clone()
+        } else if res.len() == 0u64 {
+            "${head}. Output:\n${unread}"
+        } else if unread.len() == 0u64 {
+            "${head}. Output:\n${res}"
+        } else {
+            "${head}. Output:\n${unread}\n${res}"
+        }
+        return JobSlot {
+            info: s.info.clone(),
+            pid: s.pid,
+            chunks: s.chunks.clone(),
+            next_at: s.next_at,
+            earliest: s.earliest,
+            cursor: s.next_at,
+            result: s.result.clone(),
+            result_delivered: true,
+            cancel: s.cancel,
+            kill_reason: s.kill_reason.clone(),
+            cancel_at: s.cancel_at,
+            kill_sent: s.kill_sent,
+            notice: Option.Some(body),
+            notice_taken: false,
         }
     }
-    false
-}
-
-priv fn release_bg_jobs(move s: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>) {
-    std.sync.Shared.release_mutex(move s)
-}
-
-priv fn release_bg_reported(move s: std.sync.Shared<std.sync.Mutex<Vec<str>>>) {
-    std.sync.Shared.release_mutex(move s)
-}
-
-pub layer BackgroundTools(move config: JobsConfig): writ.core.Tools, writ.core.JobBoard needs { writ.core.Tools, std.sys.Fs, std.sys.Process } {
-    let jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>> = initial_jobs()
-    let reported: std.sync.Shared<std.sync.Mutex<Vec<str>>> = initial_reported()
-    defer release_bg_jobs(move jobs);
-    defer release_bg_reported(move reported);
-
-    fn specs() -> Vec<writ.core.ToolSpec> {
-        let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
-        if !config.enabled { return out }
-        let bg = background_specs()
-        for s in move bg {
-            out.push(s)
-        }
-        out
-    }
-
-    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
-        if !config.enabled { return writ.core.Tools.call(call) }
-        if call.name == "bg_start" { return run_start(config, jobs, call) }
-        if call.name == "bg_status" { return run_status(config, jobs, call) }
-        if call.name == "bg_kill" { return run_kill(jobs, call) }
-        writ.core.Tools.call(call)
-    }
-
-    fn list() -> Vec<writ.core.JobInfo> {
-        if !config.enabled { return [] }
-        let current: Vec<BgJob> = snapshot_jobs(jobs)
-        let out: Vec<writ.core.JobInfo> = []
-        for job in current {
-            let running: bool = alive(job.pid)
-            out.push(writ.core.JobInfo { id: job.id.clone(), command: job.command.clone(), pid: job.pid, running, log: job.log.clone() })
-        }
-        out
-    }
-
-    fn kill(id: str) -> bool {
-        if !config.enabled { return false }
-        kill_job(jobs, id)
-    }
-
-    fn poll() -> Vec<writ.core.JobInfo> {
-        if !config.enabled { return [] }
-        let current: Vec<BgJob> = snapshot_jobs(jobs)
-        let out: Vec<writ.core.JobInfo> = []
-        for job in current {
-            if alive(job.pid) { continue }
-            let already: bool = std.sync.Shared.with_mutex(reported, { rs => rs.contains(job.id) })
-            if already { continue }
-            std.sync.Shared.with_mutex(reported, { mut rs => rs.push(job.id.clone()) })
-            out.push(writ.core.JobInfo { id: job.id.clone(), command: job.command.clone(), pid: job.pid, running: false, log: job.log.clone() })
-        }
-        out
+    let body: str = "${head}. Output exceeds the inline limit; collect it with job_output (job_id ${s.info.id})."
+    JobSlot {
+        info: s.info.clone(),
+        pid: s.pid,
+        chunks: s.chunks.clone(),
+        next_at: s.next_at,
+        earliest: s.earliest,
+        cursor: s.cursor,
+        result: s.result.clone(),
+        result_delivered: s.result_delivered,
+        cancel: s.cancel,
+        kill_reason: s.kill_reason.clone(),
+        cancel_at: s.cancel_at,
+        kill_sent: s.kill_sent,
+        notice: Option.Some(body),
+        notice_taken: false,
     }
 }
 
-priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
-    // Detached children stay zombies until the parent exits, so kill(pid, 0) alone would report
-    // them alive forever; ask `ps` for the process state and treat Z/X as not running.
+/// Settlement source recorded in the session log: a kill request wins over producer completion.
+fn settle_cause(info: writ.core.JobInfo) -> str {
+    if info.status is .Killed { "kill" } else { "producer" }
+}
+
+/// Append the log-only `job/registered` or `job/settled` record through `SessionStore` (never a
+/// direct `.jsonl` write). Non-message `EVENT_JOB` events are ignored by `project_log`.
+priv fn record_job_event(info: writ.core.JobInfo, event: str) needs { writ.core.SessionStore } {
+    writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord {
+        event: event.clone(),
+        job_id: info.id.clone(),
+        kind: info.kind.clone(),
+        label: info.label.clone(),
+        owner: info.owner.clone(),
+        status: if event == "settled" { status_text(info.status) } else { "" },
+        detail: info.detail.clone(),
+        exit_code: info.exit_code,
+        started_at: info.started_at,
+        finished_at: if event == "settled" { info.finished_at } else { 0u64 },
+        cause: if event == "settled" { settle_cause(info).clone() } else { "" },
+        awaited: false,
+    }))
+}
+
+/// Liveness of a detached child: detached children stay zombies until reaped, so ask `ps` for
+/// the process state and treat Z/X as not running.
+pub fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
     let cmd: std.sys.Command = std.sys.command("ps")
     std.sys.arg(mut cmd, "-p")
     std.sys.arg(mut cmd, "${pid}")
@@ -182,119 +405,1043 @@ priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
     !(stat.starts_with("Z") || stat.starts_with("X"))
 }
 
-priv fn run_start(
-    config: JobsConfig,
-    jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>,
-    call: writ.core.ToolCall,
-) -> writ.core.ToolResult needs { std.sys.Fs, std.sys.Process } {
-    let args: BgStartArgs = try {
-        std.json.decode<BgStartArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
+/// Bytes read from a producer log per pump. Bounds memory even when a runaway command grows
+/// its spill file to gigabytes; the ring keeps only its retention window anyway.
+pub const PULL_READ_BYTES: u64 = 262_144u64;
+
+/// Read at most `max_bytes` from `path` starting at `from`, returning a valid UTF-8 prefix so
+/// byte offsets stay aligned between pumps. Never loads the whole file.
+priv fn read_log_chunk(path: str, from: u64, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     } catch {
-        std.json.Bad { .. } => return err_result(call, "bg_start: invalid arguments; expected {\"command\": string}"),
+        std.sys.IoError { .. } => return "",
     }
-    let id: str = "job-${std.perf.now_ns()}"
-    let log_path: str = std.path.join(config.dir, "${id}.log")
-    let made: bool = try {
-        std.sys.Fs.make_dir_all(config.dir)?
-        true
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = try {
+        std.sys.Fs.size(fd)?
     } catch {
-        std.sys.IoError { kind, .. } => return err_result(call, "bg_start: cannot create job dir ${config.dir} (${kind})"),
+        std.sys.IoError { .. } => return "",
     }
-    let _ = made
+    if size <= from { return "" }
+    let want: u64 = std.num.min<u64>(size - from, max_bytes)
+    if want == 0u64 { return "" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = try {
+        std.sys.Fs.read_at(fd, from, want, mut buf)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if got == 0u64 { return "" }
+    // A chunk can end inside a multi-byte UTF-8 sequence; shorten by at most three bytes so the
+    // returned text is valid and the next pump resumes at the exact next byte.
+    let cut: u64 = got
+    let tries = 0u64
+    while cut > 0u64 && tries < 4u64 {
+        let decoded: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(buf.view_of()[0u64..cut])?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        match decoded {
+            .Some(text) => return text,
+            .None => {
+                cut -= 1u64
+                tries += 1u64
+            },
+        }
+    }
+    ""
+}
+
+/// Pull new bytes from the producer's output file (a pull source: offset-based, non-consuming).
+priv fn pull_slot(s: JobSlot) -> JobSlot needs { std.sys.Fs } {
+    if is_terminal(s.info.status) { return s.clone() }
+    if s.info.attached { return s.clone() }
+    if s.pid == 0u64 { return s.clone() }
+    if s.info.spill_path.len() == 0u64 { return s.clone() }
+    let delta: str = read_log_chunk(s.info.spill_path, s.next_at, PULL_READ_BYTES)
+    if delta.len() == 0u64 { return s.clone() }
+    append_chunk_to_slot(s, delta, "stdout")
+}
+
+/// Terminal outcome of a process job whose producer is gone: kill request wins, otherwise the
+/// `<log_path>.exit` sidecar decides (`exit code: N`); a missing sidecar reports exit unknown
+/// and never invents success.
+priv fn outcome_from_exit(s: JobSlot) -> writ.core.JobOutcome needs { std.sys.Fs } {
+    if s.cancel {
+        return writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.None }
+    }
+    let exitp: str = "${s.info.spill_path}.exit"
+    let raw: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(exitp)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    match raw {
+        .Some(text) => {
+            let trimmed: str = text.trim().clone()
+            let parsed: Option<i64> = try {
+                Option.Some(std.num.parse_i64(trimmed)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            match parsed {
+                .Some(code) => if code == 0i64 {
+                    writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64), result: Option.None }
+                } else {
+                    writ.core.JobOutcome { status: .Failed, detail: "exit code: ${code}", exit_code: Option.Some(code), result: Option.None }
+                },
+                .None => writ.core.JobOutcome { status: .Completed, detail: "exit unknown", exit_code: Option.None, result: Option.None },
+            }
+        }
+        .None => writ.core.JobOutcome { status: .Completed, detail: "exit unknown", exit_code: Option.None, result: Option.None },
+    }
+}
+
+/// Signal a job's process group (the child is its own group leader via `own_group`), falling back
+/// to the plain pid when the group kill is rejected.
+pub fn signal_group(pid: u64, signal: i32) needs { std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command("bash")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, args.command)
-    if config.cwd.len() > 0u64 {
-        std.sys.in_dir(mut cmd, config.cwd)
-    }
-    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.File { path: log_path.clone() },
-        stderr: std.sys.Stream.MergeStdout,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: true,
-    }
-    let child: std.sys.IoChild = try {
-        std.sys.spawn_io(cmd, options)?
+    std.sys.arg(mut cmd, "kill -${signal} -- -${pid} 2>/dev/null || kill -${signal} ${pid} 2>/dev/null || true")
+    let _ = try {
+        std.sys.Process.run_status(cmd)?
+        true
     } catch {
-        std.sys.IoError { kind, .. } => return err_result(call, "bg_start: could not spawn command (${kind})"),
+        std.sys.IoError { .. } => false,
     }
-    let pid: u64 = match std.sys.IoChild.detach(move child) {
-        .Ok(value) => value.to_u64(),
-        .Err(e) => {
-            let std.sys.IoDetachError { child: leftover, error } = e
-            std.sys.IoChild.abort(move leftover)
-            return err_result(call, "bg_start: could not detach child (${error})")
+}
+
+/// Pump-side cancellation ladder for a detached process job: SIGTERM to the group on the first
+/// pump after the kill request, SIGKILL two seconds later if it has not settled.
+priv fn cancel_step(s: JobSlot, now: u64) -> JobSlot needs { std.sys.Process } {
+    if is_terminal(s.info.status) { return s.clone() }
+    if !s.cancel { return s.clone() }
+    if s.pid == 0u64 { return s.clone() }
+    if s.cancel_at == 0u64 {
+        signal_group(s.pid, 15i32)
+        return JobSlot {
+            info: s.info.clone(),
+            pid: s.pid,
+            chunks: s.chunks.clone(),
+            next_at: s.next_at,
+            earliest: s.earliest,
+            cursor: s.cursor,
+            result: s.result.clone(),
+            result_delivered: s.result_delivered,
+            cancel: s.cancel,
+            kill_reason: s.kill_reason.clone(),
+            cancel_at: now,
+            kill_sent: false,
+        }
+    }
+    if !s.kill_sent && now > s.cancel_at + 2_000_000_000u64 {
+        signal_group(s.pid, 9i32)
+        return JobSlot {
+            info: s.info.clone(),
+            pid: s.pid,
+            chunks: s.chunks.clone(),
+            next_at: s.next_at,
+            earliest: s.earliest,
+            cursor: s.cursor,
+            result: s.result.clone(),
+            result_delivered: s.result_delivered,
+            cancel: s.cancel,
+            kill_reason: s.kill_reason.clone(),
+            cancel_at: s.cancel_at,
+            kill_sent: true,
+        }
+    }
+    s.clone()
+}
+
+/// One pump pass: pull producer log files and settle detached process jobs whose process is gone.
+/// Attached jobs belong to their producer's wait loop until it settles or detaches them.
+priv fn pump_state(st: RegState) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.SessionStore } {
+    let out: Vec<JobSlot> = []
+    let events: Vec<writ.core.JobEvent> = st.events.clone()
+    for s in st.slots {
+        let pulled: JobSlot = cancel_step(pull_slot(s), now_ms())
+        if pulled.info.attached || is_terminal(pulled.info.status) || pulled.pid == 0u64 {
+            out.push(pulled)
+        } else if alive(pulled.pid) {
+            out.push(pulled)
+        } else {
+            let finished: u64 = now_ms()
+            // Final drain after the process is gone: the exit may have landed between the pump's
+            // pull above and the liveness check, so read the log once more before closing the ring.
+            let drained: JobSlot = pull_slot(pulled)
+            let outcome: writ.core.JobOutcome = outcome_from_exit(drained)
+            let next: JobSlot = settle_slot(drained, outcome, finished)
+            events.push(writ.core.JobEvent.Settled { job: next.info.clone(), cause: settle_cause(next.info), awaited: false })
+            record_job_event(next.info, "settled")
+            out.push(next)
+        }
+    }
+    RegState { slots: out, events }
+}
+
+priv fn release_state(move s: std.sync.Shared<std.sync.Mutex<RegState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Resolve the session owner for model-facing tool calls.
+priv fn current_owner() -> str needs { writ.core.SessionControl } {
+    writ.core.SessionControl.current_id()
+}
+
+// ---------------------------------------------------------------------------------------------
+// LocalJobs: the in-memory registry layer
+// ---------------------------------------------------------------------------------------------
+
+pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.JobMetadataStore, writ.core.SessionStore, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let state: std.sync.Shared<std.sync.Mutex<RegState>> = std.sync.Shared.new_mutex<RegState>(RegState {})
+    defer release_state(move state);
+
+    fn available() -> bool { config.enabled }
+
+    fn register(kind: str, label: str, owner: str, attached: bool, durability: str, log_path: str) -> Option<str> {
+        if !config.enabled { return Option.None }
+        let started: u64 = now_ms()
+        let id_opt: Option<str> = std.sync.Shared.with_mutex(state, { mut st =>
+            let existing: Vec<JobSlot> = st.slots.clone()
+            let max_ord: u64 = 0u64
+            for s in existing {
+                if s.info.kind == kind {
+                    let start: u64 = kind.len() + 1u64
+                    if s.info.id.len() > start {
+                        let suffix: str = s.info.id[start..s.info.id.len()].clone()
+                        let n: u64 = try {
+                            std.num.parse_u64(suffix)?
+                        } catch {
+                            std.Malformed { .. } => 0u64,
+                            std.Overflow { .. } => 0u64,
+                        }
+                        if n > max_ord { max_ord = n }
+                    }
+                }
+            }
+            let id: str = "${kind}-${max_ord + 1u64}"
+            let info: writ.core.JobInfo = writ.core.JobInfo {
+                id: id.clone(),
+                kind: kind.clone(),
+                label: label.clone(),
+                owner: owner.clone(),
+                status: .Running,
+                durability: durability.clone(),
+                attached,
+                started_at: started,
+                spill_path: log_path.clone(),
+            }
+            let slots: Vec<JobSlot> = st.slots.clone()
+            slots.push(JobSlot { info: info.clone(), pid: 0u64 })
+            st.slots = slots
+            let evs: Vec<writ.core.JobEvent> = st.events.clone()
+            evs.push(writ.core.JobEvent.Registered { job: info.clone() })
+            st.events = evs
+            Option.Some(id)
+        })
+        match id_opt {
+            .Some(id) => {
+                let info: writ.core.JobInfo = writ.core.JobInfo {
+                    id: id.clone(),
+                    kind: kind.clone(),
+                    label: label.clone(),
+                    owner: owner.clone(),
+                    status: .Running,
+                    durability: durability.clone(),
+                    attached,
+                    started_at: started,
+                    spill_path: log_path.clone(),
+                }
+                let record_path: str = if log_path.len() > 0u64 { log_path.clone() } else { std.path.join(config.dir, "${id}.log") }
+                writ.core.JobMetadataStore.save(record_of(info, 0u64, record_path, 0u64))
+                record_job_event(info, "registered")
+                Option.Some(id)
+            }
+            .None => Option.None,
+        }
+    }
+
+    fn set_pid(id: str, pid: u64) {
+        if !config.enabled { return }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let existing: Vec<JobSlot> = st.slots.clone()
+            let out: Vec<JobSlot> = []
+            for s in existing {
+                if s.info.id == id {
+                    out.push(JobSlot {
+                        info: s.info.clone(),
+                        pid,
+                        chunks: s.chunks.clone(),
+                        next_at: s.next_at,
+                        earliest: s.earliest,
+                        cursor: s.cursor,
+                        result: s.result.clone(),
+                        result_delivered: s.result_delivered,
+                        cancel: s.cancel,
+                        kill_reason: s.kill_reason.clone(),
+                    })
+                } else {
+                    out.push(s.clone())
+                }
+            }
+            st.slots = out
+        })
+    }
+
+    fn append(id: str, text: str, channel: str) {
+        if !config.enabled { return }
+        if text.len() == 0u64 { return }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let existing: Vec<JobSlot> = st.slots.clone()
+            let out: Vec<JobSlot> = []
+            for s in existing {
+                if s.info.id == id && !is_terminal(s.info.status) {
+                    let at: u64 = s.next_at
+                    let chunks: Vec<writ.core.JobChunk> = s.chunks.clone()
+                    chunks.push(writ.core.JobChunk { at, text: text.clone(), channel: channel.clone(), gap_before: false })
+                    let next_at: u64 = at + text.len()
+                    let (trimmed, earliest) = trim_chunks(chunks, next_at, s.earliest, retain_cap(s.info.status))
+                    let info: writ.core.JobInfo = writ.core.JobInfo {
+                        id: s.info.id.clone(),
+                        kind: s.info.kind.clone(),
+                        label: s.info.label.clone(),
+                        owner: s.info.owner.clone(),
+                        status: s.info.status,
+                        detail: s.info.detail.clone(),
+                        exit_code: s.info.exit_code,
+                        progress: s.info.progress.clone(),
+                        started_at: s.info.started_at,
+                        finished_at: s.info.finished_at,
+                        durability: s.info.durability.clone(),
+                        attached: s.info.attached,
+                        output_total: next_at,
+                        output_earliest: earliest,
+                        spill_path: s.info.spill_path.clone(),
+                    }
+                    out.push(slot_with(s, info, trimmed, next_at, earliest))
+                } else {
+                    out.push(s.clone())
+                }
+            }
+            st.slots = out
+        })
+    }
+
+    fn progress(id: str, line: str) {
+        if !config.enabled { return }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let existing: Vec<JobSlot> = st.slots.clone()
+            let out: Vec<JobSlot> = []
+            let changed: bool = false
+            let infos: Vec<writ.core.JobInfo> = []
+            for s in existing {
+                if s.info.id == id && !is_terminal(s.info.status) {
+                    let info: writ.core.JobInfo = writ.core.JobInfo {
+                        id: s.info.id.clone(),
+                        kind: s.info.kind.clone(),
+                        label: s.info.label.clone(),
+                        owner: s.info.owner.clone(),
+                        status: s.info.status,
+                        detail: s.info.detail.clone(),
+                        exit_code: s.info.exit_code,
+                        progress: line.clone(),
+                        started_at: s.info.started_at,
+                        finished_at: s.info.finished_at,
+                        durability: s.info.durability.clone(),
+                        attached: s.info.attached,
+                        output_total: s.info.output_total,
+                        output_earliest: s.info.output_earliest,
+                        spill_path: s.info.spill_path.clone(),
+                    }
+                    changed = true
+                    infos.push(info.clone())
+                    out.push(slot_with(s, info, s.chunks, s.next_at, s.earliest))
+                } else {
+                    out.push(s.clone())
+                }
+            }
+            st.slots = out
+            let _ = changed
+            let evs: Vec<writ.core.JobEvent> = st.events.clone()
+            for info in infos { evs.push(writ.core.JobEvent.Progress { job: info.clone() }) }
+            st.events = evs
+        })
+    }
+
+    fn settle(id: str, outcome: writ.core.JobOutcome) {
+        if !config.enabled { return }
+        let finished: u64 = now_ms()
+        let settled: Option<writ.core.JobInfo> = std.sync.Shared.with_mutex(state, { mut st =>
+            let existing: Vec<JobSlot> = st.slots.clone()
+            let out: Vec<JobSlot> = []
+            let result: Option<writ.core.JobInfo> = Option.None
+            for s in existing {
+                if s.info.id == id && !is_terminal(s.info.status) {
+                    let info: writ.core.JobInfo = writ.core.JobInfo {
+                        id: s.info.id.clone(),
+                        kind: s.info.kind.clone(),
+                        label: s.info.label.clone(),
+                        owner: s.info.owner.clone(),
+                        status: outcome.status,
+                        detail: outcome.detail.clone(),
+                        exit_code: outcome.exit_code,
+                        progress: "",
+                        started_at: s.info.started_at,
+                        finished_at: finished,
+                        durability: s.info.durability.clone(),
+                        attached: false,
+                        output_total: s.next_at,
+                        output_earliest: s.earliest,
+                        spill_path: s.info.spill_path.clone(),
+                    }
+                    let (trimmed, earliest) = trim_chunks(s.chunks.clone(), s.next_at, s.earliest, retain_cap(outcome.status))
+                    result = Option.Some(info.clone())
+                    let fresh: JobSlot = JobSlot {
+                        info: info.clone(),
+                        pid: s.pid,
+                        chunks: trimmed,
+                        next_at: s.next_at,
+                        earliest,
+                        cursor: s.cursor,
+                        result: outcome.result.clone(),
+                        result_delivered: false,
+                        cancel: s.cancel,
+                        kill_reason: s.kill_reason.clone(),
+                        cancel_at: s.cancel_at,
+                        kill_sent: s.kill_sent,
+                    }
+                    out.push(fresh)
+                } else if s.info.id == id {
+                    // Already terminal: keep the slot (and its notice state) untouched; no new
+                    // settlement record, event or metadata write.
+                    out.push(s.clone())
+                } else {
+                    out.push(s.clone())
+                }
+            }
+            st.slots = out
+            let evs: Vec<writ.core.JobEvent> = st.events.clone()
+            match result {
+                .Some(info) => {
+                    if is_terminal(info.status) {
+                        evs.push(writ.core.JobEvent.Settled { job: info.clone(), cause: "producer", awaited: false })
+                    }
+                }
+                .None => (),
+            }
+            st.events = evs
+            result
+        })
+        match settled {
+            .Some(info) => {
+                let log_path: str = if info.spill_path.len() > 0u64 { info.spill_path.clone() } else { std.path.join(config.dir, "${info.id}.log") }
+                let cursor: u64 = std.sync.Shared.with_mutex(state, { st =>
+                    let out: u64 = 0u64
+                    for s in st.slots {
+                        if s.info.id == info.id { out = s.cursor }
+                    }
+                    out
+                })
+                let pid: u64 = std.sync.Shared.with_mutex(state, { st =>
+                    let out: u64 = 0u64
+                    for s in st.slots {
+                        if s.info.id == info.id { out = s.pid }
+                    }
+                    out
+                })
+                writ.core.JobMetadataStore.save(record_of(info, pid, log_path, cursor))
+                record_job_event(info, "settled")
+            }
+            .None => (),
+        }
+    }
+
+    fn detach(id: str) -> bool {
+        if !config.enabled { return false }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let existing: Vec<JobSlot> = st.slots.clone()
+            let out: Vec<JobSlot> = []
+            let detached: bool = false
+            let detached_info: Option<writ.core.JobInfo> = Option.None
+            for s in existing {
+                if s.info.id == id && s.info.attached && !is_terminal(s.info.status) {
+                    let info: writ.core.JobInfo = writ.core.JobInfo {
+                        id: s.info.id.clone(),
+                        kind: s.info.kind.clone(),
+                        label: s.info.label.clone(),
+                        owner: s.info.owner.clone(),
+                        status: s.info.status,
+                        detail: s.info.detail.clone(),
+                        exit_code: s.info.exit_code,
+                        progress: s.info.progress.clone(),
+                        started_at: s.info.started_at,
+                        finished_at: s.info.finished_at,
+                        durability: s.info.durability.clone(),
+                        attached: false,
+                        output_total: s.info.output_total,
+                        output_earliest: s.info.output_earliest,
+                        spill_path: s.info.spill_path.clone(),
+                    }
+                    detached = true
+                    detached_info = Option.Some(info.clone())
+                    out.push(slot_with(s, info, s.chunks, s.next_at, s.earliest))
+                } else {
+                    out.push(s.clone())
+                }
+            }
+            st.slots = out
+            let evs: Vec<writ.core.JobEvent> = st.events.clone()
+            match detached_info {
+                .Some(info) => evs.push(writ.core.JobEvent.Detached { job: info.clone() }),
+                .None => (),
+            }
+            st.events = evs
+            detached
+        })
+    }
+
+    fn cancel_requested(id: str) -> bool {
+        if !config.enabled { return false }
+        std.sync.Shared.with_mutex(state, { st =>
+            let out: bool = false
+            for s in st.slots {
+                if s.info.id == id { out = s.cancel }
+            }
+            out
+        })
+    }
+
+    fn list(owner: str) -> Vec<writ.core.JobInfo> {
+        if !config.enabled { return [] }
+        std.sync.Shared.with_mutex(state, { st =>
+            let out: Vec<writ.core.JobInfo> = []
+            for s in st.slots {
+                if s.info.attached { continue }
+                if s.info.owner == owner || s.info.owner.len() == 0u64 {
+                    out.push(s.info.clone())
+                }
+            }
+            out
+        })
+    }
+
+    fn get(id: str) -> Option<writ.core.JobInfo> {
+        if !config.enabled { return Option.None }
+        std.sync.Shared.with_mutex(state, { st =>
+            match slot_of(st, id) {
+                .Some(s) => Option.Some(s.info.clone()),
+                .None => Option.None,
+            }
+        })
+    }
+
+    fn read(id: str) -> writ.core.JobRead {
+        if !config.enabled { return writ.core.JobRead {} }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() })
+            st.events = pumped.events.clone()
+            let existing: Vec<JobSlot> = pumped.slots.clone()
+            let out: Vec<JobSlot> = []
+            let result: writ.core.JobRead = writ.core.JobRead {}
+            for s in existing {
+                if s.info.id == id {
+                    let (chunks, lossy) = collect_chunks(s, s.cursor)
+                    let next_at: u64 = s.next_at
+                    let deliver: bool = is_terminal(s.info.status) && !s.result_delivered
+                    let res: Option<str> = if deliver { s.result.clone() } else { Option.None }
+                    result = writ.core.JobRead {
+                        chunks,
+                        next: next_at,
+                        lossy,
+                        result: res.clone(),
+                        job: Option.Some(s.info.clone()),
+                    }
+                    out.push(JobSlot {
+                        info: s.info.clone(),
+                        pid: s.pid,
+                        chunks: s.chunks.clone(),
+                        next_at: s.next_at,
+                        earliest: s.earliest,
+                        cursor: next_at,
+                        result: s.result.clone(),
+                        result_delivered: s.result_delivered || deliver,
+                        cancel: s.cancel,
+                        kill_reason: s.kill_reason.clone(),
+                        cancel_at: s.cancel_at,
+                        kill_sent: s.kill_sent,
+                        notice: s.notice.clone(),
+                        notice_taken: s.notice_taken || is_terminal(s.info.status),
+                    })
+                } else {
+                    out.push(s.clone())
+                }
+            }
+            st.slots = out
+            result
+        })
+    }
+
+    fn read_at(id: str, from: u64) -> writ.core.JobRead {
+        if !config.enabled { return writ.core.JobRead {} }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() })
+            st.events = pumped.events.clone()
+            match slot_of(pumped, id) {
+                .Some(s) => {
+                    let (chunks, lossy) = collect_chunks(s, from)
+                    writ.core.JobRead {
+                        chunks,
+                        next: s.next_at,
+                        lossy,
+                        result: Option.None,
+                        job: Option.Some(s.info.clone()),
+                    }
+                }
+                .None => writ.core.JobRead {},
+            }
+        })
+    }
+
+    fn kill(id: str, reason: str) -> writ.core.KillOutcome {
+        if !config.enabled { return .Unknown }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let existing: Vec<JobSlot> = st.slots.clone()
+            let out: Vec<JobSlot> = []
+            let outcome: writ.core.KillOutcome = .Unknown
+            let stopping: Option<writ.core.JobInfo> = Option.None
+            for s in existing {
+                if s.info.id == id {
+                    if is_terminal(s.info.status) {
+                        outcome = .AlreadyFinished
+                        out.push(s.clone())
+                    } else if s.info.status is .Running {
+                        let info: writ.core.JobInfo = writ.core.JobInfo {
+                            id: s.info.id.clone(),
+                            kind: s.info.kind.clone(),
+                            label: s.info.label.clone(),
+                            owner: s.info.owner.clone(),
+                            status: .Stopping,
+                            detail: reason.clone(),
+                            exit_code: s.info.exit_code,
+                            progress: s.info.progress.clone(),
+                            started_at: s.info.started_at,
+                            finished_at: s.info.finished_at,
+                            durability: s.info.durability.clone(),
+                            attached: s.info.attached,
+                            output_total: s.info.output_total,
+                            output_earliest: s.info.output_earliest,
+                            spill_path: s.info.spill_path.clone(),
+                        }
+                        outcome = .Requested
+                        stopping = Option.Some(info.clone())
+                        out.push(JobSlot {
+                            info,
+                            pid: s.pid,
+                            chunks: s.chunks.clone(),
+                            next_at: s.next_at,
+                            earliest: s.earliest,
+                            cursor: s.cursor,
+                            result: s.result.clone(),
+                            result_delivered: s.result_delivered,
+                            cancel: true,
+                            kill_reason: reason.clone(),
+                        })
+                    } else {
+                        outcome = .Requested
+                        out.push(s.clone())
+                    }
+                } else {
+                    out.push(s.clone())
+                }
+            }
+            st.slots = out
+            match stopping {
+                .Some(info) => {
+                    let evs: Vec<writ.core.JobEvent> = st.events.clone()
+                    evs.push(writ.core.JobEvent.Stopping { job: info.clone() })
+                    st.events = evs
+                }
+                .None => (),
+            }
+            outcome
+        })
+    }
+
+    fn poll(owner: str) -> Vec<writ.core.JobEvent> {
+        if !config.enabled { return [] }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() })
+            st.slots = pumped.slots.clone()
+            let pending: Vec<writ.core.JobEvent> = pumped.events.clone()
+            let out: Vec<writ.core.JobEvent> = []
+            let rest: Vec<writ.core.JobEvent> = []
+            for ev in pending {
+                let ev_owner: str = event_owner(ev)
+                if ev_owner == owner || ev_owner.len() == 0u64 { out.push(ev.clone()) } else { rest.push(ev.clone()) }
+            }
+            st.events = rest
+            out
+        })
+    }
+
+    fn take_notices(owner: str) -> Vec<str> {
+        if !config.enabled { return [] }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() })
+            st.events = pumped.events.clone()
+            let existing: Vec<JobSlot> = pumped.slots.clone()
+            let out: Vec<JobSlot> = []
+            let notices: Vec<str> = []
+            let now: u64 = now_ms()
+            for s in existing {
+                let eligible: bool = is_terminal(s.info.status) && !s.notice_taken && (owner.len() == 0u64 || s.info.owner == owner || s.info.owner.len() == 0u64)
+                if !eligible {
+                    out.push(s.clone())
+                } else {
+                    let with_notice: JobSlot = finish_notice(s, now)
+                    match with_notice.notice {
+                        .Some(text) => notices.push(text.clone()),
+                        .None => (),
+                    }
+                    out.push(JobSlot {
+                        info: with_notice.info.clone(),
+                        pid: with_notice.pid,
+                        chunks: with_notice.chunks.clone(),
+                        next_at: with_notice.next_at,
+                        earliest: with_notice.earliest,
+                        cursor: with_notice.cursor,
+                        result: with_notice.result.clone(),
+                        result_delivered: with_notice.result_delivered,
+                        cancel: with_notice.cancel,
+                        kill_reason: with_notice.kill_reason.clone(),
+                        cancel_at: with_notice.cancel_at,
+                        kill_sent: with_notice.kill_sent,
+                        notice: Option.None,
+                        notice_taken: true,
+                    })
+                }
+            }
+            st.slots = out
+            notices
+        })
+    }
+
+    fn recover(owner: str) -> u64 {
+        if !config.enabled { return 0u64 }
+        let records: Vec<writ.core.JobRecord> = writ.core.JobMetadataStore.list(owner)
+        let now: u64 = now_ms()
+        let adopted: u64 = std.sync.Shared.with_mutex(state, { mut st =>
+            let existing: Vec<JobSlot> = st.slots.clone()
+            let out: Vec<JobSlot> = existing.clone()
+            let count: u64 = 0u64
+            for r in records {
+                let known: bool = false
+                for s in existing {
+                    if s.info.id == r.id { known = true }
+                }
+                if known { continue }
+                let info: writ.core.JobInfo = writ.core.JobInfo {
+                    id: r.id.clone(),
+                    kind: r.kind.clone(),
+                    label: r.label.clone(),
+                    owner: r.owner.clone(),
+                    status: status_from_text(r.status),
+                    detail: r.detail.clone(),
+                    exit_code: r.exit_code,
+                    started_at: r.started_at,
+                    finished_at: r.finished_at,
+                    durability: r.durability.clone(),
+                    spill_path: r.log_path.clone(),
+                }
+                let base: JobSlot = JobSlot { info: info.clone(), pid: r.pid }
+                if r.finished_at > 0u64 || is_terminal(info.status) {
+                    // durable history: listable, never polled again
+                    out.push(base)
+                    count += 1u64
+                } else if r.pid > 0u64 && alive(r.pid) {
+                    // live orphan: the pump pulls its log and settles it when the process ends
+                    out.push(base)
+                    count += 1u64
+                } else {
+                    // dead while nobody watched: settle from the exit sidecar (exit unknown if absent)
+                    let pulled: JobSlot = pull_slot(base)
+                    let outcome: writ.core.JobOutcome = outcome_from_exit(pulled)
+                    out.push(settle_slot(pulled, outcome, now))
+                    count += 1u64
+                }
+            }
+            st.slots = out
+            count
+        })
+        let _ = writ.core.JobMetadataStore.prune(now, 7u64 * 86_400_000u64, 200u64)
+        adopted
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// QueueJobRunner: the data-only background tool queue the host runner drains
+// ---------------------------------------------------------------------------------------------
+
+struct RunnerState {
+    pub queued: Vec<writ.core.JobTask> = [],
+    pub running: Vec<str> = [],
+}
+
+priv fn release_runner(move s: std.sync.Shared<std.sync.Mutex<RunnerState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Default `writ.core.JobRunner` layer: producers (`codemode`, `subagent`) queue a data-only task
+/// and the frontend runs one long-lived runner task that calls `next()` →
+/// `writ.core.Tools.call` (the tool's foreground path) → `Jobs.settle` → `finish`.
+pub layer QueueJobRunner: writ.core.JobRunner {
+    let state: std.sync.Shared<std.sync.Mutex<RunnerState>> = std.sync.Shared.new_mutex<RunnerState>(RunnerState {})
+    defer release_runner(move state);
+
+    fn available() -> bool { true }
+
+    fn submit(task: writ.core.JobTask) -> bool {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let q: Vec<writ.core.JobTask> = st.queued.clone()
+            q.push(task.clone())
+            st.queued = q
+        })
+        true
+    }
+
+    fn next() -> Option<writ.core.JobTask> {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let q: Vec<writ.core.JobTask> = st.queued.clone()
+            let out: Option<writ.core.JobTask> = Option.None
+            if q.len() > 0u64 {
+                let first: writ.core.JobTask = q[0u64].clone()
+                let rest: Vec<writ.core.JobTask> = []
+                let i = 1u64
+                while i < q.len() {
+                    rest.push(q[i].clone())
+                    i += 1u64
+                }
+                st.queued = rest
+                let r: Vec<str> = st.running.clone()
+                r.push(first.id.clone())
+                st.running = r
+                out = Option.Some(first)
+            }
+            out
+        })
+    }
+
+    fn finish(id: str) {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let r: Vec<str> = st.running.clone()
+            let keep: Vec<str> = []
+            for x in r {
+                if x != id { keep.push(x.clone()) }
+            }
+            st.running = keep
+        })
+    }
+
+    fn cancel(id: str) -> bool {
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let q: Vec<writ.core.JobTask> = st.queued.clone()
+            let keep: Vec<writ.core.JobTask> = []
+            let removed: bool = false
+            for t in q {
+                if t.id == id { removed = true } else { keep.push(t.clone()) }
+            }
+            st.queued = keep
+            removed
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model-facing job tools (job_output / job_list / job_kill)
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct JobOutputArgs {
+    @std.Json(rename: "job_id") pub job_id: Option<str> = .None,
+    @std.Json(rename: "jobId") pub job_id_camel: Option<str> = .None,
+    pub id: Option<str> = .None,
+    pub wait: Option<bool> = .None,
+    @std.Json(rename: "timeout_ms") pub timeout_ms: Option<u64> = .None,
+    @std.Json(rename: "wait_ms") pub wait_ms: Option<u64> = .None,
+}
+
+@derive(std.Json)
+pub struct JobKillArgs {
+    @std.Json(rename: "job_id") pub job_id: Option<str> = .None,
+    @std.Json(rename: "jobId") pub job_id_camel: Option<str> = .None,
+    pub id: Option<str> = .None,
+    pub reason: Option<str> = .None,
+}
+
+priv fn pick_job_id(a: Option<str>, b: Option<str>, c: Option<str>) -> Option<str> {
+    if a is .Some(v) { if v.trim().len() > 0u64 { return Option.Some(v.trim().clone()) } }
+    if b is .Some(v) { if v.trim().len() > 0u64 { return Option.Some(v.trim().clone()) } }
+    if c is .Some(v) { if v.trim().len() > 0u64 { return Option.Some(v.trim().clone()) } }
+    Option.None
+}
+
+priv fn ok_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
+    writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text.clone(), is_error: false }
+}
+
+priv fn err_result(call: writ.core.ToolCall, text: str) -> writ.core.ToolResult {
+    writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text.clone(), is_error: true }
+}
+
+pub fn job_tool_specs() -> Vec<writ.core.ToolSpec> {
+    [
+        writ.core.ToolSpec {
+            name: "job_output",
+            description: "Read a background job's new output and status (since the previous read). Set wait: true to block until the job settles or timeout_ms elapses (default 30000, max 600000). Every result ends with [status: ...].",
+            parameters: r#"{"type":"object","properties":{"job_id":{"type":"string","description":"Job id"},"wait":{"type":"boolean","description":"Block until the job settles or the timeout elapses"},"timeout_ms":{"type":"number","description":"Max wait in milliseconds (default 30000, max 600000)"}},"required":["job_id"]}"#,
         },
-    }
-    std.sync.Shared.with_mutex(jobs, { mut js =>
-        js.push(BgJob { id: id.clone(), command: args.command.clone(), pid, log: log_path.clone(), cwd: config.cwd.clone() })
-    })
-    ok_result(call, "Started background job ${id} (pid ${pid})\nlog: ${log_path}\nUse bg_status {\"id\":\"${id}\"} to read its output or bg_kill to stop it.")
+        writ.core.ToolSpec {
+            name: "job_list",
+            description: "List your background jobs: <id> [<kind>] <status> — <label>.",
+            parameters: r#"{"type":"object","properties":{}}"#,
+        },
+        writ.core.ToolSpec {
+            name: "job_kill",
+            description: "Request cancellation of a running background job; the job settles as killed once its work actually stops.",
+            parameters: r#"{"type":"object","properties":{"job_id":{"type":"string"},"reason":{"type":"string","description":"Optional reason recorded on the job"}},"required":["job_id"]}"#,
+        },
+    ]
 }
 
-priv fn run_status(
-    config: JobsConfig,
-    jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>,
-    call: writ.core.ToolCall,
-) -> writ.core.ToolResult needs { std.sys.Fs, std.sys.Process } {
-    let args: BgIdArgs = try {
-        std.json.decode<BgIdArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
-    } catch {
-        std.json.Bad { .. } => return err_result(call, "bg_status: invalid arguments; expected {\"id\"?: string}"),
-    }
-    let snapshot: Vec<BgJob> = std.sync.Shared.with_mutex(jobs, { js => js.clone() })
-    if args.id is .Some(wanted) {
-        for job in snapshot {
-            if job.id == wanted {
-                let running: bool = alive(job.pid)
-                let state: str = if running { "running" } else { "exited" }
-                let log: str = try { std.sys.Fs.read_text(job.log)? } catch { std.sys.IoError { .. } => "(log unreadable)", std.Malformed { .. } => "(log not UTF-8)" }
-                let tail: str = if log.trim().len() == 0u64 { "(no output)" } else { clip_tail(log.trim_end(), 4000u64) }
-                return ok_result(call, "${job.id}: ${state} (pid ${job.pid})\ncommand: ${job.command}\nlog: ${job.log}\n--- output ---\n${tail}")
-            }
-        }
-        return err_result(call, "bg_status: unknown job ${wanted}")
-    }
-    if snapshot.len() == 0u64 {
-        return ok_result(call, "(no background jobs)")
-    }
+/// Render one `job_output` read: stdout first, one `[stderr]` section, the dropped-output note
+/// when the ring evicted bytes, a once-only `result`, then the `[status: ...]` line. `log`
+/// narration never reaches the model.
+pub fn render_read(read: writ.core.JobRead, info: writ.core.JobInfo, now: u64) -> str {
     let out: str = ""
-    for job in snapshot {
-        let state: str = if alive(job.pid) { "running" } else { "exited" }
-        out.push("${job.id}\t${state}\tpid ${job.pid}\t${job.command}\n")
+    let err: str = ""
+    let saw: bool = false
+    for c in read.chunks {
+        if c.channel == "log" { continue }
+        if c.channel == "stderr" { err.push(c.text) } else { out.push(c.text) }
+        saw = true
     }
-    ok_result(call, out.trim_end())
+    let out_trim: str = out.trim_end().clone()
+    let err_trim: str = err.trim_end().clone()
+    let body: str = if !saw {
+        "(no new output)"
+    } else if err.len() == 0u64 {
+        out.clone()
+    } else if out.len() == 0u64 {
+        "[stderr]\n${err_trim}"
+    } else {
+        "${out_trim}\n[stderr]\n${err_trim}"
+    }
+    let note: str = if read.lossy {
+        let where: str = if info.spill_path.len() > 0u64 { info.spill_path.clone() } else { "(unavailable)" }
+        "\n[some output was dropped from memory; full output: ${where}]"
+    } else { "" }
+    let res: str = match read.result {
+        .Some(r) => "\n${r}",
+        .None => "",
+    }
+    "${body}${note}${res}\n${status_line(info, now)}"
 }
 
-priv fn run_kill(
-    jobs: std.sync.Shared<std.sync.Mutex<Vec<BgJob>>>,
-    call: writ.core.ToolCall,
-) -> writ.core.ToolResult needs { std.sys.Process } {
-    let args: BgIdArgs = try {
-        std.json.decode<BgIdArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
+priv fn run_output(call: writ.core.ToolCall) -> writ.core.ToolResult needs { writ.core.Jobs, std.sys.Clock } {
+    let args: JobOutputArgs = try {
+        std.json.decode<JobOutputArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
     } catch {
-        std.json.Bad { .. } => return err_result(call, "bg_kill: invalid arguments; expected {\"id\": string}"),
+        std.json.Bad { .. } => return err_result(call, "job_output: invalid arguments; expected {\"job_id\": string}"),
     }
-    if args.id is .None {
-        return err_result(call, "bg_kill: missing id")
+    let id: str = match pick_job_id(args.job_id, args.job_id_camel, args.id) {
+        .Some(v) => v,
+        .None => return err_result(call, "job_output: missing required argument \"job_id\""),
     }
-    let wanted: str = args.id ?? ""
-    let snapshot: Vec<BgJob> = std.sync.Shared.with_mutex(jobs, { js => js.clone() })
-    for job in snapshot {
-        if job.id == wanted {
-            let killed: bool = try {
-                std.sys.Process.kill(job.pid, 15)?
-                true
-            } catch {
-                std.os.Errno { .. } => false,
+    let wait: bool = args.wait ?? false
+    if wait {
+        let requested: u64 = args.timeout_ms ?? (args.wait_ms ?? DEFAULT_WAIT_MS)
+        let timeout_ms: u64 = if requested == 0u64 { DEFAULT_WAIT_MS } else if requested > MAX_WAIT_MS { MAX_WAIT_MS } else { requested }
+        let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+        let waiting: bool = true
+        while waiting {
+            let terminal: bool = match writ.core.Jobs.get(id) {
+                .Some(info) => is_terminal(info.status),
+                .None => true,
             }
-            if killed {
-                return ok_result(call, "SIGTERM sent to ${job.id} (pid ${job.pid})")
-            }
-            return ok_result(call, "${job.id} is not running (pid ${job.pid})")
+            if terminal { break }
+            if std.sys.Clock.now() >= deadline { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
         }
     }
-    err_result(call, "bg_kill: unknown job ${wanted}")
+    let read: writ.core.JobRead = writ.core.Jobs.read(id)
+    let job_opt: Option<writ.core.JobInfo> = read.job.clone()
+    match job_opt {
+        .Some(info) => ok_result(call, render_read(read, info, now_ms())),
+        .None => err_result(call, "job_output: unknown job ${id}"),
+    }
+}
+
+priv fn run_list(call: writ.core.ToolCall) -> writ.core.ToolResult needs { writ.core.Jobs, writ.core.SessionControl } {
+    let owner: str = current_owner()
+    let jobs: Vec<writ.core.JobInfo> = writ.core.Jobs.list(owner)
+    if jobs.len() == 0u64 { return ok_result(call, "(no background jobs)") }
+    let lines: Vec<str> = []
+    for j in jobs {
+        lines.push("${j.id} [${j.kind}] ${status_text(j.status)} — ${j.label}")
+    }
+    ok_result(call, std.text.join(lines, "\n"))
+}
+
+priv fn run_kill(call: writ.core.ToolCall) -> writ.core.ToolResult needs { writ.core.Jobs } {
+    let args: JobKillArgs = try {
+        std.json.decode<JobKillArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
+    } catch {
+        std.json.Bad { .. } => return err_result(call, "job_kill: invalid arguments; expected {\"job_id\": string}"),
+    }
+    let id: str = match pick_job_id(args.job_id, args.job_id_camel, args.id) {
+        .Some(v) => v,
+        .None => return err_result(call, "job_kill: missing required argument \"job_id\""),
+    }
+    let reason: str = args.reason ?? ""
+    match writ.core.Jobs.kill(id, reason) {
+        .Requested => ok_result(call, "requested cancellation of job ${id}"),
+        .AlreadyFinished => {
+            let word: str = match writ.core.Jobs.get(id) {
+                .Some(info) => status_text(info.status),
+                .None => "finished",
+            }
+            ok_result(call, "job ${id} is already ${word}")
+        }
+        .Unknown => err_result(call, "job_kill: unknown job ${id}"),
+    }
+}
+
+/// Wraps another `writ.core.Tools` layer and appends the job controls. `job_output` consumes the
+/// model's output cursor and the once-only result; `job_list` reads the caller's snapshot;
+/// `job_kill` requests cancellation (never signals by itself).
+pub layer BackgroundTools(move config: JobsConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Jobs, writ.core.SessionControl, std.sys.Clock } {
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
+        if !config.enabled { return out }
+        if !writ.core.Jobs.available() { return out }
+        let extra: Vec<writ.core.ToolSpec> = job_tool_specs()
+        for s in extra {
+            out.push(s.clone())
+        }
+        out
+    }
+
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        if !config.enabled { return writ.core.Tools.call(call) }
+        if !writ.core.Jobs.available() { return writ.core.Tools.call(call) }
+        if call.name == "job_output" { return run_output(call) }
+        if call.name == "job_list" { return run_list(call) }
+        if call.name == "job_kill" { return run_kill(call) }
+        writ.core.Tools.call(call)
+    }
 }

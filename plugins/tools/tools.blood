@@ -16,6 +16,8 @@ struct BashArgs {
     pub timeout: Option<u64> = .None,
     @std.Json(rename: "timeoutSeconds") pub timeout_seconds: Option<u64> = .None,
     @std.Json(rename: "timeout_seconds") pub timeout_seconds_snake: Option<u64> = .None,
+    @std.Json(rename: "run_in_background") pub run_in_background: Option<bool> = .None,
+    @std.Json(rename: "runInBackground") pub run_in_background_camel: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -100,14 +102,32 @@ priv fn spec_for_edit(spec: EditSpec) -> (Option<str>, Option<str>) {
     (old, pick_str(new, spec.new))
 }
 
-pub fn builtin_specs() -> Vec<writ.core.ToolSpec> {
-    [
-        writ.core.ToolSpec {
+/// The `bash` schema: when the job registry is composed, `run_in_background` is advertised and
+/// a foreground command that outlives its timeout keeps running as a background job.
+pub fn bash_spec(background: bool) -> writ.core.ToolSpec {
+    if background {
+        return writ.core.ToolSpec {
             name: "bash",
-            description: "Run a bash command in a fresh shell; default timeout 300s; output keeps its start and end.",
-            prompt: "Start servers/long jobs with nohup CMD > /tmp/NAME.log 2>&1 &.",
-            parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command to run"},"timeout":{"type":"number","description":"Seconds before the command is stopped (default 300)"}},"required":["command"]}"#,
-        },
+            description: "Run a bash command in a fresh shell; default timeout 300s. A command that outlives its timeout keeps running as a background job. Output keeps its start and end.",
+            prompt: "Start servers/long jobs with run_in_background: true; collect them with job_output and stop them with job_kill. A foreground command that outlives its timeout becomes a background job.",
+            parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command to run"},"timeout":{"type":"number","description":"Seconds before the command is promoted to a background job (default 300)"},"run_in_background":{"type":"boolean","description":"Return a job id immediately; collect with job_output, stop with job_kill. No timeout applies."}},"required":["command"]}"#,
+        }
+    }
+    writ.core.ToolSpec {
+        name: "bash",
+        description: "Run a bash command in a fresh shell; default timeout 300s; output keeps its start and end.",
+        prompt: "Start servers/long jobs with nohup CMD > /tmp/NAME.log 2>&1 &.",
+        parameters: r#"{"type":"object","properties":{"command":{"type":"string","description":"Bash command to run"},"timeout":{"type":"number","description":"Seconds before the command is stopped (default 300)"}},"required":["command"]}"#,
+    }
+}
+
+pub fn builtin_specs() -> Vec<writ.core.ToolSpec> {
+    builtin_specs_with(false)
+}
+
+pub fn builtin_specs_with(background: bool) -> Vec<writ.core.ToolSpec> {
+    [
+        bash_spec(background),
         writ.core.ToolSpec {
             name: "read",
             description: "Read a text file; offset (1-based) and limit select lines. Text only: use read_image for images.",
@@ -126,9 +146,9 @@ pub fn builtin_specs() -> Vec<writ.core.ToolSpec> {
     ]
 }
 
-pub layer BuiltinTools(move cwd: str): writ.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub layer BuiltinTools(move cwd: str): writ.core.Tools needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.Jobs, writ.core.SessionControl } {
     fn specs() -> Vec<writ.core.ToolSpec> {
-        builtin_specs()
+        builtin_specs_with(writ.core.Jobs.available())
     }
 
     fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
@@ -292,6 +312,60 @@ pub fn clip_output_saved(text: str, limit: u64, full_path: Option<str>) -> str {
     "${text[0..head_end]}\n[... ${omitted} chars omitted.${where} ...]\n${text[tail_start..text.len()]}"
 }
 
+/// Above this capture size the bash tool reads a bounded head/tail preview instead of loading
+/// the whole file into memory. Capture files remain the complete output on disk.
+pub const MAX_CAPTURE_READ_BYTES: u64 = 4_194_304u64;
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    st.len
+}
+
+/// Bounded head/tail preview of a capture file; never loads more than two small windows.
+priv fn read_output_preview(path: str, limit: u64) -> str needs { std.sys.Fs } {
+    let size: u64 = file_size(path)
+    if size <= limit {
+        let loaded: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        return match loaded {
+            .Some(text) => text,
+            .None => "(output unreadable)",
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head_len: u64 = limit / 3u64
+    let tail_at: u64 = size - (limit - head_len)
+    let head_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_len)
+    let head_n: u64 = try {
+        std.sys.Fs.read_at(fd, 0u64, head_len, mut head_buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let tail_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit - head_len)
+    let tail_n: u64 = try {
+        std.sys.Fs.read_at(fd, tail_at, limit - head_len, mut tail_buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let head: str = std.text.from_utf8_lossy(head_buf.view_of())
+    let tail: str = std.text.from_utf8_lossy(tail_buf.view_of())
+    let omitted: u64 = if size > head_n + tail_n { size - head_n - tail_n } else { 0u64 }
+    "${head}\n[... ${omitted} bytes omitted. Full output: ${path}. Search it with grep -n PATTERN ${path}, or print a range with sed -n 'START,ENDp' ${path}. ...]\n${tail}"
+}
+
 priv fn save_full_output(text: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let made: bool = try {
         std.sys.Fs.make_dir_all(OUTPUT_DIR)?
@@ -310,7 +384,35 @@ priv fn save_full_output(text: str) -> Option<str> needs { std.sys.Fs, std.sys.C
     if written { Option.Some(path) } else { Option.None }
 }
 
-priv fn run_bash(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+/// Signal the job's process group (the child is its own group leader via `own_group`), falling
+/// back to the plain pid when the group kill is rejected.
+priv fn signal_group(pid: u64, signal: i32) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "kill -${signal} -- -${pid} 2>/dev/null || kill -${signal} ${pid} 2>/dev/null || true")
+    let _ = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn owner_now() -> str needs { writ.core.SessionControl } {
+    writ.core.SessionControl.current_id()
+}
+
+priv fn job_label(command: str) -> str {
+    if command.len() <= 120u64 { return command.clone() }
+    let cut: u64 = command.floor_char_boundary(120u64)
+    "${command[0..cut]}…"
+}
+
+/// Run one bash command. With `writ.core.Jobs` composed, every call is registered as a job:
+/// attached (hidden) while the tool waits, `run_in_background` returns the id at once, and a
+/// foreground command that outlives its timeout is promoted (detached) instead of killed.
+/// Without a job registry the behaviour is the legacy foreground-only path.
+priv fn run_bash(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, writ.core.Jobs, writ.core.SessionControl } {
     let args: BashArgs = try {
         std.json.decode<BashArgs>(_arguments(call))?
     } catch {
@@ -327,6 +429,11 @@ priv fn run_bash(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult nee
     let timeout_opt: Option<u64> = if timeout_opt is .Some(_) { timeout_opt } else if args.timeout_seconds is .Some(_) { args.timeout_seconds } else { args.timeout_seconds_snake }
     let requested: u64 = timeout_opt ?? DEFAULT_BASH_TIMEOUT_S
     let timeout_s: u64 = if requested == 0u64 { DEFAULT_BASH_TIMEOUT_S } else if requested > MAX_BASH_TIMEOUT_S { MAX_BASH_TIMEOUT_S } else { requested }
+    let background: bool = (args.run_in_background ?? false) || (args.run_in_background_camel ?? false)
+    let jobs_on: bool = writ.core.Jobs.available()
+    if background && !jobs_on {
+        return err_result(call, "bash: run_in_background is unavailable in this composition (no writ.background plugin)")
+    }
     let made: bool = try {
         std.sys.Fs.make_dir_all(OUTPUT_DIR)?
         true
@@ -334,37 +441,96 @@ priv fn run_bash(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult nee
         std.sys.IoError { .. } => false,
     }
     if !made { return err_result(call, "bash: cannot create output directory ${OUTPUT_DIR}") }
-    // All bash output (foreground + background) goes to a file rather than a pipe. The wrapper
-    // runs in its own process but not its own process group (own_group=false), so on timeout
-    // abort() kills only the foreground shell and background jobs started with `&`/nohup survive.
-    let capture_path: str = "${OUTPUT_DIR}/.bash-run-${std.sys.Clock.now()}.log"
-    let wrapper: str = "exec > \"$$1\" 2>&1; eval \"$$2\""
+    // All bash output goes to a file rather than a pipe. With a job registry the same file is
+    // the job's pull source and `<path>.exit` carries the exit code, so a detached/promoted job
+    // settles after the tool has returned. Without one the wrapper runs outside its own process
+    // group (own_group=false) and timeout aborts only the foreground shell (legacy behaviour).
+    // Prefix deliberately does not match the legacy `.bash-run-*` diagnostic glob, so a command
+    // inspecting old run logs cannot accidentally cat the capture file it is currently writing.
+    let base: str = "${OUTPUT_DIR}/.writ-bash-${std.sys.Clock.now()}"
+    let capture_path: str = "${base}.log"
+    let exit_path: str = "${capture_path}.exit"
+    let job_id: str = if jobs_on {
+        let registered: Option<str> = writ.core.Jobs.register("bash", job_label(command), owner_now(), !background, "durable", capture_path)
+        match registered {
+            .Some(id) => id,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let has_job: bool = job_id.len() > 0u64
+    let wrapper: str = if has_job {
+        // EXIT trap records the status even when the command itself calls `exit`.
+        "exec > \"$1\" 2>&1; trap 'printf \"%s\" \"$?\" > \"$3\"' EXIT; eval \"$2\""
+    } else {
+        "exec > \"$1\" 2>&1; eval \"$2\""
+    }
     let cmd: std.sys.Command = std.sys.command("bash")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, wrapper)
     std.sys.arg(mut cmd, "writ-bash")
     std.sys.arg(mut cmd, capture_path)
     std.sys.arg(mut cmd, command)
+    if has_job { std.sys.arg(mut cmd, exit_path) }
     std.sys.in_dir(mut cmd, cwd)
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.Null,
         stderr: std.sys.Stream.Null,
-        own_group: false,
+        own_group: has_job,
         reset_sigpipe: true,
     }
     let child: std.sys.IoChild = try {
         std.sys.spawn_io(cmd, opts)?
     } catch {
-        std.sys.IoError { kind, .. } => return err_result(call, "bash: could not run command (${kind})"),
+        std.sys.IoError { kind, .. } => {
+            if has_job {
+                writ.core.Jobs.settle(job_id, writ.core.JobOutcome { status: .Failed, detail: "spawn failed: ${kind}", exit_code: Option.None, result: Option.None })
+            }
+            return err_result(call, "bash: could not run command (${kind})")
+        }
+    }
+    let pid: u64 = std.sys.IoChild.pid(child).to_u64()
+    if has_job { writ.core.Jobs.set_pid(job_id, pid) }
+    if background {
+        // Detach the child handle: the wrapper's exit sidecar and the registry's pump settle it.
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(e) => {
+                let std.sys.IoDetachError { child: leftover, error } = e
+                std.sys.IoChild.abort(move leftover)
+                if has_job {
+                    writ.core.Jobs.settle(job_id, writ.core.JobOutcome { status: .Failed, detail: "detach failed: ${error}", exit_code: Option.None, result: Option.None })
+                }
+                return err_result(call, "bash: could not detach background job (${error})")
+            },
+        }
+        return ok_result(call, "started background job ${job_id} (pid ${pid})\nUse job_output {\"job_id\":\"${job_id}\"} to collect its output or job_kill to stop it.")
     }
     let timeout_ns: u64 = timeout_s * 1_000_000_000u64
     let deadline: u64 = std.sys.Clock.now() + timeout_ns
     let exit_opt: Option<std.sys.Exit> = .None
     let timed_out = false
     let wait_failed: Option<str> = .None
+    let cancel_at: Option<u64> = Option.None
+    let cancel_killed = false
     while exit_opt is .None && !timed_out && wait_failed is .None {
         let now: u64 = std.sys.Clock.now()
+        if has_job && writ.core.Jobs.cancel_requested(job_id) {
+            match cancel_at {
+                .None => {
+                    signal_group(pid, 15i32)
+                    cancel_at = Option.Some(now)
+                },
+                .Some(t) => {
+                    if !cancel_killed && now > t + 2_000_000_000u64 {
+                        signal_group(pid, 9i32)
+                        cancel_killed = true
+                    }
+                },
+            }
+        }
         if now >= deadline {
             timed_out = true
             break
@@ -378,29 +544,60 @@ priv fn run_bash(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult nee
             std.sys.IoError { kind, .. } => { wait_failed = .Some("${kind}") },
         }
     }
+    if timed_out && has_job {
+        // Promotion: keep the child running (do NOT abort), hand the id back to the model.
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => (),
+            .Err(e) => {
+                let std.sys.IoDetachError { child: leftover, error } = e
+                std.sys.IoChild.abort(move leftover)
+                let _ = error
+            },
+        }
+        let _ = writ.core.Jobs.detach(job_id)
+        let tail: str = if file_size(capture_path) == 0u64 {
+            "(no output yet)"
+        } else {
+            read_output_preview(capture_path, MAX_OUTPUT_CHARS).trim_end().clone()
+        }
+        return ok_result(call, "timed out after ${timeout_s}s — still running as background job ${job_id}\nuse job_output {\"job_id\":\"${job_id}\"} to collect its output or job_kill to stop it.\n--- output so far ---\n${tail}")
+    }
     child.abort()
     if wait_failed is .Some(msg) {
+        if has_job {
+            writ.core.Jobs.settle(job_id, writ.core.JobOutcome { status: .Failed, detail: "wait failed: ${msg}", exit_code: Option.None, result: Option.None })
+        }
         return err_result(call, "bash: could not wait for command (${msg})")
     }
-    let raw: str = try {
-        std.sys.Fs.read_text(capture_path)?
-    } catch {
-        std.sys.IoError { kind, .. } => return err_result(call, "bash: cannot read output (${kind})"),
-        std.Malformed { .. } => return err_result(call, "bash: output is not valid UTF-8"),
-    }
-    let trimmed_out: str = raw.trim_end().clone()
-    let body: str = if trimmed_out.len() == 0u64 {
-        "(no output)"
-    } else if trimmed_out.len() <= MAX_OUTPUT_CHARS {
-        trimmed_out
+    let capture_size: u64 = file_size(capture_path)
+    let body: str = if capture_size > MAX_CAPTURE_READ_BYTES {
+        let preview: str = read_output_preview(capture_path, MAX_OUTPUT_CHARS)
+        if preview.trim().len() == 0u64 { "(no output)" } else { preview }
     } else {
-        let saved: Option<str> = save_full_output(trimmed_out)
-        clip_output_saved(trimmed_out, MAX_OUTPUT_CHARS, saved)
+        let raw: str = try {
+            std.sys.Fs.read_text(capture_path)?
+        } catch {
+            std.sys.IoError { kind, .. } => return err_result(call, "bash: cannot read output (${kind})"),
+            std.Malformed { .. } => return err_result(call, "bash: output is not valid UTF-8"),
+        }
+        let trimmed_out: str = raw.trim_end().clone()
+        if trimmed_out.len() == 0u64 {
+            "(no output)"
+        } else if trimmed_out.len() <= MAX_OUTPUT_CHARS {
+            trimmed_out
+        } else {
+            let saved: Option<str> = save_full_output(trimmed_out)
+            clip_output_saved(trimmed_out, MAX_OUTPUT_CHARS, saved)
+        }
     }
     let notes: Vec<str> = []
     let failed: bool = false
     if timed_out {
         notes.push("[timed out after ${timeout_s}s]")
+        failed = true
+    }
+    if cancel_at is .Some(_) {
+        notes.push("[killed]")
         failed = true
     }
     if exit_opt is .Some(ex) {
@@ -417,6 +614,31 @@ priv fn run_bash(cwd: str, call: writ.core.ToolCall) -> writ.core.ToolResult nee
         }
     }
     let text: str = if notes.len() == 0u64 { body } else { "${body}\n${std.text.join(notes, " ")}" }
+    if has_job {
+        let status: writ.core.JobStatus = if cancel_at is .Some(_) { .Killed } else if failed { .Failed } else { .Completed }
+        let detail: str = if cancel_at is .Some(_) {
+            "killed"
+        } else {
+            match exit_opt {
+                .Some(ex) => match ex {
+                    .Code { code } => "exit code: ${code.to_u64()}",
+                    .Signal { number } => "signal: ${number.to_u64()}",
+                    .Unknown => "",
+                },
+                .None => "",
+            }
+        }
+        let exit_code: Option<i64> = match exit_opt {
+            .Some(ex) => match ex {
+                .Code { code } => Option.Some(code.to_u64().to_i64()),
+                .Signal { .. } => Option.None,
+                .Unknown => Option.None,
+            },
+            .None => Option.None,
+        }
+        writ.core.Jobs.append(job_id, body, "stdout")
+        writ.core.Jobs.settle(job_id, writ.core.JobOutcome { status, detail, exit_code, result: Option.None })
+    }
     writ.core.ToolResult {
         call_id: call.id.clone(),
         name: call.name.clone(),

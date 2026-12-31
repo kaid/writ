@@ -15,7 +15,10 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
 | `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
 | `writ.core.SessionMetadata` / `ModelCatalogCache` | `NoMetadataStore` (inert/JSON fallback), `writ.store.SqliteMetadataStore` | rebuildable session index/prefs and provider model catalog caches; the JSONL log remains canonical |
-| `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
+| `writ.core.Jobs` | `NoJobs` (inert), `writ.background.LocalJobs` | in-memory background-job registry: identity, owner, lifecycle, output ring/cursors, kill/poll; producers (`bash`) register and settle |
+| `writ.core.JobMetadataStore` | `NoJobMetadata` (inert), `writ.store.SqliteJobMetadata` | optional derived job records (`JobRecord`: id/owner/kind/label/status/exit code/pid/log path/cursor); written on register/settle only |
+| `writ.core.JobRunner` | `NoJobRunner` (inert), `writ.background.QueueJobRunner` | data-only queue of background tool tasks (`JobTask`: id/kind/tool/arguments) drained by the frontend's runner task, which executes `writ.core.Tools.call` and settles the job (`codemode` / `subagent` `run_in_background`) |
+| `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction; drains pending background-job completion notices (`writ.core.Jobs.take_notices`) at step boundaries as user messages |
 | `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
 
 TUI startup activates **every** provider whose credential is reachable: OpenCode when its
@@ -81,7 +84,7 @@ it with their own credentials, headers and model filters.
 
 ```json
 {
-  "plugins": ["writ.core", "writ.attachment", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.codemode", "writ.tui"],
+  "plugins": ["writ.core", "writ.attachment", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.background", "writ.codemode", "writ.tui"],
   "model": "auto",
   "tools": "builtin",
   "prompt": "minimal",
@@ -92,9 +95,12 @@ it with their own credentials, headers and model filters.
 ```
 
 - `plugins` must name plugins compiled into the binary (unknown ids fail startup). The default
-  profile enables core, session, opencode, vercel, tools, Code Mode and TUI. Optional tool plugins
-  (`writ.background`, `writ.subagent`, `writ.mcp`) are **opt-in**: add their id to `plugins` to
-  make their tools callable. When `writ.codemode` is enabled, MCP tools are hidden from the
+  profile enables core, attachment, session, opencode, vercel, tools, background jobs, Code Mode
+  and TUI. `writ.background` supplies the job registry (`writ.core.Jobs`) and the
+  `job_output` / `job_list` / `job_kill` tools; `bash` advertises `run_in_background` and
+  promotes a timed-out foreground command to a background job while it is listed. Optional tool
+  plugins (`writ.subagent`, `writ.mcp`) stay **opt-in**: add their id to `plugins` to make their
+  tools callable. When `writ.codemode` is enabled, MCP tools are hidden from the
   provider-facing tool list (no 133-schema dump) and become discoverable/callable inside a
   `codemode` script; direct tools are `bash`, `read`, `read_image`, `edit`, `write`, `codemode`.
 - `model`: `auto` (OpenCode when a credential exists, then Vercel AI Gateway, else echo),

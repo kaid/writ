@@ -17,6 +17,8 @@ pub struct CodeModeArgs {
     pub code: str = "",
     pub timeout_ms: u64 = 0u64,
     pub max_output_chars: u64 = 0u64,
+    @std.Json(omit_empty: true, rename: "run_in_background") pub run_in_background: Option<bool> = .None,
+    @std.Json(omit_empty: true, rename: "runInBackground") pub run_in_background_camel: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -160,6 +162,19 @@ return __out.join('\n');
 
 pub const CODEMODE_DESC: str = "Run JavaScript in a crimsonjs sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. Only script output reaches the model."
 pub const CODEMODE_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"JavaScript async function body; use await tools.<name>(args), searchTools, describeTool, return/text/console."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."}},"required":["code"]}"#
+
+pub const CODEMODE_PARAMS_BACKGROUND: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"JavaScript async function body; use await tools.<name>(args), searchTools, describeTool, return/text/console."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."},"run_in_background":{"type":"boolean","description":"Queue the script as a background job and return its id at once; collect it with job_output, stop it with job_kill."}},"required":["code"]}"#
+
+/// First non-empty line of the script as a one-line job label.
+pub fn code_label(code: str) -> str {
+    let line: str = code.trim().clone()
+    for l in code.lines() {
+        if l.trim().len() > 0u64 { line = l.trim().clone(); break }
+    }
+    if line.len() <= 80u64 { return line }
+    let cut: u64 = line.floor_char_boundary(80u64)
+    "${line[0u64..cut]}…"
+}
 
 priv fn compact_one_line(text: str, max_chars: u64) -> str {
     let s: str = text.replace("\r", " ").replace("\n", " ").replace("\t", " ").replace("**", "").replace("`", "")
@@ -670,7 +685,7 @@ priv fn release_codemode_store(move s: std.sync.Shared<std.sync.Mutex<Vec<StoreK
     std.sync.Shared.release_mutex(move s)
 }
 
-pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, std.sys.Clock } {
+pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Jobs, writ.core.JobRunner, writ.core.SessionControl, std.sys.Clock } {
     let store_state: std.sync.Shared<std.sync.Mutex<Vec<StoreKv>>> = std.sync.Shared.new_mutex<Vec<StoreKv>>([])
     defer release_codemode_store(move store_state);
 
@@ -681,11 +696,12 @@ pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { wr
         for s in base {
             if !s.name.starts_with("mcp__") { out.push(s.clone()) }
         }
+        let background: bool = writ.core.Jobs.available() && writ.core.JobRunner.available()
         out.push(writ.core.ToolSpec {
             name: "codemode",
             description: CODEMODE_DESC,
             prompt: "",
-            parameters: CODEMODE_PARAMS,
+            parameters: if background { CODEMODE_PARAMS_BACKGROUND } else { CODEMODE_PARAMS },
         })
         out
     }
@@ -713,6 +729,48 @@ pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { wr
             }
         }
         let timeout_ms: u64 = if args.timeout_ms == 0u64 { 60000u64 } else if args.timeout_ms > 300000u64 { 300000u64 } else { args.timeout_ms }
+        let background: bool = (args.run_in_background ?? false) || (args.run_in_background_camel ?? false)
+        if background {
+            if !writ.core.Jobs.available() || !writ.core.JobRunner.available() {
+                return writ.core.ToolResult {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: "codemode: run_in_background is unavailable in this composition (needs writ.background and a job runner)",
+                    is_error: true,
+                }
+            }
+            let owner: str = writ.core.SessionControl.current_id()
+            match writ.core.Jobs.register("codemode", code_label(args.code), owner, false, "process", "") {
+                .Some(id) => {
+                    let task_args: str = std.json.encode<CodeModeArgs>(CodeModeArgs {
+                        code: args.code.clone(),
+                        timeout_ms: args.timeout_ms,
+                        max_output_chars: args.max_output_chars,
+                    })
+                    if !writ.core.JobRunner.submit(writ.core.JobTask { id: id.clone(), kind: "codemode", tool: "codemode", arguments: task_args }) {
+                        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Failed, detail: "job runner unavailable", exit_code: Option.None, result: Option.None })
+                        return writ.core.ToolResult {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: "codemode: job runner unavailable",
+                            is_error: true,
+                        }
+                    }
+                    return writ.core.ToolResult {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: "started background job ${id}\nUse job_output {\"job_id\":\"${id}\"} to collect its output or job_kill to stop it.",
+                        is_error: false,
+                    }
+                }
+                .None => return writ.core.ToolResult {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: "codemode: job registry unavailable",
+                    is_error: true,
+                },
+            }
+        }
         let mem_limit: u64 = 64u64 * 1024u64 * 1024u64
         let out: str = clip_chars(run_script(args.code, mem_limit, timeout_ms, { (op: str, payload: str) -> str => {
                 if op == "call" {

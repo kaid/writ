@@ -12,26 +12,46 @@ pub struct SubagentConfig {
 @derive(std.Json)
 struct SubagentArgs {
     pub prompt: str,
+    @std.Json(omit_empty: true, rename: "run_in_background") pub run_in_background: Option<bool> = .None,
+    @std.Json(omit_empty: true, rename: "runInBackground") pub run_in_background_camel: Option<bool> = .None,
+}
+
+pub fn subagent_spec(background: bool) -> writ.core.ToolSpec {
+    if background {
+        return writ.core.ToolSpec {
+            name: "subagent",
+            description: "Ask a focused subagent (fresh context, no tools) to analyze something and return a concise answer. Give it all needed context in the prompt.",
+            parameters: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete self-contained task for the subagent"},"run_in_background":{"type":"boolean","description":"Queue the delegation as a background job and return its id at once; collect the answer with job_output, stop it with job_kill."}},"required":["prompt"]}"#,
+        }
+    }
+    writ.core.ToolSpec {
+        name: "subagent",
+        description: "Ask a focused subagent (fresh context, no tools) to analyze something and return a concise answer. Give it all needed context in the prompt.",
+        parameters: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete self-contained task for the subagent"}},"required":["prompt"]}"#,
+    }
 }
 
 pub fn subagent_specs() -> Vec<writ.core.ToolSpec> {
-    [
-        writ.core.ToolSpec {
-            name: "subagent",
-            description: "Ask a focused subagent (fresh context, no tools) to analyze something and return a concise answer. Give it all needed context in the prompt.",
-            parameters: r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete self-contained task for the subagent"}},"required":["prompt"]}"#,
-        },
-    ]
+    [subagent_spec(false)]
 }
 
-pub layer SubagentTools(move config: SubagentConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Model } {
+/// First line of the delegation prompt as a one-line job label.
+pub fn subagent_label(prompt: str) -> str {
+    let line: str = prompt.trim().clone()
+    for l in prompt.lines() {
+        if l.trim().len() > 0u64 { line = l.trim().clone(); break }
+    }
+    if line.len() <= 80u64 { return line }
+    let cut: u64 = line.floor_char_boundary(80u64)
+    "${line[0u64..cut]}…"
+}
+
+pub layer SubagentTools(move config: SubagentConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Model, writ.core.Jobs, writ.core.JobRunner, writ.core.SessionControl } {
     fn specs() -> Vec<writ.core.ToolSpec> {
         let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
         if !config.enabled { return out }
-        let extra = subagent_specs()
-        for s in move extra {
-            out.push(s)
-        }
+        let background: bool = writ.core.Jobs.available() && writ.core.JobRunner.available()
+        out.push(subagent_spec(background))
         out
     }
 
@@ -53,6 +73,24 @@ pub layer SubagentTools(move config: SubagentConfig): writ.core.Tools needs { wr
             prompt[0..cut].clone()
         } else {
             prompt
+        }
+        let background: bool = (args.run_in_background ?? false) || (args.run_in_background_camel ?? false)
+        if background {
+            if !writ.core.Jobs.available() || !writ.core.JobRunner.available() {
+                return err_result(call, "subagent: run_in_background is unavailable in this composition (needs writ.background and a job runner)")
+            }
+            let owner: str = writ.core.SessionControl.current_id()
+            match writ.core.Jobs.register("subagent", subagent_label(clipped), owner, false, "process", "") {
+                .Some(id) => {
+                    let task_args: str = std.json.encode<SubagentArgs>(SubagentArgs { prompt: clipped.clone() })
+                    if !writ.core.JobRunner.submit(writ.core.JobTask { id: id.clone(), kind: "subagent", tool: "subagent", arguments: task_args }) {
+                        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Failed, detail: "job runner unavailable", exit_code: Option.None, result: Option.None })
+                        return err_result(call, "subagent: job runner unavailable")
+                    }
+                    return ok_result(call, "started background job ${id}\nUse job_output {\"job_id\":\"${id}\"} to collect its answer or job_kill to stop it.")
+                }
+                .None => return err_result(call, "subagent: job registry unavailable"),
+            }
         }
         let reply = try {
             writ.core.Model.complete(writ.core.ModelRequest {

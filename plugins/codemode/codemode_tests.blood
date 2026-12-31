@@ -1,5 +1,17 @@
 namespace writ.codemode
 
+/// Fixed session owner for the job-aware codemode tool.
+layer TestSessionControl: writ.core.SessionControl {
+    fn current_id() -> str { "sess-test" }
+    fn list() -> Vec<writ.core.SessionInfo> { [] }
+    fn resume(id: str) -> bool { let _ = id; false }
+    fn new_session() -> str { "sess-test" }
+    fn branch_to(index: u64) -> writ.core.RewindReport fails { writ.core.SessionRewindError } {
+        let _ = index
+        fail writ.core.SessionRewindError { message: "test" }
+    }
+}
+
 layer FakeBaseTools: writ.core.Tools {
     fn specs() -> Vec<writ.core.ToolSpec> {
         [
@@ -52,7 +64,7 @@ test "crimsonjs sandbox executes async code and basic output" {
 }
 
 test "codemode hides MCP schemas from provider specs and calls base tools through JS" {
-    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let specs = writ.core.Tools.specs()
         let has_codemode = false
         for s in specs {
@@ -68,7 +80,7 @@ test "codemode hides MCP schemas from provider specs and calls base tools throug
 }
 
 test "codemode discovers MCP tools lazily with compact signatures" {
-    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let hits: str = run_code("const hits = await searchTools('invoices'); return hits.map(h => h.name + '|' + h.signature).join('\\n');")
         assert hits.contains("mcp__virtual__list_invoices")
         assert hits.contains("list_invoices(account_slug: string") || hits.contains("mcp__virtual__list_invoices(account_slug: string")
@@ -89,7 +101,7 @@ test "codemode discovers MCP tools lazily with compact signatures" {
 }
 
 test "codemode host store persists across script calls" {
-    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let first: str = run_code("await store('k', {n: 7}); return (await load('k')).n;")
         assert first.contains("7")
         let second: str = run_code("return await load('k');")
@@ -98,12 +110,70 @@ test "codemode host store persists across script calls" {
 }
 
 test "codemode inner-call allowlist blocks unlisted tools while allowing listed ones" {
-    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true, allowlist: "echo,mcp__virtual__get_*" }) } {
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true, allowlist: "echo,mcp__virtual__get_*" }) } {
         let ok: str = run_code("return await tools.echo({text: 'yes'});")
         assert ok.contains("echo:")
         let denied: str = run_code("try { await tools.mcp__virtual__list_invoices({account_slug: 'x'}); return 'unexpected'; } catch (e) { return String(e.message || e); }")
         assert denied.contains("not allowed") || denied.contains("unexpected") == false
         let allowed: str = run_code("return await tools.mcp__virtual__get_invoice({id: '1'});")
         assert allowed.contains("mcp-result:mcp__virtual__get_invoice")
+    }
+}
+
+test "run_in_background queues a data-only task and the runner's foreground path yields the result" {
+    provide {
+        std.sys.Clock = std.sys.Clock.Live,
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        FakeBaseTools,
+        writ.core.MemorySession,
+        writ.core.NoJobMetadata,
+        TestSessionControl,
+        writ.background.LocalJobs(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-cm-jobs" }),
+        writ.background.QueueJobRunner(),
+        CodeModeTools(CodeModeConfig { enabled: true }),
+        writ.background.BackgroundTools(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-cm-jobs" }),
+    } {
+        let started = writ.core.Tools.call(writ.core.ToolCall {
+            id: "s",
+            name: "codemode",
+            arguments: r#"{"code":"return 6 * 7","run_in_background":true}"#,
+        })
+        assert !started.is_error
+        assert started.content.contains("started background job codemode-1")
+        let task = match writ.core.JobRunner.next() {
+            .Some(t) => t,
+            .None => writ.core.JobTask {},
+        }
+        assert task.id == "codemode-1"
+        assert task.tool == "codemode"
+        assert task.arguments.contains("6 * 7")
+        assert !task.arguments.contains("run_in_background")
+        assert writ.core.Jobs.get("codemode-1") is .Some(info) && info.status is .Running
+        // the host runner executes the tool's foreground path; the job carries the result
+        let res = writ.core.Tools.call(writ.core.ToolCall { id: task.id.clone(), name: task.tool.clone(), arguments: task.arguments.clone() })
+        assert !res.is_error
+        assert res.content.contains("42")
+        writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+        writ.core.JobRunner.finish(task.id)
+        let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"codemode-1\"}" })
+        assert read.content.contains("42")
+        assert read.content.contains("[status: completed")
+        // the job is visible in the list with its kind and label
+        let listed = writ.core.Tools.call(writ.core.ToolCall { id: "l", name: "job_list", arguments: "{}" })
+        assert listed.content.contains("[codemode] completed")
+        // without the registry/runners composed, run_in_background is rejected
+    }
+}
+
+test "run_in_background is rejected when no job registry or runner is composed" {
+    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, CodeModeTools(CodeModeConfig { enabled: true }) } {
+        let res = writ.core.Tools.call(writ.core.ToolCall {
+            id: "s",
+            name: "codemode",
+            arguments: r#"{"code":"return 1","run_in_background":true}"#,
+        })
+        assert res.is_error
+        assert res.content.contains("run_in_background is unavailable")
     }
 }

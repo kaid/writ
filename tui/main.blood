@@ -49,14 +49,14 @@ pub enum UiMsg {
     Usage { tokens: u64, messages: u64 },
     /// Provider-reported token usage for a finished model call (cache hit rate display).
     ModelUsage { usage: writ.core.TokenUsage },
-    JobsLoaded { jobs: Vec<writ.core.JobInfo> },
+    JobsLoaded { jobs: Vec<writ.core.JobInfo>, tails: Vec<str> = [] },
     SessionsLoaded { sessions: Vec<writ.core.SessionInfo> },
     ModelsLoaded { choices: Vec<writ.core.ModelChoice> },
     ProvidersLoaded { providers: Vec<str> },
     EffortsLoaded { efforts: Vec<str>, current: str },
     EffortChanged { effort: str, label: str, message: str },
     EffortCycled { effort: str, label: str },
-    JobFinished { id: str, command: str },
+    JobFinished { id: str, label: str },
     Reasoning { text: str },
     AssistantEnd { text: str },
     ToggleThinking { index: u64 },
@@ -127,6 +127,8 @@ pub struct State {
     pub tick: u64 = 0u64,
     /// Whether the last assistant entry is receiving streamed deltas.
     pub streaming: bool = false,
+    /// Tick phase used to throttle busy/idle spinner redraws when no text is streaming.
+    pub tick_phase: u8 = 3u8,
     /// Prompt history, newest last; Up/Down browse it from the first/last input line.
     pub history: Vec<str> = [],
     pub history_ix: i64 = -1i64,
@@ -145,6 +147,13 @@ pub struct State {
     pub cache_hit_percent: Option<u64> = .None,
     /// Expand long tool output instead of showing its first 8 lines.
     pub expand_tools: bool = false,
+    /// Running (non-terminal) background jobs of the current session, for the status-row chip.
+    pub jobs_running: u64 = 0u64,
+    /// Jobs-panel two-step kill: the armed job id and when Enter armed it (frame ns).
+    pub job_kill_armed: str = "",
+    pub job_kill_armed_at: u64 = 0u64,
+    /// Set by a user-authored submission; the UI frame clears it and refills the wake budget.
+    pub wake_budget_refill: bool = false,
     /// Active overlay panel and its selectable rows.
     pub panel: PanelKind = .None,
     pub panel_items: Vec<PanelItem> = [],
@@ -1434,12 +1443,42 @@ fn panel_hint(kind: PanelKind, lang: str) -> str {
 fn panel_rows(s: State) -> u64 {
     if s.panel == .None { return 0u64 }
     let content: u64 = if s.panel_loading || s.panel_items.len() == 0u64 { 1u64 } else { std.num.min<u64>(s.panel_items.len(), 6u64) }
-    2u64 + content
+    let detail: u64 = if !s.panel_loading && s.panel_items.len() > 0u64 {
+        let idx: u64 = std.num.min<u64>(s.panel_cursor, s.panel_items.len() - 1u64)
+        if s.panel_items[idx].detail.len() > 0u64 { 1u64 } else { 0u64 }
+    } else {
+        0u64
+    }
+    2u64 + content + detail
 }
 
 fn suggestion_rows(s: State) -> u64 {
     if s.panel != .None || s.suggestions.len() == 0u64 { return 0u64 }
     std.num.min<u64>(s.suggestions.len(), 5u64)
+}
+
+/// Bounded tail of each job's ring for the `/jobs` detail line: reads at most the last 4 KiB per
+/// job and keeps the last 400 characters of visible output (never the `log` channel).
+fn job_tails(jobs: Vec<writ.core.JobInfo>) -> Vec<str> needs { writ.core.Jobs } {
+    let out: Vec<str> = []
+    for j in jobs {
+        let from: u64 = if j.output_total > 4096u64 { j.output_total - 4096u64 } else { 0u64 }
+        let read: writ.core.JobRead = writ.core.Jobs.read_at(j.id, from)
+        let text: str = ""
+        for c in read.chunks {
+            if c.channel == "log" { continue }
+            text.push(c.text)
+        }
+        let clean: str = text.replace("\n", " ").replace("\r", " ").trim().clone()
+        let tail: str = if clean.len() > 400u64 {
+            let start: u64 = clean.floor_char_boundary(clean.len() - 400u64)
+            clean[start..clean.len()].clone()
+        } else {
+            clean.clone()
+        }
+        out.push(tail)
+    }
+    out
 }
 
 /// Effort palette accent: low mint, medium blue, high violet, max coral.
@@ -1777,6 +1816,10 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 let pct_txt: str = "${pct}"
                 v.text_untrusted(tf1(s.lang, "status.cache_hit", pct_txt), .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
             }
+            if s.jobs_running > 0u64 {
+                let jobs_txt: str = "${s.jobs_running}"
+                v.text_untrusted(tf1(s.lang, "status.jobs_running", jobs_txt), .{ foreground: th.warn.foreground, attributes: th.warn.attributes })
+            }
             v.text_untrusted(s.cwd, .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
         }
 
@@ -1855,6 +1898,11 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                         } else {
                             v.text_untrusted("  ${item.label}", .{ width: .Fill, foreground: th.quiet.foreground })
                         }
+                    }
+                    let focused: u64 = std.num.min<u64>(s.panel_cursor, s.panel_items.len() - 1u64)
+                    let detail: str = s.panel_items[focused].detail.clone()
+                    if detail.len() > 0u64 {
+                        v.text_untrusted("  ↳ ${clip_line(detail, 160u64)}", .{ width: .Fill, foreground: th.quiet.foreground })
                     }
                 }
                 v.text(panel_hint(s.panel, s.lang), .{ width: .Fill, foreground: th.faint.foreground })
@@ -2474,6 +2522,7 @@ fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Action {
     add_history(mut s, prompt)
     s.entries.push(Entry { who: "you", text: prompt.clone(), effort: s.turn_effort.clone(), msg_index: s.messages.to_i64() })
     s.inflight_prompt = prompt.clone()
+    s.wake_budget_refill = true
     s.status = tr(s.lang, "status.thinking")
     s.busy = true
     s.streaming = false
@@ -2547,6 +2596,8 @@ fn close_panel(mut s: State) {
     s.panel_all_items = []
     s.panel_cursor = 0u64
     s.panel_loading = false
+    s.job_kill_armed = ""
+    s.job_kill_armed_at = 0u64
     s.status = tr(s.lang, "status.ready")
     s.busy = false
 }
@@ -2669,8 +2720,19 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
                 match s.panel {
                     .Jobs => {
                         let id: str = item.value.clone()
-                        s.status = tf1(s.lang, "status.killing", id)
-                        let _ = sink.send(Job.KillJob { id })
+                        let now_ns: u64 = s.now_ns
+                        let within: bool = now_ns >= s.job_kill_armed_at && now_ns - s.job_kill_armed_at <= 4_000_000_000u64
+                        let fresh: bool = s.job_kill_armed == id && within
+                        if fresh {
+                            s.job_kill_armed = ""
+                            s.job_kill_armed_at = 0u64
+                            s.status = tf1(s.lang, "status.killing", id)
+                            let _ = sink.send(Job.KillJob { id })
+                            return .Redraw
+                        }
+                        s.job_kill_armed = id.clone()
+                        s.job_kill_armed_at = now_ns
+                        s.status = tf1(s.lang, "status.kill_armed", id)
                         return .Redraw
                     },
                     .Sessions => {
@@ -3404,21 +3466,39 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.cache_hit_percent = writ.core.TokenUsage.cache_hit_percent(usage)
             .Redraw
         },
-        .JobsLoaded { jobs } => {
+        .JobsLoaded { jobs, tails } => {
+            let running: u64 = 0u64
+            for j in jobs {
+                if !writ.background.is_terminal(j.status) { running += 1u64 }
+            }
+            s.jobs_running = running
             if s.panel is .Jobs {
                 let items: Vec<PanelItem> = []
+                let i = 0u64
                 for j in jobs {
-                    let state_word: str = if j.running { tr(s.lang, "job.running") } else { tr(s.lang, "job.exited") }
-                    let label: str = "${j.id}  ${state_word}  pid ${j.pid}  ${clip_line(j.command, 34u64)}"
-                    items.push(PanelItem { label, value: j.id.clone(), detail: j.log.clone() })
+                    let state_word: str = writ.background.status_text(j.status)
+                    let now_ms: u64 = if s.now_ns > 0u64 { s.now_ns / 1_000_000u64 } else { 0u64 }
+                    let end: u64 = if j.finished_at > 0u64 { j.finished_at } else { now_ms }
+                    let ms: u64 = if end > j.started_at { end - j.started_at } else { 0u64 }
+                    let secs: u64 = ms / 1_000u64
+                    let tenths: u64 = (ms % 1_000u64) / 100u64
+                    let detail_txt: str = if j.detail.len() > 0u64 { "  ${j.detail}" } else { "" }
+                    let label: str = "${j.id}  ${j.kind}  ${state_word}  ${secs}.${tenths}s${detail_txt}  ${clip_line(j.label, 32u64)}"
+                    let tail: str = if i < tails.len() { tails[i].clone() } else { "" }
+                    items.push(PanelItem { label, value: j.id.clone(), detail: tail })
+                    i += 1u64
                 }
                 s.panel_items = items
                 s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
                 s.panel_loading = false
                 s.busy = false
                 s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_jobs") } else { tr(s.lang, "status.jobs") }
+                .Redraw
+            } else {
+                // The poller refreshes the jobs roster periodically; without the panel open
+                // there is nothing to paint (only the status-row running chip changes).
+                .Redraw
             }
-            .Redraw
         },
         .SessionsLoaded { sessions } => {
             if s.panel is .Sessions {
@@ -3504,8 +3584,8 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             if !s.busy { s.status = tr(s.lang, "status.ready") }
             .Redraw
         },
-        .JobFinished { id, command } => {
-            let cmd_brief: str = clip_line(command, 60u64)
+        .JobFinished { id, label } => {
+            let cmd_brief: str = clip_line(label, 60u64)
             s.entries.push(Entry { who: "info", text: tf(s.lang, "notice.job_finished", [id, cmd_brief]) })
             if !s.busy { s.status = tr(s.lang, "status.ready") }
             .Redraw
@@ -3528,7 +3608,20 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             }
             .Redraw
         },
-        .Tick => if s.busy { .Redraw } else { .None },
+        .Tick => {
+            if !s.busy {
+                s.tick_phase = 3u8
+                .None
+            } else if s.streaming {
+                .Redraw
+            } else {
+                // While waiting for a model reply or a tool, redraw the spinner at ~3 fps
+                // instead of 12.5 fps; full transcript rendering on every 80 ms pulse was the
+                // main idle-turn CPU cost for long sessions.
+                s.tick_phase = (s.tick_phase + 1u8) % 4u8
+                if s.tick_phase == 0u8 { .Redraw } else { .None }
+            }
+        },
         .Retry => {
             if s.failed_prompt.len() == 0u64 { return .None }
             let prompt: str = s.failed_prompt.clone()
@@ -3641,7 +3734,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     writ.core.SessionControl,
     writ.core.SessionPrefs,
     writ.core.ModelSwitch,
-    writ.core.JobBoard,
+    writ.core.Jobs,
+    writ.core.JobRunner,
+    writ.core.Tools,
     std.tasks.Tasks,
     terminal.HostSys,
     terminal.TermWakeCtlSys,
@@ -3720,6 +3815,18 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let waker = wake.waker()
     // Cooperative per-turn cancel request shared with the UI thread as a lock-free atomic.
     let cancel_flag: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    // Consecutive idle-wakeup budget: a wakeup turn spends one, a user submission refills it.
+    let wake_budget: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let max_wakes: u64 = if std.sys.Env.var("WRIT_JOBS_MAX_WAKES") is .Some(v) {
+        try {
+            std.num.parse_u64(v.trim())?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+    } else {
+        0u64
+    }
     let activity_enabled: bool = (std.sys.Env.var("WRIT_PROGRAM_STATUS") ?? "1") != "0"
     // UI language: WRIT_LANG overrides the profile's `lang` field; English is the default.
     let env_lang: Option<str> = std.sys.Env.var("WRIT_LANG")
@@ -3755,6 +3862,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let initial_approval: u64 = approval_mode_to_num(profile.approval)
     let status = 0i32
     scope {
+        // Adopt durable job records left by an earlier process (orphan listing / settle / prune).
+        let _ = writ.core.Jobs.recover(writ.core.SessionControl.current_id())
         let worker = fork {
             let lang: str = worker_lang.clone()
             let worker_flag = cancel_flag.share()
@@ -3801,15 +3910,22 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     },
                     .ListJobs => {
-                        let board = writ.core.JobBoard.list()
-                        let _ = ui_sink.send(UiMsg.JobsLoaded { jobs: board })
+                        let owner: str = writ.core.SessionControl.current_id()
+                        let board = writ.core.Jobs.list(owner)
+                        let tails = job_tails(board)
+                        let _ = ui_sink.send(UiMsg.JobsLoaded { jobs: board, tails })
                         let _ = waker.wake()
                     },
                     .KillJob { id } => {
-                        let ok: bool = writ.core.JobBoard.kill(id)
+                        let ok: bool = match writ.core.Jobs.kill(id, "") {
+                            .Requested => true,
+                            .AlreadyFinished => false,
+                            .Unknown => false,
+                        }
                         let text: str = if ok { tf1(lang, "notice.kill_requested", id) } else { tf1(lang, "notice.kill_failed", id) }
                         let _ = ui_sink.send(UiMsg.Notice { text })
-                        let board = writ.core.JobBoard.list()
+                        let owner: str = writ.core.SessionControl.current_id()
+                        let board = writ.core.Jobs.list(owner)
                         let _ = ui_sink.send(UiMsg.JobsLoaded { jobs: board })
                         let _ = waker.wake()
                     },
@@ -4044,15 +4160,46 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 clear_cancel(worker_flag)
             }
         }
-        let poller = fork {
+        let jobs_wake: bool = (std.sys.Env.var("WRIT_JOBS_WAKE") ?? "wakeup") != "quiet"
+    let poller = fork {
+        let poller_budget = wake_budget.share()
+        defer std.sync.Shared.release_atomic(move poller_budget);
             // The poller stops when its task scope is cancelled (`sleep` fails with Cancelled).
             let tick = 0u64
             loop {
                 if tick % 8u64 == 0u64 {
-                    let finished = writ.core.JobBoard.poll()
-                    if finished.len() > 0u64 {
-                        for f in finished {
-                            let _ = poll_sink.send(UiMsg.JobFinished { id: f.id.clone(), command: f.command.clone() })
+                    let owner: str = writ.core.SessionControl.current_id()
+                    let events = writ.core.Jobs.poll(owner)
+                    let any: bool = false
+                    for ev in events {
+                        match ev {
+                            .Settled { job, cause, awaited } => {
+                                let _ = cause
+                                let _ = awaited
+                                let _ = poll_sink.send(UiMsg.JobFinished { id: job.id.clone(), label: job.label.clone() })
+                                any = true
+                            }
+                            _ => (),
+                        }
+                    }
+                    if any {
+                        // Idle wakeup: a settled job whose notice no running turn consumed becomes
+                        // the prompt of a follow-up turn (the loop drains notices at step
+                        // boundaries while a turn is running, so this fires only for the rest).
+                        // WRIT_JOBS_WAKE=quiet leaves notices pending for the next user turn.
+                        if jobs_wake {
+                            // WRIT_JOBS_MAX_WAKES caps consecutive wakeup turns; past the cap a
+                            // notice stays pending and is drained by the next user turn's loop.
+                            let allowed: bool = max_wakes == 0u64 || wake_budget_load(poller_budget) < max_wakes
+                            if allowed {
+                                let notices = writ.core.Jobs.take_notices("")
+                                if notices.len() > 0u64 {
+                                    wake_budget_bump(poller_budget)
+                                    let text: str = std.text.join(notices, "\n\n")
+                                    let _ = poll_sink.send(UiMsg.Notice { text: text.clone() })
+                                    let _ = job_sink.send(Job.Ask { text: text.clone(), cwd: cwd.clone() })
+                                }
+                            }
                         }
                         let _ = waker.wake()
                     }
@@ -4064,8 +4211,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 tick += 1u64
                 // Refresh an open /jobs panel periodically (the UI ignores JobsLoaded otherwise).
                 if tick % 15u64 == 0u64 {
-                    let jobs = writ.core.JobBoard.list()
-                    let _ = poll_sink.send(UiMsg.JobsLoaded { jobs })
+                    let owner: str = writ.core.SessionControl.current_id()
+                    let jobs = writ.core.Jobs.list(owner)
+                    let tails = job_tails(jobs)
+                    let _ = poll_sink.send(UiMsg.JobsLoaded { jobs, tails })
                     let _ = waker.wake()
                 }
                 let slept: bool = try {
@@ -4077,8 +4226,50 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 if !slept { break }
             }
         }
+        // Background tool runner: `codemode` / `subagent` queue data-only tasks (they cannot run
+        // detached themselves); this task executes the tool's foreground path and settles the job.
+        let runner = fork {
+            let going = true
+            while going {
+                match writ.core.JobRunner.next() {
+                    .Some(task) => {
+                        let pre_cancel: bool = writ.core.Jobs.cancel_requested(task.id)
+                        if pre_cancel {
+                            writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Killed, detail: "killed before start", exit_code: Option.None, result: Option.None })
+                        } else {
+                            let res: writ.core.ToolResult = writ.core.Tools.call(writ.core.ToolCall { id: task.id.clone(), name: task.tool.clone(), arguments: task.arguments.clone() })
+                            let out: str = res.content.clone()
+                            let killed: bool = writ.core.Jobs.cancel_requested(task.id)
+                            if killed {
+                                writ.core.Jobs.append(task.id, out, "stdout")
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.Some(out.clone()) })
+                            } else if res.is_error {
+                                writ.core.Jobs.append(task.id, out, "stdout")
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Failed, detail: "tool error", exit_code: Option.None, result: Option.Some(out.clone()) })
+                            } else {
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(out.clone()) })
+                            }
+                        }
+                        writ.core.JobRunner.finish(task.id)
+                        let _ = waker.wake()
+                    }
+                    .None => (),
+                }
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.Duration { ns: 60_000_000i64 })?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept { break }
+            }
+        }
         status = tui.run(mut rt, mut state, config, wake, inbox,
             { mut s, mut v =>
+                if s.wake_budget_refill {
+                    s.wake_budget_refill = false
+                    wake_budget_reset(wake_budget)
+                }
                 flush_pending_copy(mut s)
                 flush_pending_submit(mut s, job_sink)
                 flush_pending_retry(mut s, job_sink)
@@ -4150,6 +4341,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         std.sync.Channel.close(approval_ch)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move poller)
+        std.tasks.Task.cancel(move runner)
         // tui.run has already closed the terminal host (restoring screen/cursor). Clear the Rex
         // Program Activity / OSC 9;4 state before the scope join completes and we exit.
         clear_activity(activity_enabled)
@@ -4159,6 +4351,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.sync.Sink.release(poll_sink)
     std.sync.Sink.release(approval_sink)
     std.sync.Shared.release_atomic(move cancel_flag)
+    std.sync.Shared.release_atomic(move wake_budget)
     terminal.WakeChannel.close(move wake)
     std.sync.Channel.release(inbox)
     std.sync.Channel.release(jobs)
@@ -4190,6 +4383,20 @@ priv fn request_cancel(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
 
 priv fn clear_cancel(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
     std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, 0u64, std.sync.Ordering.Release) })
+}
+
+/// Consecutive job-wakeup budget shared between the UI thread (a user submission refills it)
+/// and the poller (each idle wakeup turn spends one). 0 in `WRIT_JOBS_MAX_WAKES` = unlimited.
+priv fn wake_budget_load(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+}
+
+priv fn wake_budget_reset(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, 0u64, std.sync.Ordering.Release) })
+}
+
+priv fn wake_budget_bump(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flag, { a => { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel) } })
 }
 
 /// Restores per-session provider/model/effort preferences.
@@ -4367,6 +4574,9 @@ pub fn main() -> u8 {
             writ.attachment.LocalAttachments(attachments_root.clone()),
             writ.tools.BuiltinTools(cwd.clone()),
             writ.tools.ImageReadTools(cwd.clone()),
+            writ.store.SqliteJobMetadata(store_path.clone()),
+            writ.background.LocalJobs(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
+            writ.background.QueueJobRunner(),
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
             writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
@@ -4377,7 +4587,7 @@ pub fn main() -> u8 {
             writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
-            writ.store.SqliteMetadataStore(store_path),
+            writ.store.SqliteMetadataStore(store_path.clone()),
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }
@@ -4399,13 +4609,14 @@ pub fn main() -> u8 {
             writ.attachment.LocalAttachments(attachments_root.clone()),
             writ.core.NoTools,
             writ.core.NoJobs,
+            writ.core.NoJobRunner,
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
-            writ.store.SqliteMetadataStore(store_path),
+            writ.store.SqliteMetadataStore(store_path.clone()),
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }
@@ -4422,6 +4633,9 @@ pub fn main() -> u8 {
             writ.attachment.LocalAttachments(attachments_root.clone()),
             writ.tools.BuiltinTools(cwd.clone()),
             writ.tools.ImageReadTools(cwd.clone()),
+            writ.store.SqliteJobMetadata(store_path.clone()),
+            writ.background.LocalJobs(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
+            writ.background.QueueJobRunner(),
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
             writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
@@ -4432,7 +4646,7 @@ pub fn main() -> u8 {
             writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
-            writ.store.SqliteMetadataStore(store_path),
+            writ.store.SqliteMetadataStore(store_path.clone()),
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }
@@ -4449,13 +4663,14 @@ pub fn main() -> u8 {
             writ.core.NoTools,
             writ.core.NoAttachments,
             writ.core.NoJobs,
+            writ.core.NoJobRunner,
             writ.session.FileSession(session_cfg),
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
-            writ.store.SqliteMetadataStore(store_path),
+            writ.store.SqliteMetadataStore(store_path.clone()),
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }

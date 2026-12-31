@@ -1,20 +1,86 @@
 # writ.background
 
-Detached background jobs (`bg_start`/`bg_status`/`bg_kill`) + JobBoard.
-Part of [writ](../../README.md).
+Background jobs: the in-memory job registry (`writ.core.Jobs`) and the model-facing job tools
+(`job_output` / `job_list` / `job_kill`) as a `writ.core.Tools` wrapper. Part of
+[writ](../../README.md). The target design (registry seam, producer contract, completion
+notices, metadata seam) is [DESIGN.md](DESIGN.md); this file describes what is implemented.
 
 ## Background jobs
 
-`plugins/background` wraps `writ.core.Tools` and appends:
+Two layers compose the feature:
 
-- `bg_start {command}` — spawn a detached shell process (own session) writing output to
-  `<jobs_dir>/<id>.log`, returning the job id, pid and log path.
-- `bg_status {id?}` — one job's running/exited state and log tail (4000 chars), or a list of all
-  jobs.
-- `bg_kill {id}` — send `SIGTERM` to the job pid.
+- `LocalJobs(JobsConfig { cwd, dir, enabled })` provides `writ.core.Jobs`. It owns job identity
+  (`<kind>-<n>`), the owner session id, lifecycle state, the output ring and its two readers (the
+  model's consuming cursor and non-consuming offset reads), cancellation requests and the commit
+  events drained by `poll(owner)`. Live state stays in memory for the life of the process.
+- `BackgroundTools(JobsConfig)` wraps `writ.core.Tools` and appends the job controls while
+  `Jobs.available()`:
 
-Jobs live in memory for the current process; log files outlive it. `WRIT_JOBS_DIR` overrides the
-default `~/.writ/jobs`; `WRIT_MCP_CONFIG` overrides the MCP config path. A background poller task
-polls `JobBoard.poll()` every 500 ms and posts `background job <id> finished` into the transcript
-automatically, even while a model turn is running. `/jobs` opens the panel (Enter kills a job);
-while open, the panel refreshes its job list every ~2 s from the same poller.
+  - `job_output {job_id, wait?, timeout_ms?}` — read the job's **new** output since the previous
+    read (consuming cursor), stdout first then one `[stderr]` section, `log` narration never
+    reaches the model; the producer `result` is delivered once after settlement. Every response
+    ends with `[status: <word> · <detail> · <elapsed>s]`. `wait: true` blocks until the job
+    settles or the timeout elapses (default 30 s, clamped to 600 s) and leaves the job running.
+  - `job_list` — `<id> [<kind>] <status> — <label>` for the caller's session, or
+    `(no background jobs)`.
+  - `job_kill {job_id, reason?}` — request cancellation. `kill` itself never signals: it marks
+    the job `stopping` and sets the cancellation flag the producer (or the registry's pump for a
+    detached process job: SIGTERM to the process group, SIGKILL after 2 s) acts on; the job
+    settles as `killed` only once its work actually stops.
+
+`QueueJobRunner()` is the `writ.core.JobRunner` layer: `codemode` and `subagent` cannot run
+detached on their own, so they register a job and queue a data-only `JobTask` (tool name +
+arguments). The frontend runs one long-lived runner task (`next()` → `writ.core.Tools.call` on
+the tool's foreground path → `Jobs.settle` → `finish`); `job_kill` before the task starts drops it
+(settled `killed before start`), and a running task is reported `killed` when it returns.
+`writ.core.NoJobRunner` is the inert default for compositions without a runner.
+
+`bash` (in `plugins/tools`) is the process producer today: every call is registered as a job while the
+registry is available. `run_in_background: true` returns the job id at once; a foreground
+command that outlives its timeout is **promoted** to a background job (same id, not killed); a
+finished job's output is pulled from the producer's capture file in bounded chunks, and its exit
+code comes from the `<capture>.exit` sidecar the shell wrapper writes with an `EXIT` trap.
+
+`WRIT_JOBS_DIR` overrides the default `~/.writ/jobs`; `WRIT_MCP_CONFIG` overrides the MCP config
+path. The TUI poller drains `Jobs.poll(owner)` every ~640 ms: `Settled` events post the
+`background job <id> finished` notice into the transcript, and an open `/jobs` panel refreshes
+from `Jobs.list(owner)` on the same pump (each row carries elapsed time and exit code/detail;
+the focused row shows a bounded output tail, and `Enter` kills in two presses within 4 s). The
+status row shows a running-jobs count. `WRIT_JOBS_WAKE=quiet` keeps completion notices pending
+for the next user turn instead of opening a wakeup turn; `WRIT_JOBS_MAX_WAKES=<n>` caps
+consecutive idle wakeup turns (0/unset = unlimited) — past the cap a notice stays pending until
+the next user-authored prompt, which refills the budget.
+
+On startup `Jobs.recover(owner)` adopts durable `JobMetadataStore` records this process has not
+seen: terminal records become history rows, a still-alive pid keeps running (the pump pulls its
+log and settles it later), a dead orphan settles from its `<log>.exit` sidecar, and the store is
+pruned (settled records older than 7 days or beyond 200 entries).
+
+## Completion notices and session records
+
+When a job settles the registry builds one model-facing notice (`background job <id> (<kind>:
+<label>) finished [status: …]. Output:` plus the unread output and result, capped at
+`INLINE_OUTPUT_BYTES`). If the unread output is larger than the cap the notice only points at
+`job_output` and the consuming read is left intact; otherwise the notice spends the read
+(cursor advanced, result delivered), so output is never delivered twice. A terminal `job_output`
+read suppresses the notice. `Jobs.take_notices(owner)` hands the pending notices out once:
+
+- **while a turn is running**, `DefaultLoop` drains them at a step boundary (after the previous
+  step's tool results, before the next model call) and appends each as a user-role message —
+  nothing else appends to the log mid-step;
+- **while idle**, the TUI poller wakes a follow-up turn with the notice text.
+
+Settlement is also written to the append-only session log as a log-only `EVENT_JOB` record
+(`job/registered` on start, `job/settled` with status/detail/exit code/cause/awaited) through
+`SessionStore.append_event` — never by touching `.jsonl`. `writ.core.project_log` ignores
+non-message events, so compaction, rewind and replay are unaffected; `job_records(events)` reads
+them back for audit/resume.
+
+## Derived metadata
+
+`LocalJobs` writes a `writ.core.JobRecord` through `writ.core.JobMetadataStore` on register and
+on settlement (never on poll/read). The SQLite layer is `writ.store.SqliteJobMetadata` (a `jobs`
+table in the shared metadata database at `WRIT_STORE_DB` / `writ.store.default_db_path()`);
+`writ.core.NoJobMetadata` is the inert default. Output bytes stay in the capture/log files —
+the record carries the path, state, exit code, pid and cursor. Metadata never replaces the
+in-memory registry while the process lives.

@@ -6,6 +6,7 @@
     "writ.opencode",
     "writ.vercel",
     "writ.tools",
+    "writ.background",
     "writ.codemode",
     "writ.tui"
   ],

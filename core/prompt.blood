@@ -24,10 +24,18 @@ pub layer MinimalPrompt: Prompt {
                 names.push(t.name.clone())
             }
             let section: str = "Tools: ${std.text.join(names, ", ")}."
+            let has_jobs: bool = false
+            for t in input.tools {
+                if t.name == "job_output" { has_jobs = true }
+            }
             for t in input.tools {
                 if t.name == "bash" {
-                    section.push("\n- bash: each call runs in a fresh shell in ${input.cwd} (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.")
-                    section.push("\n- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.")
+                    if has_jobs {
+                        section.push("\n- bash: each call runs in a fresh shell in ${input.cwd} (cd does not carry over). A foreground command that outlives its timeout (300s unless you pass a larger timeout, seconds) keeps running as a background job; run_in_background returns a job id immediately. Output over 12000 chars keeps its start and end; the full output is saved to a file.")
+                    } else {
+                        section.push("\n- bash: each call runs in a fresh shell in ${input.cwd} (cd does not carry over). A command is stopped after 300s unless you pass a larger timeout (seconds). Output over 12000 chars keeps its start and end; the full output is saved to a file.")
+                        section.push("\n- Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns and after you finish.")
+                    }
                 } else if t.name == "read" {
                     section.push("\n- read: view a text file (offset/limit for long ones); it is text only, images go through read_image.")
                 } else if t.name == "read_image" {
@@ -42,6 +50,9 @@ pub layer MinimalPrompt: Prompt {
                     let desc: str = if t.description.len() > 0u64 { t.description.clone() } else { "no description" }
                     section.push("\n- ${t.name}: ${desc}")
                 }
+            }
+            if has_jobs {
+                section.push("\n- Background jobs: track every job id you start. You are notified in-session when a job finishes — do not busy-poll or sleep on one; keep working on independent steps and do not duplicate a running job's work. Before giving a final answer, collect every still-relevant job with job_output (set wait: true only when you are genuinely blocked on it), and job_kill jobs that stopped mattering.")
             }
             parts.push(section)
         }

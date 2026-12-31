@@ -1,5 +1,17 @@
 namespace writ.subagent
 
+/// Fixed session owner for the job-aware subagent tool.
+layer TestSessionControl: writ.core.SessionControl {
+    fn current_id() -> str { "sess-test" }
+    fn list() -> Vec<writ.core.SessionInfo> { [] }
+    fn resume(id: str) -> bool { let _ = id; false }
+    fn new_session() -> str { "sess-test" }
+    fn branch_to(index: u64) -> writ.core.RewindReport fails { writ.core.SessionRewindError } {
+        let _ = index
+        fail writ.core.SessionRewindError { message: "test" }
+    }
+}
+
 layer InnerTools2: writ.core.Tools {
     fn specs() -> Vec<writ.core.ToolSpec> { [writ.core.ToolSpec { name: "inner", description: "inner" }] }
     fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
@@ -22,7 +34,7 @@ layer FixedModel: writ.core.Model {
 }
 
 test "subagent wraps inner tools and answers from a fresh model call" {
-    provide { std.sys.MemFs, InnerTools2, FixedModel, SubagentTools(SubagentConfig {}) } {
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.MemFs, InnerTools2, FixedModel, SubagentTools(SubagentConfig {}) } {
         let specs = writ.core.Tools.specs()
         assert specs.len() == 2u64
         assert specs[0].name == "inner"
@@ -36,5 +48,45 @@ test "subagent wraps inner tools and answers from a fresh model call" {
         assert empty.is_error
         let bad = writ.core.Tools.call(writ.core.ToolCall { id: "4", name: "subagent", arguments: "{}" })
         assert bad.is_error
+    }
+}
+
+test "subagent run_in_background queues a task whose result is the report" {
+    provide {
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock = std.sys.Clock.Live,
+        InnerTools2,
+        FixedModel,
+        writ.core.MemorySession,
+        writ.core.NoJobMetadata,
+        TestSessionControl,
+        writ.background.LocalJobs(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-sa-jobs" }),
+        writ.background.QueueJobRunner(),
+        SubagentTools(SubagentConfig {}),
+        writ.background.BackgroundTools(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-sa-jobs" }),
+    } {
+        let started = writ.core.Tools.call(writ.core.ToolCall {
+            id: "s",
+            name: "subagent",
+            arguments: r#"{"prompt":"analyse the log\nand report","run_in_background":true}"#,
+        })
+        assert !started.is_error
+        assert started.content.contains("started background job subagent-1")
+        let task = match writ.core.JobRunner.next() {
+            .Some(t) => t,
+            .None => writ.core.JobTask {},
+        }
+        assert task.id == "subagent-1"
+        assert task.tool == "subagent"
+        assert task.arguments.contains("analyse the log")
+        assert !task.arguments.contains("run_in_background")
+        let res = writ.core.Tools.call(writ.core.ToolCall { id: task.id.clone(), name: task.tool.clone(), arguments: task.arguments.clone() })
+        assert !res.is_error
+        writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+        writ.core.JobRunner.finish(task.id)
+        let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"subagent-1\"}" })
+        assert read.content.contains("[status: completed")
+        assert read.content.contains("subagent")
     }
 }

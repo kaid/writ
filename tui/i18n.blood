@@ -61,6 +61,8 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "status.loading_efforts" { return pick(zh, "loading efforts...", "正在加载 effort...") }
     if key == "status.rewinding" { return pick(zh, "rewinding history...", "正在回退历史...") }
     if key == "status.killing" { return pick(zh, "killing {1}...", "正在终止 {1}...") }
+    if key == "status.kill_armed" { return pick(zh, "press Enter again to kill {1}", "再按一次 Enter 终止 {1}") }
+    if key == "status.jobs_running" { return pick(zh, "{1} job(s) running", "{1} 个任务运行中") }
     if key == "status.setting_effort" { return pick(zh, "setting effort {1}...", "正在设置 effort {1}...") }
     if key == "status.jobs" { return pick(zh, "jobs", "任务") }
     if key == "status.sessions" { return pick(zh, "sessions", "会话") }
@@ -76,7 +78,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "panel.title.providers" { return pick(zh, "providers", "provider") }
     if key == "panel.title.efforts" { return pick(zh, "effort", "effort") }
     if key == "panel.title.info" { return pick(zh, "session info", "会话信息") }
-    if key == "panel.hint.jobs" { return pick(zh, "↑↓/jk select · Enter kill · Esc close", "↑↓/jk 选择 · Enter 终止 · Esc 关闭") }
+    if key == "panel.hint.jobs" { return pick(zh, "↑↓/jk select · Enter kill (twice) · Esc close", "↑↓/jk 选择 · Enter 连按两次终止 · Esc 关闭") }
     if key == "panel.hint.sessions" { return pick(zh, "↑↓/jk select · Enter resume · n new · Esc close", "↑↓/jk 选择 · Enter 恢复 · n 新建 · Esc 关闭") }
     if key == "panel.hint.models" { return pick(zh, "↑↓ select · type to filter · Enter switch model · Esc close", "↑↓ 选择 · 输入筛选 · Enter 切换模型 · Esc 关闭") }
     if key == "panel.hint.providers" { return pick(zh, "↑↓/jk select · Enter switch provider · Esc close", "↑↓/jk 选择 · Enter 切换 provider · Esc 关闭") }

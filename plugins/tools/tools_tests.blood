@@ -1,5 +1,17 @@
 namespace writ.tools
 
+/// Fixed session owner for the job-aware bash tool.
+layer TestSessionControl: writ.core.SessionControl {
+    fn current_id() -> str { "sess-test" }
+    fn list() -> Vec<writ.core.SessionInfo> { [] }
+    fn resume(id: str) -> bool { let _ = id; false }
+    fn new_session() -> str { "sess-test" }
+    fn branch_to(index: u64) -> writ.core.RewindReport fails { writ.core.SessionRewindError } {
+        let _ = index
+        fail writ.core.SessionRewindError { message: "test" }
+    }
+}
+
 test "builtin specs expose the four oppi-style tools with JSON schemas" {
     let specs = builtin_specs()
     assert specs.len() == 4u64
@@ -13,7 +25,7 @@ test "builtin specs expose the four oppi-style tools with JSON schemas" {
 
 test "write, read and edit work against a memfs working directory" {
     let cwd = "/work"
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools(cwd) } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools(cwd) } {
         std.sys.Fs.make_dir_all("/work")?
         let write = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "write", arguments: r#"{"path":"a.txt","content":"one\ntwo\nthree\n"}"# })
         assert !write.is_error
@@ -36,7 +48,7 @@ test "write, read and edit work against a memfs working directory" {
 }
 
 test "edit rejects a missing or ambiguous match and unknown tools" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/work") } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/work") } {
         std.sys.Fs.make_dir_all("/work")?
         let _ = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "write", arguments: r#"{"path":"b.txt","content":"x x"}"# })
         let missing = writ.core.Tools.call(writ.core.ToolCall { id: "2", name: "edit", arguments: r#"{"path":"b.txt","edits":[{"oldText":"zzz","newText":"y"}]}"# })
@@ -51,7 +63,7 @@ test "edit rejects a missing or ambiguous match and unknown tools" {
 }
 
 test "bash runs in the working directory and reports exit codes" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
         let ok = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "bash", arguments: r#"{"command":"printf hello"}"# })
         assert !ok.is_error
         assert ok.content == "hello"
@@ -74,7 +86,7 @@ test "clip_output keeps head and tail with a marker" {
 }
 
 test "bash saves full long output to a file and includes grep/sed hints" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
         let run = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "bash", arguments: r#"{"command":"seq 1 4000"}"# })
         assert !run.is_error
         assert run.content.contains("chars omitted")
@@ -104,7 +116,7 @@ test "clip_output_saved names the saved file only when available" {
 }
 
 test "tools accept common argument aliases and report missing required args" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/work") } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/work") } {
         std.sys.Fs.make_dir_all("/work")?
         let write = writ.core.Tools.call(writ.core.ToolCall { id: "1", name: "write", arguments: r#"{"file_path":"a.txt","contents":"hi\nthere\n"}"# })
         assert !write.is_error
@@ -133,7 +145,7 @@ test "tools accept common argument aliases and report missing required args" {
 }
 
 test "bash background jobs survive a timeout and normal call return" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, BuiltinTools("/tmp") } {
         let timed = writ.core.Tools.call(writ.core.ToolCall {
             id: "1",
             name: "bash",
@@ -206,7 +218,7 @@ priv layer VisionSwitch: writ.core.ModelSwitch {
 }
 
 test "read_image refuses a text-only model and read points images at read_image" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.EchoModel, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.EchoModel, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
         std.sys.Fs.make_dir_all("/work")?
         std.sys.Fs.write("/work/pic.png", png_800x600())?
 
@@ -231,7 +243,7 @@ test "read_image refuses a text-only model and read points images at read_image"
 
 test "read_image stores the image and returns its envelope and reference" {
     let bytes: Vec<u8> = png_800x600()
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, VisionSwitch, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, VisionSwitch, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
         std.sys.Fs.make_dir_all("/work")?
         std.sys.Fs.write("/work/pic.png", bytes)?
 
@@ -252,7 +264,7 @@ test "read_image stores the image and returns its envelope and reference" {
 }
 
 test "read_image rejects non-images, missing files and bad arguments" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, VisionSwitch, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
+    provide { writ.core.NoJobs, TestSessionControl, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, VisionSwitch, writ.attachment.LocalAttachments("/att"), BuiltinTools("/work"), ImageReadTools("/work") } {
         std.sys.Fs.make_dir_all("/work")?
         std.sys.Fs.write("/work/notes.txt", std.bytes.of_str("plain text"))?
 
@@ -268,5 +280,27 @@ test "read_image rejects non-images, missing files and bad arguments" {
         let no_path = writ.core.Tools.call(writ.core.ToolCall { id: "3", name: "read_image", arguments: "{}" })
         assert no_path.is_error
         assert no_path.content.contains("missing required argument")
+    }
+}
+
+test "bounded capture preview reads head and tail without loading huge files" {
+    provide { std.sys.MemFs } {
+        let small: str = "short output"
+        std.sys.Fs.write("/small.log", std.bytes.of_str(small))?
+        assert read_output_preview("/small.log", 100u64) == small
+
+        let big: str = ""
+        let i = 0u64
+        while i < 400u64 {
+            big.push("0123456789")
+            i += 1u64
+        }
+        std.sys.Fs.write("/big.log", std.bytes.of_str(big))?
+        let preview: str = read_output_preview("/big.log", 60u64)
+        assert preview.len() < 300u64
+        assert preview.contains("bytes omitted")
+        assert preview.contains("/big.log")
+        assert preview.starts_with("0123456789")
+        assert preview.ends_with("0123456789")
     }
 }

@@ -145,3 +145,131 @@ test "sqlite metadata layer implements the core metadata services" {
         }
     }
 }
+
+test "sqlite job metadata round-trips, fences by owner and prunes settled records" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-store-jobs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+
+        save_job(db_path, StoredJob {
+            id: "bash-1",
+            owner: "sess-a",
+            kind: "bash",
+            label: "npm run build",
+            status: "running",
+            pid: 4242u64,
+            started_at: 1_000u64,
+            log_path: "/tmp/jobs/bash-1.log",
+            durability: "durable",
+        })?
+        save_job(db_path, StoredJob {
+            id: "bash-2",
+            owner: "sess-b",
+            kind: "bash",
+            label: "sleep 30",
+            status: "completed",
+            detail: "exit code: 0",
+            exit_code: Option.Some(0i64),
+            pid: 4243u64,
+            started_at: 2_000u64,
+            finished_at: 2_500u64,
+            log_path: "/tmp/jobs/bash-2.log",
+            read_cursor: 12u64,
+            durability: "durable",
+        })?
+        // upsert replaces the whole record (register -> settle)
+        save_job(db_path, StoredJob {
+            id: "bash-1",
+            owner: "sess-a",
+            kind: "bash",
+            label: "npm run build",
+            status: "failed",
+            detail: "exit code: 2",
+            exit_code: Option.Some(2i64),
+            pid: 4242u64,
+            started_at: 1_000u64,
+            finished_at: 3_000u64,
+            log_path: "/tmp/jobs/bash-1.log",
+            read_cursor: 64u64,
+            durability: "durable",
+        })?
+
+        let one = match load_job(db_path, "bash-1")? {
+            .Some(j) => j,
+            .None => StoredJob {},
+        }
+        assert one.status == "failed"
+        assert one.detail == "exit code: 2"
+        assert one.exit_code is .Some(2i64)
+        assert one.finished_at == 3_000u64
+        assert one.read_cursor == 64u64
+        assert one.owner == "sess-a"
+        assert load_job(db_path, "bash-9")? is .None
+
+        let a = list_jobs(db_path, "sess-a")?
+        assert a.len() == 1u64
+        assert a[0].id == "bash-1"
+        let b = list_jobs(db_path, "sess-b")?
+        assert b.len() == 1u64
+        assert b[0].id == "bash-2"
+        assert list_jobs(db_path, "")?.len() == 2u64
+
+        // prune by age drops settled records older than the cutoff, never live ones
+        save_job(db_path, StoredJob { id: "bash-3", owner: "sess-a", kind: "bash", label: "live", status: "running", pid: 4244u64, started_at: 10_000u64, log_path: "/tmp/jobs/bash-3.log" })?
+        let removed_age = prune_jobs(db_path, 100_000u64, 50_000u64, 0u64)?
+        assert removed_age == 2u64
+        assert load_job(db_path, "bash-1")? is .None
+        assert load_job(db_path, "bash-2")? is .None
+        assert load_job(db_path, "bash-3")? is .Some(j) && j.status == "running"
+
+        // prune by count keeps the newest settled records
+        save_job(db_path, StoredJob { id: "bash-4", owner: "sess-a", kind: "bash", label: "old", status: "completed", started_at: 20_000u64, finished_at: 20_100u64, log_path: "/tmp/jobs/bash-4.log" })?
+        save_job(db_path, StoredJob { id: "bash-5", owner: "sess-a", kind: "bash", label: "new", status: "completed", started_at: 21_000u64, finished_at: 21_100u64, log_path: "/tmp/jobs/bash-5.log" })?
+        let removed_count = prune_jobs(db_path, 30_000u64, 1_000_000u64, 1u64)?
+        assert removed_count == 1u64
+        assert load_job(db_path, "bash-4")? is .None
+        assert load_job(db_path, "bash-5")? is .Some(j) && j.id == "bash-5"
+
+        // schema version is recorded and the remove path works
+        assert job_schema_version(db_path) == SCHEMA_VERSION
+        assert remove_job(db_path, "bash-5")?
+        assert load_job(db_path, "bash-5")? is .None
+    }
+}
+
+test "SqliteJobMetadata implements the core job metadata seam" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-store-joblayer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+        provide { SqliteJobMetadata(db_path) } {
+            writ.core.JobMetadataStore.save(writ.core.JobRecord {
+                id: "bash-1",
+                owner: "sess-1",
+                kind: "bash",
+                label: "make",
+                status: "completed",
+                detail: "exit code: 0",
+                exit_code: Option.Some(0i64),
+                pid: 77u64,
+                started_at: 1u64,
+                finished_at: 2u64,
+                log_path: "/tmp/jobs/bash-1.log",
+                read_cursor: 5u64,
+                durability: "durable",
+            })
+            let listed = writ.core.JobMetadataStore.list("sess-1")
+            assert listed.len() == 1u64
+            assert listed[0u64].id == "bash-1"
+            assert listed[0u64].exit_code is .Some(0i64)
+            assert writ.core.JobMetadataStore.list("sess-2").len() == 0u64
+            assert writ.core.JobMetadataStore.get("bash-1") is .Some(r) && r.status == "completed"
+            assert writ.core.JobMetadataStore.prune(1_000_000u64, 10u64, 0u64) == 1u64
+            assert writ.core.JobMetadataStore.list("sess-1").len() == 0u64
+            writ.core.JobMetadataStore.save(writ.core.JobRecord { id: "bash-2", owner: "sess-1", kind: "bash", label: "x", log_path: "/tmp/jobs/bash-2.log" })
+            assert writ.core.JobMetadataStore.remove("bash-2")
+            assert writ.core.JobMetadataStore.get("bash-2") is .None
+        }
+    }
+}

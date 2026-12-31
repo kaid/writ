@@ -1,10 +1,14 @@
-/// `writ.background`: background job tools (bg_start, bg_status, bg_kill) as a Tools wrapper.
+/// `writ.background`: the background-job registry (`LocalJobs`) and the model-facing job tools
+/// (`job_output` / `job_list` / `job_kill`) as a `writ.core.Tools` wrapper.
 Package {
     name: "writ.background"
     version: "0.1.0"
     caps: [.Fs, .Process, .Clock]
-    test_caps: [.Fs, .Process, .Clock]
+    test_caps: [.Fs, .Process, .Clock, .Env]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "writ.tools", caps: [.Clock, .Fs, .Process, .Env] }
     ]
 }

@@ -448,3 +448,56 @@ test "sqlite metadata layer indexes sessions and supplies preferences" {
         }
     }
 }
+
+test "job lifecycle records persist as non-message events and never disturb the projection" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/jobs.jsonl", id: "sess-jobs" }
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "run the build" })
+            writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord {
+                event: "registered",
+                job_id: "bash-1",
+                kind: "bash",
+                label: "make",
+                owner: "sess-jobs",
+                started_at: 1_000u64,
+            }))
+            writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord {
+                event: "settled",
+                job_id: "bash-1",
+                kind: "bash",
+                label: "make",
+                owner: "sess-jobs",
+                status: "completed",
+                detail: "exit code: 0",
+                exit_code: Option.Some(0i64),
+                started_at: 1_000u64,
+                finished_at: 2_000u64,
+                cause: "producer",
+            }))
+            writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "done" })
+            // job events are log-only: the projected conversation is unaffected
+            assert writ.core.SessionStore.messages().len() == 2u64
+            assert writ.core.SessionStore.len() == 2u64
+        }
+        let raw: str = std.sys.Fs.read_text("/data/jobs.jsonl")?
+        assert raw.contains("\"kind\":\"job\"")
+        assert raw.contains("\"jobId\":\"bash-1\"")
+        assert raw.contains("\"event\":\"settled\"")
+        // reload: old-style events still decode and the job records come back intact
+        let cfg2 = SessionConfig { path: "/data/jobs.jsonl", id: "sess-jobs" }
+        provide { writ.core.NoMetadataStore, FileSession(cfg2) } {
+            let ms = writ.core.SessionStore.messages()
+            assert ms.len() == 2u64
+            assert ms[0u64].content == "run the build"
+            assert ms[1u64].content == "done"
+            let records = writ.core.job_records(writ.core.SessionStore.events())
+            assert records.len() == 2u64
+            assert records[0u64].event == "registered"
+            assert records[1u64].event == "settled"
+            assert records[1u64].exit_code is .Some(0i64)
+            assert records[1u64].finished_at == 2_000u64
+            assert records[1u64].cause == "producer"
+        }
+    }
+}

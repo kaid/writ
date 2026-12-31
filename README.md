@@ -22,7 +22,7 @@ plugins/vercel/       writ.vercel   Vercel AI Gateway model provider (AI_GATEWAY
 plugins/attachment/   writ.attachment content-addressed image attachment store (writ.core.Attachments)
 plugins/tools/        writ.tools    bash, read, edit, write, read_image tools
 plugins/session/      writ.session  append-only JSONL event log + pure projection + --resume + session control
-plugins/background/   writ.background detached background jobs (bg_start/bg_status/bg_kill) + JobBoard
+plugins/background/   writ.background background job registry (writ.core.Jobs) + job_output/job_list/job_kill tools
 plugins/subagent/     writ.subagent one-shot focused subagent tool
 plugins/mcp/          writ.mcp      stdio MCP client tools (mcp__<server>__<tool>)
 plugins/codemode/     writ.codemode Code Mode (crimsonjs sandbox) + lazy tool/MCP catalog
@@ -110,7 +110,7 @@ separate plugin manifest. See [core/README.md](core/README.md) for the host and 
 | [plugins/attachment/README.md](plugins/attachment/README.md) | image attachment store, limits, Kitty PNG conversion |
 | [plugins/tools/README.md](plugins/tools/README.md) | `bash`, `read`, `read_image`, `edit`, `write` |
 | [plugins/session/README.md](plugins/session/README.md) | append-only event log, projection, resume, branching |
-| [plugins/background/README.md](plugins/background/README.md) | `bg_start`/`bg_status`/`bg_kill`, `/jobs` |
+| [plugins/background/README.md](plugins/background/README.md) | job registry, `job_output`/`job_list`/`job_kill`, `/jobs`, job metadata |
 | [plugins/subagent/README.md](plugins/subagent/README.md) | `subagent` tool |
 | [plugins/mcp/README.md](plugins/mcp/README.md) | MCP config and `mcp__<server>__<tool>` tools |
 | [plugins/codemode/README.md](plugins/codemode/README.md) | Code Mode sandbox and crimsonjs bindings |

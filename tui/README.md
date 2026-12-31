@@ -147,7 +147,11 @@ before releasing channels and shared flags.
   under the input row (pi-style, not a floating overlay) with `↑↓`/`jk` selection (also
   `PgUp`/`PgDn` and mouse wheel), `Enter` to act, `n` for a new session in the sessions panel,
   `Esc`/`q` to close. The transcript viewport shrinks accordingly while a panel or suggestion
-  list is visible.
+  list is visible. The `/jobs` panel lists the current session's jobs with kind, status, elapsed
+  time, exit code/detail and label; the focused row shows a bounded tail of the job's output
+  under the list. `Enter` is a two-step kill (it arms on the first press, and a second press
+  within 4 s requests cancellation; the armed state clears when the panel closes), and the
+  status row shows a running-jobs count while any job is live.
 - **Model fuzzy search**: opening `/model` turns the input row into a live search box
   (placeholder `Search models...`). Typing filters and ranks the model list by case-insensitive
   fuzzy subsequence match over provider, model id and display label; space-separated terms must

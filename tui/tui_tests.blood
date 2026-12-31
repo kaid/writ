@@ -190,6 +190,7 @@ test "worker task runs the core loop and reports through the ui channel" {
         std.sys.Clock = std.sys.Clock.Live,
         writ.core.MemorySession,
         writ.core.NoTools,
+        writ.core.NoJobs,
         writ.core.MinimalPrompt,
         writ.core.EchoModel,
         writ.core.PiCompactionStrategy,
@@ -599,13 +600,18 @@ test "model and jobs panels populate, select and send their actions" {
     assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
     assert state.panel is .Jobs
     assert on_ui(mut state, UiMsg.JobsLoaded { jobs: [
-        writ.core.JobInfo { id: "job-1", command: "sleep 5", pid: 42u64, running: true, log: "/tmp/job-1.log" },
-    ] }) is .Redraw
+        writ.core.JobInfo { id: "job-1", kind: "bash", label: "sleep 5", status: .Running, started_at: 1_000u64 },
+    ], tails: ["line one\nline two"] }) is .Redraw
     assert state.panel_items.len() == 1u64
     assert state.panel_items[0].label.contains("running")
+    assert state.panel_items[0].detail == "line one\nline two"
+    assert state.jobs_running == 1u64
+    // First Enter arms the kill, a second Enter within the window sends it.
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.status.contains("press Enter again to kill job-1")
     assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
     assert state.status.contains("killing job-1")
-    assert on_ui(mut state, UiMsg.JobFinished { id: "job-1", command: "sleep 5" }) is .Redraw
+    assert on_ui(mut state, UiMsg.JobFinished { id: "job-1", label: "sleep 5" }) is .Redraw
     assert state.entries[state.entries.len() - 1u64].text.contains("background job job-1 finished")
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
@@ -2032,4 +2038,45 @@ test "resume hint names both -r and --resume" {
     let hint: str = resume_hint("sess-abc")
     assert hint.contains("writ -r sess-abc")
     assert hint.contains("writ --resume sess-abc")
+}
+
+test "busy tick redraws are throttled while waiting and full-rate while streaming" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), busy: true }
+    // Default phase starts at the wrap point, so the first pulse redraws immediately.
+    assert on_ui(mut state, UiMsg.Tick) is .Redraw
+    assert on_ui(mut state, UiMsg.Tick) is .None
+    assert on_ui(mut state, UiMsg.Tick) is .None
+    assert on_ui(mut state, UiMsg.Tick) is .None
+    assert on_ui(mut state, UiMsg.Tick) is .Redraw
+    state.streaming = true
+    assert on_ui(mut state, UiMsg.Tick) is .Redraw
+    assert on_ui(mut state, UiMsg.Tick) is .Redraw
+    state.streaming = false
+    state.busy = false
+    assert on_ui(mut state, UiMsg.Tick) is .None
+}
+
+
+test "wake budget helpers reset, load and bump; a user submission asks for a refill" {
+    let b = std.sync.Shared.new_atomic<u64>(0u64)
+    assert wake_budget_load(b) == 0u64
+    wake_budget_bump(b)
+    wake_budget_bump(b)
+    assert wake_budget_load(b) == 2u64
+    wake_budget_reset(b)
+    assert wake_budget_load(b) == 0u64
+    std.sync.Shared.release_atomic(move b)
+
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert !state.wake_budget_refill
+    state.input.set_text("hello")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.wake_budget_refill
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+    let asked = match queued[0] { .Ask { text, .. } => text == "hello", _ => false }
+    assert asked
 }

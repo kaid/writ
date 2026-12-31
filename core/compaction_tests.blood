@@ -162,7 +162,7 @@ layer FixedSummarizer: Summarizer {
 }
 
 test "pluggable strategy and summarizer seams replace the pi defaults" {
-    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, FixedStrategy, FixedSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, SummaryModel, FixedStrategy, FixedSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "u1" })
         SessionStore.append(Message { role: Role.Assistant, content: "a1" })
         SessionStore.append(Message { role: Role.User, content: "u2" })
@@ -237,7 +237,7 @@ layer HighUsageModel: Model {
 }
 
 test "provider usage drives auto-compaction using actual prompt plus tail" {
-    provide { MemorySession, NoTools, MinimalPrompt, HighUsageModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, HighUsageModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_context_window(1_200u64)
         AgentLoop.set_output_reserve(100u64)
         for i in 0..8u64 {
@@ -272,7 +272,7 @@ test "provider usage drives auto-compaction using actual prompt plus tail" {
 
 
 test "turn report carries provider usage snapshot for the next turn budget" {
-    provide { MemorySession, NoTools, MinimalPrompt, HighUsageModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, HighUsageModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_context_window(128_000u64)
         AgentLoop.set_output_reserve(16_384u64)
         let first = AgentLoop.run_turn("hello", "/work")?
@@ -322,7 +322,7 @@ test "file operations extraction merges and formats cumulative paths" {
 }
 
 test "compaction carries cumulative file operations across recompaction" {
-    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "read a" })
         SessionStore.append(Message {
             role: Role.Assistant,
@@ -478,7 +478,7 @@ layer FlagCheckSummarizer: Summarizer {
 }
 
 test "executor forwards the configured summarizer mode to the summarizer" {
-    provide { MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, FlagCheckSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, SummaryModel, PiCompactionStrategy, FlagCheckSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_summarizer_mode(true)
         SessionStore.append(Message { role: Role.User, content: "first message with enough words" })
         SessionStore.append(Message { role: Role.Assistant, content: "first answer with enough words" })
@@ -546,7 +546,7 @@ layer EmptySummaryModel: Model {
 }
 
 test "empty summary is reported as a compaction error, not silently retried" {
-    provide { MemorySession, NoTools, MinimalPrompt, EmptySummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, EmptySummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "turn 1" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer 1" })
         SessionStore.append(Message { role: Role.User, content: "turn 2" })
@@ -674,7 +674,7 @@ layer LengthSummaryModel: Model {
 }
 
 test "invalid summary is retried once and accepted when the retry is clean" {
-    provide { MemorySession, NoTools, MinimalPrompt, RetrySummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, RetrySummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "turn 1 with enough words" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer 1 with enough words" })
         SessionStore.append(Message { role: Role.User, content: "turn 2 with enough words" })
@@ -688,7 +688,7 @@ test "invalid summary is retried once and accepted when the retry is clean" {
 }
 
 test "invalid summary fails without committing a checkpoint" {
-    provide { MemorySession, NoTools, MinimalPrompt, BadSummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, BadSummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "turn 1 with enough words" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer 1 with enough words" })
         SessionStore.append(Message { role: Role.User, content: "turn 2 with enough words" })
@@ -709,7 +709,7 @@ test "invalid summary fails without committing a checkpoint" {
 }
 
 test "truncated summary response is rejected without committing" {
-    provide { MemorySession, NoTools, MinimalPrompt, LengthSummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, LengthSummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "turn 1 with enough words" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer 1 with enough words" })
         SessionStore.append(Message { role: Role.User, content: "turn 2 with enough words" })
@@ -754,7 +754,7 @@ layer OverflowOnceModel: Model {
 }
 
 test "provider context overflow compacts once and retries the request" {
-    provide { MemorySession, NoTools, MinimalPrompt, OverflowOnceModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, OverflowOnceModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "prior question one with a long description so the projection is larger than the summary plus kept messages" })
         SessionStore.append(Message { role: Role.Assistant, content: "prior answer one with a long description so the projection is larger than the summary plus kept messages" })
         SessionStore.append(Message { role: Role.User, content: "prior question two with a long description so the projection is larger than the summary plus kept messages" })

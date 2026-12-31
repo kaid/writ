@@ -3,7 +3,11 @@ Package {
     name: "writ.subagent"
     version: "0.1.0"
     caps: [.Clock]
+    test_caps: [.Clock, .Fs, .Process]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "writ.background", caps: [.Fs, .Process, .Clock] }
     ]
 }

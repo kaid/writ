@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "kind": "tools",
   "entry": "",
-  "description": "Detached shell background jobs with bg_start, bg_status and bg_kill, wrapping writ.core.Tools.",
+  "description": "Background job registry (writ.core.Jobs) and the job_output / job_list / job_kill tools, wrapping writ.core.Tools.",
   "provides": ["tools.background"],
   "requires": ["writ.core"],
   "capabilities": ["fs", "process"],

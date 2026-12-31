@@ -1,25 +1,266 @@
-/// Background-job inspection seam used by panels and completion notices.
+/// Background-job runtime seam. Producers (`bash`, `codemode`, `subagent`, ...) own their
+/// execution resources; the registry owns identity, ownership, lifecycle state, the output ring
+/// and the model/UI read cursors. Live state stays in memory for the life of the process;
+/// `JobMetadataStore` is the optional derived-persistence seam whose SQLite layer lives in
+/// `writ.store` (never imported from job tools).
 namespace writ.core
+
+@derive(Copy, std.Show, std.Eq)
+pub enum JobStatus { Running, Stopping, Completed, Failed, Killed }
 
 @derive(std.Show, std.Eq)
 pub struct JobInfo {
     pub id: str,
-    pub command: str = "",
+    /// Producer kind (`bash`, `codemode`, `subagent`); the registry never branches on it.
+    pub kind: str = "",
+    /// One-line model-facing label: the command, the script summary, the delegation.
+    pub label: str = "",
+    /// Owning session id; empty for an unowned job.
+    pub owner: str = "",
+    pub status: JobStatus = .Running,
+    /// Terminal reason (`exit code: 0`, `signal: 9`, `max tokens`); progress is cleared at settle.
+    pub detail: str = "",
+    pub exit_code: Option<i64> = .None,
+    /// Live producer progress line (`3/10`); cleared at settlement.
+    pub progress: str = "",
+    pub started_at: u64 = 0u64,
+    /// 0 while live; never invented when the settlement is unknown.
+    pub finished_at: u64 = 0u64,
+    /// `process` (dies with writ) or `durable` (outlives writ).
+    pub durability: str = "process",
+    /// True while a foreground caller still awaits the job before promotion; hidden from list().
+    pub attached: bool = false,
+    /// Output-ring absolute coordinates: `output_total` is the offset the next chunk starts at,
+    /// `output_earliest` is the oldest retained byte (> 0 exactly when retention dropped the head).
+    pub output_total: u64 = 0u64,
+    pub output_earliest: u64 = 0u64,
+    /// Complete-stream file a producer keeps, when it keeps one.
+    pub spill_path: str = "",
+}
+
+/// One chunk of a job's output ring: absolute offset, text and stream label.
+@derive(std.Show, std.Eq)
+pub struct JobChunk {
+    pub at: u64 = 0u64,
+    pub text: str = "",
+    /// `stdout` | `stderr` | `log` (`log` narration never reaches the model's consuming read).
+    pub channel: str = "stdout",
+    /// Bytes immediately before this chunk were lost (producer gap or retention).
+    pub gap_before: bool = false,
+}
+
+/// One read of a job's output. `next` is the offset to resume from.
+@derive(std.Show, std.Eq)
+pub struct JobRead {
+    pub chunks: Vec<JobChunk> = [],
+    pub next: u64 = 0u64,
+    /// The reader's offset fell below the oldest retained byte, so bytes are missing.
+    pub lossy: bool = false,
+    /// Producer result (codemode return value, subagent report): handed out once after settle.
+    pub result: Option<str> = .None,
+    pub job: Option<JobInfo> = .None,
+}
+
+/// Producer-reported terminal outcome.
+@derive(std.Show, std.Eq)
+pub struct JobOutcome {
+    pub status: JobStatus = .Completed,
+    pub detail: str = "",
+    pub exit_code: Option<i64> = .None,
+    pub result: Option<str> = .None,
+}
+
+@derive(Copy, std.Show, std.Eq)
+pub enum KillOutcome { Requested, AlreadyFinished, Unknown }
+
+/// Registry commit events, drained by `poll(owner)`.
+@derive(std.Show, std.Eq)
+pub enum JobEvent {
+    Registered { job: JobInfo },
+    Progress { job: JobInfo },
+    Stopping { job: JobInfo },
+    Detached { job: JobInfo },
+    Settled { job: JobInfo, cause: str, awaited: bool },
+    Removed { job: JobInfo },
+}
+
+/// The durable, rebuildable subset of a job (see `JobMetadataStore`). Flat and SQL-friendly;
+/// output bytes live in the job's log file, never here.
+@derive(std.Show, std.Eq)
+pub struct JobRecord {
+    pub id: str,
+    pub owner: str = "",
+    pub kind: str = "",
+    pub label: str = "",
+    /// Text form of `JobStatus`: running | stopping | completed | failed | killed.
+    pub status: str = "running",
+    pub detail: str = "",
+    pub exit_code: Option<i64> = .None,
+    /// Process-group leader pid for process jobs; 0 when there is none.
     pub pid: u64 = 0u64,
-    pub running: bool = false,
-    pub log: str = "",
+    pub started_at: u64 = 0u64,
+    /// 0 = not settled; a missing settlement is incomplete and must not invent a finish time.
+    pub finished_at: u64 = 0u64,
+    pub log_path: str = "",
+    /// Model cursor at the last metadata write (settlement); diagnostic only.
+    pub read_cursor: u64 = 0u64,
+    pub durability: str = "process",
 }
 
-pub service JobBoard {
-    fn list() -> Vec<JobInfo>
-    fn kill(id: str) -> bool
-    /// Returns jobs that finished since the previous poll (each reported once).
-    fn poll() -> Vec<JobInfo>
+/// Background-job registry seam. Producers register, append output, report progress and settle;
+/// the tools and the UI read/list/kill/poll. `NoJobs` is the inert default.
+pub service Jobs {
+    /// False in the `NoJobs` default; producers degrade to foreground-only when false.
+    fn available() -> bool
+    /// Register a job. The registry allocates the id (`<kind>-<n>`) and returns it.
+    /// `log_path` is the producer-owned output file the registry pulls new bytes from at its own
+    /// cadence ("" for in-process producers that `append` directly). For a process job the
+    /// producer writes the exit code to `<log_path>.exit`, which is how a detached/promoted job
+    /// settles after the producer's wait loop has returned.
+    fn register(kind: str, label: str, owner: str, attached: bool, durability: str, log_path: str) -> Option<str>
+    /// Producer reports the process-group leader pid (0 when the job has no process).
+    fn set_pid(id: str, pid: u64)
+    /// Append one output chunk to the job's ring (empty text is ignored).
+    fn append(id: str, text: str, channel: str)
+    /// Replace the live progress line.
+    fn progress(id: str, line: str)
+    /// Producer reports the terminal outcome (status, detail, exit code, result).
+    fn settle(id: str, outcome: JobOutcome)
+    /// Promote an attached foreground job into the visible background roster.
+    fn detach(id: str) -> bool
+    /// Producer polls this inside its wait loop; kill() sets it.
+    fn cancel_requested(id: str) -> bool
+    /// The visible jobs of one owner (its own plus unowned ones; attached jobs are hidden).
+    fn list(owner: str) -> Vec<JobInfo>
+    fn get(id: str) -> Option<JobInfo>
+    /// Consuming read from the model cursor (job_output, completion notices). One consumer.
+    fn read(id: str) -> JobRead
+    /// Non-consuming read from an absolute byte offset (UI, tests, log replay).
+    fn read_at(id: str, from: u64) -> JobRead
+    /// Request cancellation; the producer's wait loop performs the kill and settles the job.
+    fn kill(id: str, reason: str) -> KillOutcome
+    /// Commit events for `owner` since the previous poll (its own plus unowned ones).
+    fn poll(owner: str) -> Vec<JobEvent>
+    /// Take (consume) the pending model-facing completion notices of `owner` ("" = every owner).
+    /// The loop drains these at step boundaries; the TUI uses them to open an idle wakeup turn.
+    /// A notice is built once at settlement; `read` on the terminal job consumes it too.
+    fn take_notices(owner: str) -> Vec<str>
+    /// Adopt durable `JobMetadataStore` records of `owner` that this process has not seen yet:
+    /// terminal records become history rows, live pids keep running (the pump pulls their log),
+    /// dead orphans settle from their exit sidecar. Also prunes the store. Returns the count.
+    fn recover(owner: str) -> u64
 }
 
-/// Default when no background plugin is composed.
-pub layer NoJobs: JobBoard {
-    fn list() -> Vec<JobInfo> { [] }
-    fn kill(id: str) -> bool { let _ = id; false }
-    fn poll() -> Vec<JobInfo> { [] }
+/// Default when no background plugin is composed: producers degrade to foreground-only.
+pub layer NoJobs: Jobs {
+    fn available() -> bool { false }
+    fn register(kind: str, label: str, owner: str, attached: bool, durability: str, log_path: str) -> Option<str> {
+        let _ = kind
+        let _ = label
+        let _ = owner
+        let _ = attached
+        let _ = durability
+        let _ = log_path
+        Option.None
+    }
+    fn set_pid(id: str, pid: u64) {
+        let _ = id
+        let _ = pid
+    }
+    fn append(id: str, text: str, channel: str) {
+        let _ = id
+        let _ = text
+        let _ = channel
+    }
+    fn progress(id: str, line: str) {
+        let _ = id
+        let _ = line
+    }
+    fn settle(id: str, outcome: JobOutcome) {
+        let _ = id
+        let _ = outcome
+    }
+    fn detach(id: str) -> bool { let _ = id; false }
+    fn cancel_requested(id: str) -> bool { let _ = id; false }
+    fn list(owner: str) -> Vec<JobInfo> { let _ = owner; [] }
+    fn get(id: str) -> Option<JobInfo> { let _ = id; Option.None }
+    fn read(id: str) -> JobRead { let _ = id; JobRead {} }
+    fn read_at(id: str, from: u64) -> JobRead {
+        let _ = id
+        let _ = from
+        JobRead {}
+    }
+    fn kill(id: str, reason: str) -> KillOutcome {
+        let _ = id
+        let _ = reason
+        KillOutcome.Unknown
+    }
+    fn poll(owner: str) -> Vec<JobEvent> { let _ = owner; [] }
+    fn take_notices(owner: str) -> Vec<str> { let _ = owner; [] }
+    fn recover(owner: str) -> u64 { let _ = owner; 0u64 }
+}
+
+/// One queued background tool execution. Producers that cannot run detached on their own
+/// (`codemode`, `subagent`) register the job and hand this data-only task to the host runner,
+/// which executes the tool's **foreground** path through `writ.core.Tools.call` and settles the
+/// job with the result. No closures cross the seam.
+@derive(std.Show, std.Eq)
+pub struct JobTask {
+    pub id: str = "",
+    pub kind: str = "",
+    /// Tool name to invoke through `writ.core.Tools` (its foreground path).
+    pub tool: str = "",
+    pub arguments: str = "",
+}
+
+/// Host-provided queue for background tool executions. `NoJobRunner` is the inert default;
+/// `writ.background.QueueJobRunner` queues and the frontend runs one long-lived runner task
+/// (`next` → `Tools.call` → settle → `finish`).
+pub service JobRunner {
+    fn available() -> bool
+    /// Queue a task; false when no runner is composed.
+    fn submit(task: JobTask) -> bool
+    /// Pop the next queued task (marks it started). None when the queue is empty.
+    fn next() -> Option<JobTask>
+    /// Clear the started mark for `id`.
+    fn finish(id: str)
+    /// Drop a task that has not started yet; false when unknown or already started.
+    fn cancel(id: str) -> bool
+}
+
+/// Default when no host runner is composed: background codemode/subagent are unavailable.
+pub layer NoJobRunner: JobRunner {
+    fn available() -> bool { false }
+    fn submit(task: JobTask) -> bool { let _ = task; false }
+    fn next() -> Option<JobTask> { Option.None }
+    fn finish(id: str) { let _ = id }
+    fn cancel(id: str) -> bool { let _ = id; false }
+}
+
+/// Optional derived persistence for job metadata (records survive the process; the live registry
+/// and the session log stay the authorities). Layers: `NoJobMetadata` here, a SQLite layer
+/// (`writ.store.SqliteJobMetadata`) backed by the shared metadata database.
+pub service JobMetadataStore {
+    /// Durable records of one owner, newest first. Empty in the default.
+    fn list(owner: str) -> Vec<JobRecord>
+    fn get(id: str) -> Option<JobRecord>
+    /// Upsert on register and on settlement/removal. Never called from poll()/read()/kill().
+    fn save(record: JobRecord)
+    fn remove(id: str) -> bool
+    /// Drop settled records older than `max_age_ms` (and beyond `max_count`), returning how many.
+    fn prune(now_ms: u64, max_age_ms: u64, max_count: u64) -> u64
+}
+
+/// Default: nothing persisted (memory-only compositions and tests).
+pub layer NoJobMetadata: JobMetadataStore {
+    fn list(owner: str) -> Vec<JobRecord> { let _ = owner; [] }
+    fn get(id: str) -> Option<JobRecord> { let _ = id; Option.None }
+    fn save(record: JobRecord) { let _ = record }
+    fn remove(id: str) -> bool { let _ = id; false }
+    fn prune(now_ms: u64, max_age_ms: u64, max_count: u64) -> u64 {
+        let _ = now_ms
+        let _ = max_age_ms
+        let _ = max_count
+        0u64
+    }
 }

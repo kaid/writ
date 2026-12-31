@@ -33,7 +33,36 @@ pub struct StoredPrefs {
     pub effort: str = "",
 }
 
+/// Derived background-job metadata (the durable subset of `writ.core.JobRecord`). Output stays
+/// in the job's log file; only the path, state, exit code and cursor live here.
+pub struct StoredJob {
+    pub id: str = "",
+    pub owner: str = "",
+    pub kind: str = "",
+    pub label: str = "",
+    pub status: str = "running",
+    pub detail: str = "",
+    pub exit_code: Option<i64> = .None,
+    pub pid: u64 = 0u64,
+    pub started_at: u64 = 0u64,
+    pub finished_at: u64 = 0u64,
+    pub log_path: str = "",
+    pub read_cursor: u64 = 0u64,
+    pub durability: str = "process",
+}
+
 const SCHEMA: str = "CREATE TABLE IF NOT EXISTS model_cache_meta(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS model_cache(provider TEXT NOT NULL, position INTEGER NOT NULL, model TEXT NOT NULL, label TEXT NOT NULL, context_window INTEGER NOT NULL, input_modalities TEXT NOT NULL, PRIMARY KEY(provider, model)); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, path TEXT NOT NULL, messages INTEGER NOT NULL, tokens INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS session_prefs(session_id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL);"
+
+/// Additive job metadata schema (version 2): the `jobs` table and the schema version marker.
+const JOB_SCHEMA: str = "CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, exit_code INTEGER, pid INTEGER NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL, log_path TEXT NOT NULL, read_cursor INTEGER NOT NULL, durability TEXT NOT NULL); CREATE TABLE IF NOT EXISTS schema_meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);"
+
+/// Metadata schema version: 1 = pre-jobs (session/model tables only), 2 = adds `jobs`.
+/// `schema_meta` records the version a database was opened at; additive `CREATE TABLE IF NOT
+/// EXISTS` statements bring an older database forward. Never assume a new column exists in a
+/// database file written by an older version: add a migration step here when a column changes.
+pub const SCHEMA_VERSION: u64 = 2u64;
+
+const SCHEMA_VERSION_SQL: str = "INSERT OR REPLACE INTO schema_meta(k, v) VALUES('schema_version', '2')";
 
 /// Default metadata database path: WRIT_STORE_DB, else `$HOME/.writ/writ.db`.
 pub fn default_db_path() -> str needs { std.sys.Env } {
@@ -167,6 +196,279 @@ pub fn load_session_prefs(path: str, session_id: str) -> Option<StoredPrefs> nee
     let model: str = match rows.cell(0u64, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
     let effort: str = match rows.cell(0u64, 2u64) { .Some(v) => v.as_str() ?? "", .None => "" }
     Option.Some(StoredPrefs { provider, model, effort })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Background-job metadata (derived, rebuildable; live job state stays in the job registry)
+// ---------------------------------------------------------------------------------------------
+
+priv fn cell_text(rows: bsqlite.RowSet, i: u64, ix: u64) -> str {
+    match rows.cell(i, ix) {
+        .Some(v) => (v.as_str() ?? "").clone(),
+        .None => "",
+    }
+}
+
+priv fn cell_u64(rows: bsqlite.RowSet, i: u64, ix: u64) -> u64 {
+    match rows.cell(i, ix) {
+        .Some(v) => (v.as_i64() ?? 0i64).to_u64(),
+        .None => 0u64,
+    }
+}
+
+priv fn job_from_row(rows: bsqlite.RowSet, i: u64) -> StoredJob {
+    let exit_code: Option<i64> = match rows.cell(i, 6u64) {
+        .Some(v) => v.as_i64(),
+        .None => Option.None,
+    }
+    StoredJob {
+        id: cell_text(rows, i, 0u64),
+        owner: cell_text(rows, i, 1u64),
+        kind: cell_text(rows, i, 2u64),
+        label: cell_text(rows, i, 3u64),
+        status: cell_text(rows, i, 4u64),
+        detail: cell_text(rows, i, 5u64),
+        exit_code,
+        pid: cell_u64(rows, i, 7u64),
+        started_at: cell_u64(rows, i, 8u64),
+        finished_at: cell_u64(rows, i, 9u64),
+        log_path: cell_text(rows, i, 10u64),
+        read_cursor: cell_u64(rows, i, 11u64),
+        durability: cell_text(rows, i, 12u64),
+    }
+}
+
+/// Upsert one job's derived metadata (register, settlement or removal only).
+pub fn save_job(path: str, job: StoredJob) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec(JOB_SCHEMA)?
+    let _ = db.exec(SCHEMA_VERSION_SQL)?
+    let exit_val: bsqlite.OwnedVal = match job.exit_code {
+        .Some(c) => .Int(c),
+        .None => .Null,
+    }
+    let _ = db.exec_params(
+        "INSERT INTO jobs(id, owner, kind, label, status, detail, exit_code, pid, started_at, finished_at, log_path, read_cursor, durability) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, kind = excluded.kind, label = excluded.label, status = excluded.status, detail = excluded.detail, exit_code = excluded.exit_code, pid = excluded.pid, started_at = excluded.started_at, finished_at = excluded.finished_at, log_path = excluded.log_path, read_cursor = excluded.read_cursor, durability = excluded.durability",
+        [
+            text_val(job.id), text_val(job.owner), text_val(job.kind), text_val(job.label),
+            text_val(job.status), text_val(job.detail), exit_val,
+            .Int(job.pid.to_i64()), .Int(job.started_at.to_i64()), .Int(job.finished_at.to_i64()),
+            text_val(job.log_path), .Int(job.read_cursor.to_i64()), text_val(job.durability),
+        ],
+    )?
+}
+
+/// Load one job record; `None` when the id is unknown.
+pub fn load_job(path: str, id: str) -> Option<StoredJob> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec(JOB_SCHEMA)?
+    let _ = db.exec(SCHEMA_VERSION_SQL)?
+    let rows = db.query_params(
+        "SELECT id, owner, kind, label, status, detail, exit_code, pid, started_at, finished_at, log_path, read_cursor, durability FROM jobs WHERE id = ?",
+        [text_val(id)],
+    )?
+    if rows.len() == 0u64 { return Option.None }
+    Option.Some(job_from_row(rows, 0u64))
+}
+
+/// List one owner's job records, newest start first (empty owner = every record).
+pub fn list_jobs(path: str, owner: str) -> Vec<StoredJob> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec(JOB_SCHEMA)?
+    let _ = db.exec(SCHEMA_VERSION_SQL)?
+    let rows: bsqlite.RowSet = if owner.len() == 0u64 {
+        db.query("SELECT id, owner, kind, label, status, detail, exit_code, pid, started_at, finished_at, log_path, read_cursor, durability FROM jobs ORDER BY started_at DESC, id DESC")?
+    } else {
+        db.query_params(
+            "SELECT id, owner, kind, label, status, detail, exit_code, pid, started_at, finished_at, log_path, read_cursor, durability FROM jobs WHERE owner = ? ORDER BY started_at DESC, id DESC",
+            [text_val(owner)],
+        )?
+    }
+    let out: Vec<StoredJob> = []
+    let i = 0u64
+    while i < rows.len() {
+        out.push(job_from_row(rows, i))
+        i += 1u64
+    }
+    out
+}
+
+/// Remove one job record. Returns true when a row was removed.
+pub fn remove_job(path: str, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec(JOB_SCHEMA)?
+    let _ = db.exec(SCHEMA_VERSION_SQL)?
+    let removed: i64 = db.exec_params("DELETE FROM jobs WHERE id = ?", [text_val(id)])?
+    removed > 0i64
+}
+
+/// Drop settled job records older than `max_age_ms` and, after that, the oldest settled records
+/// beyond `max_count`. Live records (`finished_at = 0`) are never pruned.
+pub fn prune_jobs(path: str, now_ms: u64, max_age_ms: u64, max_count: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec(JOB_SCHEMA)?
+    let _ = db.exec(SCHEMA_VERSION_SQL)?
+    let removed: u64 = 0u64
+    if max_age_ms > 0u64 {
+        let cutoff: i64 = if now_ms > max_age_ms { (now_ms - max_age_ms).to_i64() } else { 0i64 }
+        let gone: i64 = db.exec_params("DELETE FROM jobs WHERE finished_at > 0 AND finished_at < ?", [.Int(cutoff)])?
+        if gone > 0i64 { removed += gone.to_u64() }
+    }
+    if max_count > 0u64 {
+        let rows = db.query("SELECT id FROM jobs WHERE finished_at > 0 ORDER BY finished_at DESC, id DESC")?
+        let i = max_count
+        while i < rows.len() {
+            let id: str = match rows.cell(i, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+            if id.len() > 0u64 {
+                let gone: i64 = db.exec_params("DELETE FROM jobs WHERE id = ?", [text_val(id)])?
+                if gone > 0i64 { removed += gone.to_u64() }
+            }
+            i += 1u64
+        }
+    }
+    removed
+}
+
+/// Schema version recorded in the metadata database (0 when the file has no `schema_meta` row).
+pub fn job_schema_version(path: str) -> u64 needs { std.sys.Fs } {
+    let loaded: Result<u64, bsqlite.Error> = try {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(SCHEMA)?
+        let _ = db.exec(JOB_SCHEMA)?
+        let _ = db.exec(SCHEMA_VERSION_SQL)?
+        let rows = db.query("SELECT v FROM schema_meta WHERE k = 'schema_version'")?
+        let v: u64 = if rows.len() == 0u64 {
+            0u64
+        } else {
+            let raw: str = match rows.cell(0u64, 0u64) { .Some(x) => x.as_str() ?? "0", .None => "0" }
+            try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        }
+        Result.Ok(v)
+    } catch {
+        err => Result.Err(err),
+    }
+    match loaded {
+        .Ok(v) => v,
+        .Err(err) => { let _ = err; 0u64 },
+    }
+}
+
+fn to_stored(job: writ.core.JobRecord) -> StoredJob {
+    StoredJob {
+        id: job.id.clone(),
+        owner: job.owner.clone(),
+        kind: job.kind.clone(),
+        label: job.label.clone(),
+        status: job.status.clone(),
+        detail: job.detail.clone(),
+        exit_code: job.exit_code,
+        pid: job.pid,
+        started_at: job.started_at,
+        finished_at: job.finished_at,
+        log_path: job.log_path.clone(),
+        read_cursor: job.read_cursor,
+        durability: job.durability.clone(),
+    }
+}
+
+fn to_record(job: StoredJob) -> writ.core.JobRecord {
+    writ.core.JobRecord {
+        id: job.id.clone(),
+        owner: job.owner.clone(),
+        kind: job.kind.clone(),
+        label: job.label.clone(),
+        status: job.status.clone(),
+        detail: job.detail.clone(),
+        exit_code: job.exit_code,
+        pid: job.pid,
+        started_at: job.started_at,
+        finished_at: job.finished_at,
+        log_path: job.log_path.clone(),
+        read_cursor: job.read_cursor,
+        durability: job.durability.clone(),
+    }
+}
+
+/// SQLite-backed `writ.core.JobMetadataStore` (the `jobs` table). Best-effort like
+/// `SqliteMetadataStore`: when SQLite cannot be opened the layer returns the empty answer and
+/// the in-memory registry keeps being the authority.
+pub layer SqliteJobMetadata(move db_path: str): writ.core.JobMetadataStore needs { std.sys.Fs } {
+    fn list(owner: str) -> Vec<writ.core.JobRecord> {
+        let loaded: Result<Vec<StoredJob>, bsqlite.Error> = try {
+            Result.Ok(list_jobs(db_path, owner)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let out: Vec<writ.core.JobRecord> = []
+        match loaded {
+            .Ok(rows) => { for r in rows { out.push(to_record(r)) } },
+            .Err(err) => { let _ = err },
+        }
+        out
+    }
+
+    fn get(id: str) -> Option<writ.core.JobRecord> {
+        let loaded: Result<Option<StoredJob>, bsqlite.Error> = try {
+            Result.Ok(load_job(db_path, id)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match loaded {
+            .Ok(opt) => match opt {
+                .Some(j) => Option.Some(to_record(j)),
+                .None => Option.None,
+            },
+            .Err(err) => { let _ = err; Option.None },
+        }
+    }
+
+    fn save(record: writ.core.JobRecord) {
+        let saved: Result<(), bsqlite.Error> = try {
+            save_job(db_path, to_stored(record))?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match saved {
+            .Ok(_) => (),
+            .Err(err) => { let _ = err },
+        }
+    }
+
+    fn remove(id: str) -> bool {
+        let removed: Result<bool, bsqlite.Error> = try {
+            Result.Ok(remove_job(db_path, id)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match removed {
+            .Ok(v) => v,
+            .Err(err) => { let _ = err; false },
+        }
+    }
+
+    fn prune(now_ms: u64, max_age_ms: u64, max_count: u64) -> u64 {
+        let pruned: Result<u64, bsqlite.Error> = try {
+            Result.Ok(prune_jobs(db_path, now_ms, max_age_ms, max_count)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match pruned {
+            .Ok(v) => v,
+            .Err(err) => { let _ = err; 0u64 },
+        }
+    }
 }
 
 /// SQLite-backed metadata layer for writ.core.SessionMetadata and writ.core.ModelCatalogCache.
