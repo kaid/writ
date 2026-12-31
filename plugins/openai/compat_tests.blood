@@ -726,3 +726,29 @@ test "a stale timestamped catalog is refreshed by choices and an unknown model p
         release_engine(move engine2)
     }
 }
+
+test "nested limit.context from OpenCode-style catalogs resolves the model window" {
+    let cfg = OpenAiConfig {
+        api_key: "k",
+        base_url: "https://gw.test/v1",
+        model: "deepseek-v4.1-flash",
+        provider_id: "opencode",
+        cache_path: "/cache/models.json",
+    }
+    provide { writ.core.NoMetadataStore, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let payload = r#"{"data":[{"id":"deepseek-v4.1-flash","object":"model","name":"DeepSeek V4.1 Flash","modalities":{"input":["text","image/png"],"output":["text"]},"limit":{"context":1000000,"output":384000}},{"id":"plain/m","limit":{"context":0}}]}"#
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
+        let got: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg)
+        assert got.len() == 2u64
+        assert got[0u64].context_window == 1_000_000u64
+        assert got[0u64].input_modalities == ["text", "image/png"].to_vec()
+        assert got[1u64].context_window == 0u64
+        let engine: Engine = engine_new(cfg.clone())
+        let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
+            for c in got { list.push(c.clone()) }
+        })
+        assert context_window(engine) == 1_000_000u64
+        assert context_window_refresh(engine) == 1_000_000u64
+        release_engine(move engine)
+    }
+}

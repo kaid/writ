@@ -410,6 +410,13 @@ pub struct ApiModalities {
     pub output: Vec<str> = [],
 }
 
+/// OpenCode / OpenRouter-style catalog limit block (`limit.context`, `limit.output`).
+@derive(Copy, std.Json)
+pub struct ApiLimit {
+    pub context: Option<u64> = .None,
+    pub output: Option<u64> = .None,
+}
+
 @derive(std.Json)
 pub struct ApiModel {
     pub id: str = "",
@@ -422,6 +429,8 @@ pub struct ApiModel {
     @std.Json(rename: "context_window") pub context_window: Option<u64> = .None,
     /// Some OpenAI-compatible catalogs use `context_length`.
     @std.Json(rename: "context_length") pub context_length: Option<u64> = .None,
+    /// Some catalogs nest the window in `limit.context` (OpenCode Go/Zen, OpenRouter).
+    pub limit: Option<ApiLimit> = .None,
 }
 
 @derive(std.Json)
@@ -1000,7 +1009,17 @@ priv fn fetch_remote_models(cfg: OpenAiConfig) -> Vec<writ.core.ModelChoice> nee
         }
         let window: u64 = valid_window(m.context_window)
         let window_alt: u64 = valid_window(m.context_length)
-        let context_window: u64 = if window > 0u64 { window } else { window_alt }
+        let window_limit: u64 = match m.limit {
+            .Some(lim) => valid_window(lim.context),
+            .None => 0u64,
+        }
+        let context_window: u64 = if window > 0u64 {
+            window
+        } else if window_limit > 0u64 {
+            window_limit
+        } else {
+            window_alt
+        }
         out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: id, label, context_window, input_modalities: modalities })
     }
     out
