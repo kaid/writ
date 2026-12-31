@@ -298,7 +298,7 @@ pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, wr
             return writ.core.DEFAULT_CONTEXT_WINDOW
         }
         let idx: u64 = multi_current(entries, active)
-        writ.openai.context_window(entries[idx].engine)
+        writ.openai.context_window_refresh(entries[idx].engine)
     }
 
     fn output_reserve() -> u64 {

@@ -520,6 +520,9 @@ pub struct Engine {
     pub state: std.sync.Shared<std.sync.Mutex<OpenAiConfig>>,
     pub remote_models: std.sync.Shared<std.sync.Mutex<Vec<writ.core.ModelChoice>>>,
     pub models_fetched_ns: std.sync.Shared<std.sync.Mutex<u64>>,
+    /// Last time `context_window` probed the catalog for a model it did not know, so a model
+    /// missing from the provider catalog cannot trigger a fetch on every lookup.
+    pub context_probe_ns: std.sync.Shared<std.sync.Mutex<u64>>,
 }
 
 pub fn engine_new(move initial: OpenAiConfig) -> Engine {
@@ -529,6 +532,7 @@ pub fn engine_new(move initial: OpenAiConfig) -> Engine {
         state: std.sync.Shared.new_mutex<OpenAiConfig>(move ready),
         remote_models: std.sync.Shared.new_mutex<Vec<writ.core.ModelChoice>>([]),
         models_fetched_ns: std.sync.Shared.new_mutex<u64>(0u64),
+        context_probe_ns: std.sync.Shared.new_mutex<u64>(0u64),
     }
 }
 
@@ -536,6 +540,7 @@ pub fn release_engine(move engine: Engine) {
     std.sync.Shared.release_mutex(move engine.state)
     std.sync.Shared.release_mutex(move engine.remote_models)
     std.sync.Shared.release_mutex(move engine.models_fetched_ns)
+    std.sync.Shared.release_mutex(move engine.context_probe_ns)
 }
 
 /// Caption of the user message that carries tool-result images (OpenAI tool messages are text
@@ -1576,55 +1581,119 @@ pub fn select(engine: Engine, spec: str) -> bool {
         true
     }
 
-pub fn choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
-        let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
-        let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
-        if cached.len() > 0u64 { return merge_model_choices(cfg, cached) }
-        let (disk, disk_stamp) = read_disk_models(cfg.clone())
-        if disk.len() > 0u64 {
-            let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
-                list.clear()
-                for c in disk { list.push(c.clone()) }
-            })
-            let _ = std.sync.Shared.with_mutex(engine.models_fetched_ns, { mut v => v = disk_stamp })
-            return merge_model_choices(cfg, disk)
-        }
-        let fetched: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg.clone())
-        if fetched.len() > 0u64 {
-            let now: u64 = std.perf.now_ns()
-            let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
-                list.clear()
-                for c in fetched { list.push(c.clone()) }
-            })
-            let _ = std.sync.Shared.with_mutex(engine.models_fetched_ns, { mut v => v = now })
-            write_disk_models(cfg, fetched, now)
-            return merge_model_choices(cfg, fetched)
-        }
-        merge_model_choices(cfg, [])
-    }
+/// True when a catalog snapshot must be refetched: no entries, an invalid/legacy timestamp
+/// (0 predates the stamp field), or older than the cache TTL.
+priv fn catalog_stale(cached: Vec<writ.core.ModelChoice>, stamp: u64, now: u64) -> bool {
+    if cached.len() == 0u64 { return true }
+    if stamp == 0u64 || now < stamp { return true }
+    now - stamp >= MODELS_CACHE_TTL_NS
+}
 
-pub fn refresh_choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
-        let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
-        let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
-        let cached_stamp: u64 = std.sync.Shared.with_mutex(engine.models_fetched_ns, { v => v })
-        let now: u64 = std.perf.now_ns()
-        if cached.len() > 0u64 && cached_stamp > 0u64 && (now < cached_stamp || now - cached_stamp < MODELS_CACHE_TTL_NS) {
-            return merge_model_choices(cfg, cached)
-        }
-        let fetched: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg.clone())
-        if fetched.len() > 0u64 {
-            let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
-                list.clear()
-                for c in fetched { list.push(c.clone()) }
-            })
-            let _ = std.sync.Shared.with_mutex(engine.models_fetched_ns, { mut v => v = now })
-            write_disk_models(cfg, fetched, now)
-            return merge_model_choices(cfg, fetched)
-        }
-        if cached.len() > 0u64 { return merge_model_choices(cfg, cached) }
-        let (disk, _) = read_disk_models(cfg.clone())
-        merge_model_choices(cfg, disk)
+/// Load the catalog into the engine's in-memory cache: memory first, then the disk/metadata
+/// cache. Returns the choices and their fetch stamp.
+priv fn load_catalog(engine: Engine) -> (Vec<writ.core.ModelChoice>, u64) needs { std.sys.Fs, writ.core.ModelCatalogCache } {
+    let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
+    let stamp: u64 = std.sync.Shared.with_mutex(engine.models_fetched_ns, { v => v })
+    if cached.len() > 0u64 { return (cached, stamp) }
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let (disk, disk_stamp) = read_disk_models(cfg)
+    if disk.len() > 0u64 {
+        let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
+            list.clear()
+            for c in disk.clone() { list.push(c.clone()) }
+        })
+        let _ = std.sync.Shared.with_mutex(engine.models_fetched_ns, { mut v => v = disk_stamp })
+        return (disk, disk_stamp)
     }
+    ([], 0u64)
+}
+
+/// Fetch the provider catalog and, on success, replace the in-memory cache and persist it.
+priv fn fetch_and_store(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let fetched: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg.clone())
+    if fetched.len() == 0u64 { return fetched }
+    let now: u64 = std.perf.now_ns()
+    let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
+        list.clear()
+        for c in fetched.clone() { list.push(c.clone()) }
+    })
+    let _ = std.sync.Shared.with_mutex(engine.models_fetched_ns, { mut v => v = now })
+    write_disk_models(cfg, fetched, now)
+    fetched
+}
+
+/// Provider catalog for `/model` and input-modality lookups. A stale cache (or a legacy one
+/// with no timestamp) refreshes automatically; a failed fetch keeps the cached entries.
+pub fn choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let (cached, stamp) = load_catalog(engine)
+    let now: u64 = std.perf.now_ns()
+    if !catalog_stale(cached, stamp, now) {
+        return merge_model_choices(cfg, cached)
+    }
+    let fetched: Vec<writ.core.ModelChoice> = fetch_and_store(engine)
+    if fetched.len() > 0u64 {
+        return merge_model_choices(cfg, fetched)
+    }
+    if cached.len() > 0u64 {
+        return merge_model_choices(cfg, cached)
+    }
+    merge_model_choices(cfg, [])
+}
+
+/// Explicit refresh entry point; the TTL and legacy-stamp rules are the same as `choices`, so
+/// a fresh cache is returned without touching the network.
+pub fn refresh_choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
+    choices(engine)
+}
+
+/// `context_window` with automatic cache invalidation: when explicit config rules and the
+/// cached catalog do not yield a positive window for the active model, the catalog is refreshed
+/// (at most once per TTL) before falling back to the provider default. This is what makes the
+/// next run actually honor a freshly published 1M window instead of a stale 128k fallback.
+pub fn context_window_refresh(engine: Engine) -> u64 needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    match configured_context_window(cfg.model.clone(), cfg.context_rules.clone()) {
+        .Some(w) => return w,
+        .None => (),
+    }
+    let (cached, stamp) = load_catalog(engine)
+    match find_context_window(cached, cfg.model.clone()) {
+        .Some(w) => return w,
+        .None => (),
+    }
+    let now: u64 = std.perf.now_ns()
+    let known = false
+    let any_window = false
+    for c in cached {
+        if c.model == cfg.model { known = true }
+        if c.context_window > 0u64 { any_window = true }
+    }
+    // Refresh when the cached catalog is stale/empty, does not know this model, or is a legacy
+    // catalog that carries no window anywhere. Throttle probes so an unknown model or a
+    // provider that never reports windows does not hit the network on every lookup.
+    let stale: bool = catalog_stale(cached, stamp, now)
+    let needs_probe: bool = stale || !known || !any_window
+    let last_probe: u64 = std.sync.Shared.with_mutex(engine.context_probe_ns, { v => v })
+    let probe_allowed: bool = last_probe == 0u64 || now < last_probe || now - last_probe >= MODELS_CACHE_TTL_NS
+    if needs_probe && probe_allowed {
+        let _ = std.sync.Shared.with_mutex(engine.context_probe_ns, { mut v => v = now })
+        let fetched: Vec<writ.core.ModelChoice> = fetch_and_store(engine)
+        if fetched.len() > 0u64 {
+            match find_context_window(fetched, cfg.model.clone()) {
+                .Some(w) => return w,
+                .None => (),
+            }
+        }
+    }
+    let (again, _) = load_catalog(engine)
+    match find_context_window(again, cfg.model.clone()) {
+        .Some(w) => return w,
+        .None => (),
+    }
+    if cfg.context_window == 0u64 { writ.core.DEFAULT_CONTEXT_WINDOW } else { cfg.context_window }
+}
 
 pub fn current_effort(engine: Engine) -> str {
         std.sync.Shared.with_mutex(engine.state, { c => c.effort.clone() })

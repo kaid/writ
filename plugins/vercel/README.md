@@ -27,7 +27,10 @@ The `/models` catalog's declared `context_window` (e.g. 1,048,576 for
 `deepseek/deepseek-v4.1-flash`) is cached and used for the selected model's compaction budget,
 ahead of the `context_window` fallback and behind explicit `model_context_windows` rules. The
 model catalog is cached at `~/.cache/writ/vercel-models.json` (`WRIT_VERCEL_MODELS_CACHE` /
-`WRIT_MODELS_CACHE`), with the same 5-minute memory/disk cache behavior as OpenCode. If `/models`
+`WRIT_MODELS_CACHE`), with the same 5-minute memory/disk cache behavior as OpenCode: a stale or
+legacy cache (missing the timestamp) auto-refreshes on `choices()`, and resolving the active
+model's window probes the provider once per TTL when the cached catalog has no window for that
+model, so a newly published 1M window takes effect on the next run without opening `/model`. If `/models`
 discovery fails, it falls back to built-in DeepSeek/GLM choices. Use `WRIT_VERCEL_*` to avoid
 sharing OpenCode's `WRIT_MODEL_BASE_URL`/`WRIT_MODELS` overrides when both providers are
 configured.

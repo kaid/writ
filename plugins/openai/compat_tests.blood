@@ -661,3 +661,68 @@ test "sqlite metadata layer stores the model catalog used by the engine" {
         }
     }
 }
+
+test "a stale or legacy cache auto-refreshes and the window reaches a fresh engine" {
+    let cfg = OpenAiConfig {
+        api_key: "k",
+        base_url: "https://gw.test/v1",
+        model: "deepseek/deepseek-v4.1-flash",
+        provider_id: "vercel",
+        cache_path: "/cache/vercel-models.json",
+    }
+    provide { writ.core.NoMetadataStore, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/cache")?
+        // Legacy cache: no timestamp and no context window (written before both existed).
+        std.sys.Fs.write("/cache/vercel-models.json", std.bytes.of_str(r#"{"models":[{"model":"deepseek/deepseek-v4.1-flash","label":"Old"}]}"#))?
+        let payload = r#"{"data":[{"id":"deepseek/deepseek-v4.1-flash","type":"language","tags":["tool-use"],"context_window":1048576}]}"#
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
+        let engine: Engine = engine_new(cfg.clone())
+        // The lookup refreshes the legacy catalog instead of accepting the 128k fallback.
+        assert context_window_refresh(engine) == 1_048_576u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+        // The refreshed catalog was persisted with its window.
+        let (back, stamp) = read_disk_models(cfg)
+        assert stamp > 0u64
+        assert back.len() == 1u64
+        assert back[0u64].context_window == 1_048_576u64
+        // Fresh cache: no further network call, and the issue applies directly.
+        assert context_window_refresh(engine) == 1_048_576u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+        release_engine(move engine)
+    }
+}
+
+test "a stale timestamped catalog is refreshed by choices and an unknown model probes once per TTL" {
+    let cfg = OpenAiConfig {
+        api_key: "k",
+        base_url: "https://gw.test/v1",
+        model: "new/m",
+        provider_id: "vercel",
+        cache_path: "/cache/vercel-models.json",
+    }
+    provide { writ.core.NoMetadataStore, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.Fs.write("/cache/vercel-models.json", std.bytes.of_str(r#"{"fetched_at_ns":1,"models":[{"model":"old/m","label":"Old","contextWindow":128000}]}"#))?
+        let payload = r#"{"data":[{"id":"new/m","type":"language","tags":["tool-use"],"context_window":1048576}]}"#
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
+        let engine: Engine = engine_new(cfg.clone())
+        assert context_window_refresh(engine) == 1_048_576u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+        release_engine(move engine)
+
+        // Fresh catalog that does not know the active model: probe once, then throttle by TTL.
+        let cfg2 = OpenAiConfig {
+            api_key: "k",
+            base_url: "https://gw.test/v1",
+            model: "unknown/m",
+            provider_id: "vercel",
+            cache_path: "/cache/vercel-models.json",
+        }
+        let engine2: Engine = engine_new(cfg2)
+        assert context_window_refresh(engine2) == writ.core.DEFAULT_CONTEXT_WINDOW
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert context_window_refresh(engine2) == writ.core.DEFAULT_CONTEXT_WINDOW
+        assert http.ClientStubCtrl.request_count() == 2u64
+        release_engine(move engine2)
+    }
+}

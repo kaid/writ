@@ -17,7 +17,9 @@ Reasoning is read from `reasoning_content`, `reasoning`, or `reasoning_text` and
 `ModelErrorKind` values, and `Retry-After` / `Retry-After-Ms` headers become `retry_after_ms`
 hints for the core retry loop. `/model` discovers the live catalog from `<base_url>/models`
 (OpenAI-style `{ "data": [...] }`, chat models only) and merges any `WRIT_MODELS` / config
-`models` extras and the active model. The catalog is cached in memory and on disk at
+`models` extras and the active model. A stale or legacy catalog (missing the fetch timestamp) auto-refreshes on `choices()`, and
+resolving the active model's context window probes the provider once per TTL when the cached
+catalog carries no window for that model. The catalog is cached in memory and on disk at
 `~/.cache/writ/models.json` (`WRIT_MODELS_CACHE` overrides the path): the panel shows the cached
 list immediately and refreshes from the provider in the background when the cache is older than
 5 minutes. If discovery fails it falls back to the built-in choices.

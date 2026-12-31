@@ -393,7 +393,7 @@ pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.Mo
     }
 
     fn context_window() -> u64 {
-        writ.openai.context_window(engine)
+        writ.openai.context_window_refresh(engine)
     }
 
     fn output_reserve() -> u64 {

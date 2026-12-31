@@ -677,7 +677,8 @@ test "opencode caches the model catalog on disk and refreshes stale cache" {
             assert http.ClientStubCtrl.request_count() == 0u64
         }
 
-        // Force a stale cache: cached choices return immediately, refresh fetches the new list.
+        // Force a stale cache: both choices() and refresh_choices() auto-refresh, so the old
+        // cached model never survives into a new run.
         std.sys.Fs.write("/cache/models.json", std.bytes.of_str(r#"{"fetched_at_ns":1,"models":[{"model":"old-model","label":"Old"}]}"#))?
         let cfg3 = OpenCodeConfig {
             api_key: "test-key",
@@ -689,11 +690,13 @@ test "opencode caches the model catalog on disk and refreshes stale cache" {
         provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, http.Client.Stub(.empty()), OpenCodeModel(move cfg3) } {
             let payload = r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash 1214","type":"chat"},{"id":"kimi-k3","name":"Kimi K3","type":"chat"}]}"#
             http.ClientStubCtrl.on_get("/inference/go/openai/v1/models", 200u16, payload)
-            let cached = writ.core.ModelSwitch.choices()
+            let fresh = writ.core.ModelSwitch.choices()
+            assert fresh.len() == 2u64
             let old_seen = false
-            for c in cached { if c.model == "old-model" { old_seen = true } }
-            assert old_seen
-            assert http.ClientStubCtrl.request_count() == 0u64
+            for c in fresh { if c.model == "old-model" { old_seen = true } }
+            assert !old_seen
+            assert http.ClientStubCtrl.request_count() == 1u64
+            // Now the cache is fresh: an explicit refresh does not hit the network again.
             let refreshed = writ.core.ModelSwitch.refresh_choices()
             assert refreshed.len() == 2u64
             assert http.ClientStubCtrl.request_count() == 1u64
