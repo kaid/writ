@@ -276,6 +276,7 @@ test "default loop streams text and tool events" {
                 .Text { delta } => texts.push(delta.clone()),
                 .Reasoning { .. } => (),
                 .AssistantEnd { text } => assistant_ends.push(text.clone()),
+                .Steered { .. } => (),
                 .ModelUsage { .. } => (),
                 .Retrying { .. } => (),
                 .Progress { .. } => (),
@@ -322,6 +323,7 @@ test "default loop reports a denied tool without executing it" {
                 .Text { .. } => (),
                 .Reasoning { .. } => (),
                 .AssistantEnd { .. } => (),
+                .Steered { .. } => (),
                 .ModelUsage { .. } => (),
                 .Retrying { .. } => (),
                 .Progress { .. } => (),
@@ -1172,5 +1174,65 @@ test "tool result images reach the session message, the token budget and the sum
         // The compaction transcript names the images so a summary can keep track of them.
         let transcript = compaction_transcript(ms)
         assert transcript.contains("[images: image/png 800x600]")
+    }
+}
+
+test "a user message steered mid-turn is appended at the next step boundary" {
+    provide { NoJobs, MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let steered: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "use the tool",
+            "/work",
+            { ev => match ev {
+                .Steered { text } => steered.push(text.clone()),
+                .ToolEnd { .. } => { assert AgentLoop.steer("change direction") },
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "tool said: echo(from-model)"
+        assert report.model_calls == 2u64
+        assert steered.len() == 1u64
+        assert steered[0] == "change direction"
+        let ms = SessionStore.messages()
+        assert ms.len() == 5u64
+        assert ms[3].role is Role.User
+        assert ms[3].content == "change direction"
+        assert ms[4].role is Role.Assistant
+        // no active turn: callers fall back to starting a normal turn
+        assert !AgentLoop.steer("late")
+    }
+}
+
+test "a message steered during the final reply keeps the turn alive for one more model call" {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, EchoModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        let steered: Vec<str> = []
+        let asked = false
+        let report = AgentLoop.run_turn_stream(
+            "first",
+            "/work",
+            { ev => match ev {
+                .AssistantEnd { .. } => {
+                    if !asked {
+                        asked = true
+                        assert AgentLoop.steer("second requirement")
+                    }
+                },
+                .Steered { text } => steered.push(text.clone()),
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.model_calls == 2u64
+        assert steered == ["second requirement"]
+        assert report.text == "Echo: second requirement"
+        let ms = SessionStore.messages()
+        assert ms.len() == 4u64
+        assert ms[1].content == "Echo: first"
+        assert ms[2].role is Role.User
+        assert ms[2].content == "second requirement"
+        assert ms[3].content == "Echo: second requirement"
     }
 }

@@ -259,6 +259,7 @@ test "worker task runs the core loop and reports through the ui channel" {
             .EffortCycled { .. } => false,
             .Reasoning { .. } => false,
             .AssistantEnd { .. } => false,
+            .UserSteer { .. } => false,
             .Retrying { .. } => false,
             .Retry => false,
             .CancelFailed => false,
@@ -2154,4 +2155,55 @@ test "transcript layout cache reuses projection and invalidates on state or size
     app2.draw { mut v => draw(mut state, mut v) }
     assert state.transcript_cache_fp != fp2
     assert state.transcript_content_h > collapsed
+}
+
+test "a message submitted while busy steers the active turn instead of queuing another turn" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let steered = std.sync.Shared.new_mutex<Vec<str>>([])
+    state.input.set_text("first prompt")
+    assert on_event_with_steer(mut state, key(terminal.KEY_ENTER), b"", sink, { text => {
+        std.sync.Shared.with_mutex(steered, { mut v => v.push(text.clone()) })
+        true
+    } }) is .Redraw
+    assert state.busy
+    assert state.entries.len() == 1u64
+    assert state.entries[0].text == "first prompt"
+
+    // Mid-turn user message: steered, not displayed yet and not queued as a second Ask.
+    state.input.set_text("inserted requirement")
+    assert on_event_with_steer(mut state, key(terminal.KEY_ENTER), b"", sink, { text => {
+        std.sync.Shared.with_mutex(steered, { mut v => v.push(text.clone()) })
+        true
+    } }) is .Redraw
+    assert state.busy
+    assert state.entries.len() == 1u64
+    assert state.status == "message queued for the next step..."
+    assert state.inflight_prompt == "first prompt"
+    std.sync.Shared.with_mutex(steered, { v => assert v.len() == 1u64 && v[0] == "inserted requirement" })
+
+    // The loop reports the step-boundary append, which places the user block at that point.
+    assert on_ui(mut state, UiMsg.UserSteer { text: "inserted requirement" }) is .Redraw
+    assert state.entries.len() == 2u64
+    assert state.entries[1].who == "you"
+    assert state.entries[1].text == "inserted requirement"
+    assert state.busy
+    assert on_ui(mut state, UiMsg.Done { text: "final answer" }) is .Redraw
+    assert !state.busy
+    assert state.entries[state.entries.len() - 1u64].who == "writ"
+    assert state.entries[state.entries.len() - 1u64].text == "final answer"
+
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+    std.sync.Shared.release_mutex(move steered)
+}
+
+test "job wakeup turns are suppressed while a turn is busy or quiet" {
+    assert wake_allowed(true, false, 0u64, 0u64)
+    assert wake_allowed(true, false, 2u64, 1u64)
+    assert !wake_allowed(true, false, 2u64, 2u64)
+    assert !wake_allowed(false, false, 0u64, 0u64)
+    assert !wake_allowed(true, true, 0u64, 0u64)
 }

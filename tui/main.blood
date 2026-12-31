@@ -29,6 +29,8 @@ pub enum UiMsg {
     ToolStart { id: str, name: str, arguments: str },
     ToolEnd { id: str, content: str, is_error: bool, images: Vec<writ.core.ImageRef> = [] },
     Done { text: str },
+    /// A user message submitted while a turn was busy was appended at a step boundary.
+    UserSteer { text: str },
     /// A retryable failure is being retried after `delay_ms` (clears partial streamed output).
     Retrying { attempt: u64, max_retries: u64, delay_ms: u64, message: str },
     Failed { message: str, kind: writ.core.ModelErrorKind = .Unknown, retryable: bool = false },
@@ -1143,10 +1145,14 @@ priv fn flush_pending_copy(mut s: State) needs { std.sys.Process, std.sys.Stdio 
 }
 
 /// Completes a deferred Enter submit once the event batch finished without another text event.
-fn flush_pending_submit(mut s: State, sink: std.sync.Sink<Job>) {
+priv fn flush_pending_submit(mut s: State, sink: std.sync.Sink<Job>) {
+    flush_pending_submit_steer(mut s, sink, { _text => false })
+}
+
+fn flush_pending_submit_steer(mut s: State, sink: std.sync.Sink<Job>, steer: |str| -> bool) {
     if !s.pending_submit { return }
     s.pending_submit = false
-    let _out = submit(mut s, sink)
+    let _out = submit(mut s, sink, steer)
     refresh_suggestions(mut s)
 }
 
@@ -2565,10 +2571,23 @@ fn failure_status(lang: str, kind: writ.core.ModelErrorKind, restored: bool) -> 
     }
 }
 
-fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Action {
+fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>, steer: |str| -> bool) -> tui.Action {
     let prompt: str = text.trim().clone()
     if prompt.len() == 0u64 { return .Redraw }
+    if s.busy {
+        // Inject into the running turn at its next step boundary instead of queuing a separate
+        // turn behind the current one (and behind any other queued turn). The loop reports the
+        // message back via UiMsg.UserSteer so the transcript shows it at the right point.
+        if steer(prompt.clone()) {
+            add_history(mut s, prompt)
+            s.wake_budget_refill = true
+            s.follow_tail = true
+            s.status = tr(s.lang, "status.steering")
+            return .Redraw
+        }
+    }
     s.failed_prompt = ""
+    s.pending_retry_prompt = ""
     s.inflight_prompt = ""
     s.cache_hit_percent = Option.None
     s.turn_effort = s.current_effort.clone()
@@ -2584,11 +2603,11 @@ fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Action {
     .Redraw
 }
 
-fn flush_pending_retry(mut s: State, sink: std.sync.Sink<Job>) {
+fn flush_pending_retry(mut s: State, sink: std.sync.Sink<Job>, steer: |str| -> bool) {
     if s.pending_retry_prompt.len() == 0u64 { return }
     let prompt: str = s.pending_retry_prompt.clone()
     s.pending_retry_prompt = ""
-    let _out = start_ask(mut s, prompt, sink)
+    let _out = start_ask(mut s, prompt, sink, steer)
     refresh_suggestions(mut s)
 }
 
@@ -2602,11 +2621,8 @@ fn flush_pending_rewind(mut s: State, sink: std.sync.Sink<Job>) {
     refresh_suggestions(mut s)
 }
 
-fn submit(mut s: State, sink: std.sync.Sink<Job>) -> tui.Action {
+fn submit(mut s: State, sink: std.sync.Sink<Job>, steer: |str| -> bool) -> tui.Action {
     let text: str = s.input.text().trim().clone()
-    s.inflight_prompt = ""
-    s.failed_prompt = ""
-    s.pending_retry_prompt = ""
     s.input.clear()
     s.history_ix = -1i64
     s.history_draft = ""
@@ -2618,9 +2634,12 @@ fn submit(mut s: State, sink: std.sync.Sink<Job>) -> tui.Action {
     s.hist_search_index = -1i64
     if text.len() == 0u64 { return .Redraw }
     if text.starts_with("/") && is_known_command(text) {
+        s.inflight_prompt = ""
+        s.failed_prompt = ""
+        s.pending_retry_prompt = ""
         return slash_command(mut s, text, sink)
     }
-    start_ask(mut s, text, sink)
+    start_ask(mut s, text, sink, steer)
 }
 
 fn is_interrupt_key(ev: terminal.Event) -> bool {
@@ -2880,7 +2899,11 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
     }
 }
 
-pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>) -> tui.Action {
+priv fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>) -> tui.Action {
+    on_event_with_steer(mut s, ev, rx, sink, { _text => false })
+}
+
+pub fn on_event_with_steer(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>, steer: |str| -> bool) -> tui.Action {
     if s.panel != .None {
         return handle_panel_key(mut s, ev, rx, sink)
     }
@@ -3019,7 +3042,7 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<
                 let chosen: str = s.suggestions[idx].value.clone()
                 s.input.set_text(chosen)
                 refresh_suggestions(mut s)
-                let out = submit(mut s, sink)
+                let out = submit(mut s, sink, steer)
                 refresh_suggestions(mut s)
                 return out
             }
@@ -3179,7 +3202,7 @@ pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<
                         return .None
                     }
                     s.pending_submit = false
-                    let out = submit(mut s, sink)
+                    let out = submit(mut s, sink, steer)
                     refresh_suggestions(mut s)
                     return out
                 },
@@ -3661,6 +3684,14 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             if !s.busy { s.status = tr(s.lang, "status.ready") }
             .Redraw
         },
+        .UserSteer { text } => {
+            // The loop appended this user message at a step boundary; show it at that position.
+            s.entries.push(Entry { who: "you", text, effort: s.turn_effort.clone() })
+            s.busy = true
+            s.follow_tail = true
+            s.status = tr(s.lang, "status.thinking")
+            .Redraw
+        },
         .Reasoning { text } => {
             if s.streaming && s.entries.len() > 0u64 && s.entries[s.entries.len() - 1u64].streaming {
                 let idx: u64 = s.entries.len() - 1u64
@@ -3888,6 +3919,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let cancel_flag: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     // Consecutive idle-wakeup budget: a wakeup turn spends one, a user submission refills it.
     let wake_budget: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    // 1 while the worker is inside a model turn; the poller only wakes on notices when idle.
+    let busy_flag: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     let max_wakes: u64 = if std.sys.Env.var("WRIT_JOBS_MAX_WAKES") is .Some(v) {
         try {
             std.num.parse_u64(v.trim())?
@@ -3938,8 +3971,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         let worker = fork {
             let lang: str = worker_lang.clone()
             let worker_flag = cancel_flag.share()
+            let worker_busy = busy_flag.share()
             let approval_mode: u64 = initial_approval
-            defer std.sync.Shared.release_atomic(move worker_flag)
+            defer std.sync.Shared.release_atomic(move worker_flag);
+            defer std.sync.Shared.release_atomic(move worker_busy);
             loop {
                 let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
                 match job {
@@ -4128,6 +4163,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     },
                     .Ask { text, cwd: job_cwd } => {
+                        busy_set(worker_busy, true)
                         let outcome: Result<writ.core.TurnReport, writ.core.LoopError> = try {
                             Result.Ok(writ.core.AgentLoop.run_turn_stream(
                                 text,
@@ -4137,6 +4173,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                         .Text { delta } => UiMsg.Delta { text: delta.clone() },
                                         .Reasoning { delta } => UiMsg.Reasoning { text: delta.clone() },
                                         .AssistantEnd { text } => UiMsg.AssistantEnd { text: text.clone() },
+                                        .Steered { text } => UiMsg.UserSteer { text: text.clone() },
                                         .ModelUsage { usage } => UiMsg.ModelUsage { usage },
                                         .Progress { tokens, messages } => UiMsg.Usage { tokens, messages },
                                         .Compacted { before_tokens, after_tokens, before_messages, after_messages } => UiMsg.Compacted {
@@ -4224,6 +4261,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = was_ok
                         let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
                         let _ = waker.wake()
+                        busy_set(worker_busy, false)
                     },
                 }
                 // The job's busy-clearing reply has been sent: clear any cancel request raised
@@ -4234,7 +4272,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         let jobs_wake: bool = (std.sys.Env.var("WRIT_JOBS_WAKE") ?? "wakeup") != "quiet"
     let poller = fork {
         let poller_budget = wake_budget.share()
+        let poller_busy = busy_flag.share()
         defer std.sync.Shared.release_atomic(move poller_budget);
+        defer std.sync.Shared.release_atomic(move poller_busy);
             // The poller stops when its task scope is cancelled (`sleep` fails with Cancelled).
             let tick = 0u64
             loop {
@@ -4246,33 +4286,29 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         match ev {
                             .Settled { job, cause, awaited } => {
                                 let _ = cause
-                                let _ = awaited
-                                let _ = poll_sink.send(UiMsg.JobFinished { id: job.id.clone(), label: job.label.clone() })
-                                any = true
+                                // A foreground/awaited settlement was already returned inline as
+                                // the tool result; only detached background jobs get a UI notice.
+                                if !awaited {
+                                    let _ = poll_sink.send(UiMsg.JobFinished { id: job.id.clone(), label: job.label.clone() })
+                                    any = true
+                                }
                             }
                             _ => (),
                         }
                     }
-                    if any {
-                        // Idle wakeup: a settled job whose notice no running turn consumed becomes
-                        // the prompt of a follow-up turn (the loop drains notices at step
-                        // boundaries while a turn is running, so this fires only for the rest).
-                        // WRIT_JOBS_WAKE=quiet leaves notices pending for the next user turn.
-                        if jobs_wake {
-                            // WRIT_JOBS_MAX_WAKES caps consecutive wakeup turns; past the cap a
-                            // notice stays pending and is drained by the next user turn's loop.
-                            let allowed: bool = max_wakes == 0u64 || wake_budget_load(poller_budget) < max_wakes
-                            if allowed {
-                                let notices = writ.core.Jobs.take_notices(owner)
-                                if notices.len() > 0u64 {
-                                    wake_budget_bump(poller_budget)
-                                    let text: str = std.text.join(notices, "\n\n")
-                                    let _ = poll_sink.send(UiMsg.Notice { text: text.clone() })
-                                    let _ = job_sink.send(Job.Ask { text: text.clone(), cwd: cwd.clone() })
-                                }
-                            }
+                    if any { let _ = waker.wake() }
+                    // Idle wakeup: only when no turn is running. While a turn runs, the loop
+                    // itself drains notices at its step boundaries; stealing them here would
+                    // queue stale notices as separate turns and delay user-authored messages.
+                    if wake_allowed(jobs_wake, busy_load(poller_busy), max_wakes, wake_budget_load(poller_budget)) {
+                        let notices = writ.core.Jobs.take_notices(owner)
+                        if notices.len() > 0u64 {
+                            wake_budget_bump(poller_budget)
+                            let text: str = std.text.join(notices, "\n\n")
+                            let _ = poll_sink.send(UiMsg.Notice { text: text.clone() })
+                            let _ = job_sink.send(Job.Ask { text: text.clone(), cwd: cwd.clone() })
+                            let _ = waker.wake()
                         }
-                        let _ = waker.wake()
                     }
                 }
                 // Coalesce streaming deltas: on_ui returns None for Delta/Reasoning and this 80 ms
@@ -4342,8 +4378,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     wake_budget_reset(wake_budget)
                 }
                 flush_pending_copy(mut s)
-                flush_pending_submit(mut s, job_sink)
-                flush_pending_retry(mut s, job_sink)
+                flush_pending_submit_steer(mut s, job_sink, { text => steer_active_turn(text) })
+                flush_pending_retry(mut s, job_sink, { text => steer_active_turn(text) })
                 flush_pending_rewind(mut s, job_sink)
                 prepare_images(mut s)
                 draw(mut s, mut v)
@@ -4390,9 +4426,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             }
                             // Non-decision keys pass through so scrolling, history and typing
                             // keep working while an approval is pending.
-                            return on_event(mut s, ev, rx, job_sink)
+                            return on_event_with_steer(mut s, ev, rx, job_sink, { text => steer_active_turn(text) })
                         },
-                        _ => return on_event(mut s, ev, rx, job_sink),
+                        _ => return on_event_with_steer(mut s, ev, rx, job_sink, { text => steer_active_turn(text) }),
                     }
                 }
                 if should_cancel_turn(s, ev) {
@@ -4400,7 +4436,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     s.status = tr(s.lang, "status.cancelling")
                     return .Redraw
                 }
-                on_event(mut s, ev, rx, job_sink)
+                on_event_with_steer(mut s, ev, rx, job_sink, { text => steer_active_turn(text) })
             } },
         )
         // Leave the scope normally so it joins both tasks before cleanup. Request cooperative
@@ -4423,6 +4459,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.sync.Sink.release(approval_sink)
     std.sync.Shared.release_atomic(move cancel_flag)
     std.sync.Shared.release_atomic(move wake_budget)
+    std.sync.Shared.release_atomic(move busy_flag)
     terminal.WakeChannel.close(move wake)
     std.sync.Channel.release(inbox)
     std.sync.Channel.release(jobs)
@@ -4441,6 +4478,26 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         }
     }
     if status == 0 { 0 } else { 1 }
+}
+
+/// Queue a mid-turn user message into the active AgentLoop turn (false when no turn is active).
+fn steer_active_turn(text: str) -> bool needs { writ.core.AgentLoop } {
+    writ.core.AgentLoop.steer(text)
+}
+
+/// Whether the idle poller may take pending job notices and open a wakeup turn. While a
+/// turn is busy the loop drains notices at its step boundary instead.
+priv fn wake_allowed(jobs_wake: bool, busy: bool, max_wakes: u64, spent: u64) -> bool {
+    if !jobs_wake || busy { return false }
+    max_wakes == 0u64 || spent < max_wakes
+}
+
+priv fn busy_load(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) != 0u64 })
+}
+
+priv fn busy_set(flag: std.sync.Shared<std.sync.Atomic<u64>>, on: bool) {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, if on { 1u64 } else { 0u64 }, std.sync.Ordering.Release) })
 }
 
 /// Lock-free cooperative cancel flag helpers (shared between the UI thread and the worker task).

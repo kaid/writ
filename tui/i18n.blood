@@ -33,6 +33,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "tool.collapse" { return pick(zh, "[click or Ctrl+E to collapse]", "[点击或 Ctrl+E 收起]") }
     if key == "status.ready" { return pick(zh, "ready", "就绪") }
     if key == "status.thinking" { return pick(zh, "thinking...", "思考中...") }
+    if key == "status.steering" { return pick(zh, "message queued for the next step...", "消息已排队，将在下一步处理...") }
     if key == "status.responding" { return pick(zh, "responding...", "回答中...") }
     if key == "status.cancelling" { return pick(zh, "cancelling...", "正在取消...") }
     if key == "status.cancelled" { return pick(zh, "cancelled", "已取消") }

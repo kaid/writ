@@ -690,3 +690,40 @@ test "NoJobRunner is inert" {
         writ.core.JobRunner.finish("x")
     }
 }
+
+test "foreground bash settles awaited and emits no duplicate completion notice" {
+    provide {
+        writ.core.MemorySession,
+        writ.core.NoJobMetadata,
+        TestSessionControl,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock = std.sys.Clock.Live,
+        writ.tools.BuiltinTools("/tmp"),
+        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+    } {
+        let fg = writ.core.Tools.call(writ.core.ToolCall {
+            id: "fg",
+            name: "bash",
+            arguments: r#"{"command":"printf 'fg-out\n'"}"#,
+        })
+        assert !fg.is_error
+        assert fg.content.contains("fg-out")
+        // The foreground result was already returned inline as the tool result.
+        assert writ.core.Jobs.take_notices("").len() == 0u64
+
+        let bg = writ.core.Tools.call(writ.core.ToolCall {
+            id: "bg",
+            name: "bash",
+            arguments: r#"{"command":"printf 'bg-out\n'","run_in_background":true}"#,
+        })
+        assert !bg.is_error
+        assert bg.content.contains("started background job bash-2")
+        let _settled = wait_terminal("sess-1", "bash-2", 120u64)
+        let notices = writ.core.Jobs.take_notices("")
+        assert notices.len() == 1u64
+        assert notices[0u64].contains("background job bash-2")
+        assert notices[0u64].contains("bg-out")
+    }
+}

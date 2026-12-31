@@ -363,7 +363,7 @@ fn settle_cause(info: writ.core.JobInfo) -> str {
 
 /// Append the log-only `job/registered` or `job/settled` record through `SessionStore` (never a
 /// direct `.jsonl` write). Non-message `EVENT_JOB` events are ignored by `project_log`.
-priv fn record_job_event(info: writ.core.JobInfo, event: str) needs { writ.core.SessionStore } {
+priv fn record_job_event(info: writ.core.JobInfo, event: str, awaited: bool) needs { writ.core.SessionStore } {
     writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord {
         event: event.clone(),
         job_id: info.id.clone(),
@@ -376,7 +376,7 @@ priv fn record_job_event(info: writ.core.JobInfo, event: str) needs { writ.core.
         started_at: info.started_at,
         finished_at: if event == "settled" { info.finished_at } else { 0u64 },
         cause: if event == "settled" { settle_cause(info).clone() } else { "" },
-        awaited: false,
+        awaited,
     }))
 }
 
@@ -577,7 +577,7 @@ priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.s
             let outcome: writ.core.JobOutcome = outcome_from_exit(drained)
             let next: JobSlot = settle_slot(drained, outcome, finished)
             events.push(writ.core.JobEvent.Settled { job: next.info.clone(), cause: settle_cause(next.info), awaited: false })
-            record_job_event(next.info, "settled")
+            record_job_event(next.info, "settled", false)
             let log_path: str = if next.info.spill_path.len() > 0u64 {
                 next.info.spill_path.clone()
             } else {
@@ -665,7 +665,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                 }
                 let record_path: str = if log_path.len() > 0u64 { log_path.clone() } else { std.path.join(config.dir, "${id}.log") }
                 writ.core.JobMetadataStore.save(record_of(info, 0u64, record_path, 0u64))
-                record_job_event(info, "registered")
+                record_job_event(info, "registered", false)
                 Option.Some(id)
             }
             .None => Option.None,
@@ -799,12 +799,17 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
     fn settle(id: str, outcome: writ.core.JobOutcome) {
         if !config.enabled { return }
         let finished: u64 = now_ms()
-        let settled: Option<writ.core.JobInfo> = std.sync.Shared.with_mutex(state, { mut st =>
+        let settled: Option<(writ.core.JobInfo, bool)> = std.sync.Shared.with_mutex(state, { mut st =>
             let existing: Vec<JobSlot> = st.slots.clone()
             let out: Vec<JobSlot> = []
-            let result: Option<writ.core.JobInfo> = Option.None
+            let result: Option<(writ.core.JobInfo, bool)> = Option.None
+            let awaited_ev = false
             for s in existing {
                 if s.info.id == id && !is_terminal(s.info.status) {
+                    // A foreground caller (attached job) settles after its own wait already
+                    // returned the result inline: suppress the duplicate completion notice.
+                    awaited_ev = s.info.attached
+                    let foreground: bool = s.info.attached
                     let info: writ.core.JobInfo = writ.core.JobInfo {
                         id: s.info.id.clone(),
                         kind: s.info.kind.clone(),
@@ -823,7 +828,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                         spill_path: s.info.spill_path.clone(),
                     }
                     let (trimmed, earliest) = trim_chunks(s.chunks.clone(), s.next_at, s.earliest, retain_cap(outcome.status))
-                    result = Option.Some(info.clone())
+                    result = Option.Some((info.clone(), awaited_ev))
                     let fresh: JobSlot = JobSlot {
                         info: info.clone(),
                         pid: s.pid,
@@ -832,11 +837,13 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                         earliest,
                         cursor: s.cursor,
                         result: outcome.result.clone(),
-                        result_delivered: false,
+                        result_delivered: foreground,
                         cancel: s.cancel,
                         kill_reason: s.kill_reason.clone(),
                         cancel_at: s.cancel_at,
                         kill_sent: s.kill_sent,
+                        notice: Option.None,
+                        notice_taken: foreground,
                     }
                     out.push(fresh)
                 } else if s.info.id == id {
@@ -850,9 +857,9 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             st.slots = out
             let evs: Vec<writ.core.JobEvent> = st.events.clone()
             match result {
-                .Some(info) => {
-                    if is_terminal(info.status) {
-                        evs.push(writ.core.JobEvent.Settled { job: info.clone(), cause: "producer", awaited: false })
+                .Some(pair) => {
+                    if is_terminal(pair.0.status) {
+                        evs.push(writ.core.JobEvent.Settled { job: pair.0.clone(), cause: "producer", awaited: pair.1 })
                     }
                 }
                 .None => (),
@@ -861,7 +868,9 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             result
         })
         match settled {
-            .Some(info) => {
+            .Some(pair) => {
+                let info: writ.core.JobInfo = pair.0
+                let awaited_settled: bool = pair.1
                 let log_path: str = if info.spill_path.len() > 0u64 { info.spill_path.clone() } else { std.path.join(config.dir, "${info.id}.log") }
                 let cursor: u64 = std.sync.Shared.with_mutex(state, { st =>
                     let out: u64 = 0u64
@@ -878,7 +887,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                     out
                 })
                 writ.core.JobMetadataStore.save(record_of(info, pid, log_path, cursor))
-                record_job_event(info, "settled")
+                record_job_event(info, "settled", awaited_settled)
             }
             .None => (),
         }
