@@ -484,61 +484,50 @@ priv fn run_loop_inner(
             0u64
         }
         let budget: CompactionBudget = build_budget_for_view(config, view, actual_prompt, tail)
-        if !auto_compact_blocked {
-            // Pressure: try the cheap no-model tool-result pruner first; only run the LLM
-            // summary when pruning alone did not bring the context back under the threshold.
-            let now_view: CompactionView = build_compaction_view(cwd)
-            let now_tail: u64 = if actual_prompt is .Some(_) {
-                estimate_tail_tokens(now_view.entries, actual_cut_seq)
-            } else {
-                0u64
+        // Pressure: try the cheap no-model tool-result pruner first; only run the LLM summary
+        // when pruning alone does not bring the context back under the threshold. After a prune
+        // the cached provider prompt-usage snapshot no longer describes the request, so it is
+        // dropped and the fresh (smaller) projection estimate decides the next step.
+        let should = CompactionStrategy.should_compact(view, budget, CompactionTrigger.Auto)
+        let check_view = view.clone()
+        let check_budget = budget
+        if should {
+            let pruned: u64 = apply_tool_prune(view, budget, on_event)
+            if pruned > 0u64 {
+                actual_prompt = Option.None
+                actual_cut_seq = 0u64
+                check_view = build_compaction_view(cwd)
+                check_budget = build_budget_for_view(config, check_view, Option.None, 0u64)
             }
-            let now_budget: CompactionBudget = build_budget_for_view(config, now_view, actual_prompt, now_tail)
-            let skip = false
-            if CompactionStrategy.should_compact(now_view, now_budget, CompactionTrigger.Auto) {
-                let pruned: u64 = apply_tool_prune(now_view, now_budget, on_event)
-                if pruned > 0u64 {
-                    let next_view: CompactionView = build_compaction_view(cwd)
-                    let next_tail: u64 = if actual_prompt is .Some(_) {
-                        estimate_tail_tokens(next_view.entries, actual_cut_seq)
-                    } else {
-                        0u64
-                    }
-                    let next_budget: CompactionBudget = build_budget_for_view(config, next_view, actual_prompt, next_tail)
-                    if !CompactionStrategy.should_compact(next_view, next_budget, CompactionTrigger.Auto) {
-                        skip = true
-                    }
-                }
+        }
+        if !auto_compact_blocked && CompactionStrategy.should_compact(check_view, check_budget, CompactionTrigger.Auto) {
+            let compact_res: Result<CompactionReport, LoopError> = try {
+                Result.Ok(compact_loop_with(CompactionTrigger.Auto, check_view, check_budget, config.prefer_prefix_replay)?)
+            } catch {
+                LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
+                    message,
+                    cancelled: was_cancelled,
+                    kind,
+                    retryable,
+                }),
             }
-            if !skip {
-                let compact_res: Result<CompactionReport, LoopError> = try {
-                    Result.Ok(compact_loop_with(CompactionTrigger.Auto, view, budget, config.prefer_prefix_replay)?)
-                } catch {
-                    LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
-                        message,
-                        cancelled: was_cancelled,
-                        kind,
-                        retryable,
-                    }),
-                }
-                match compact_res {
-                    .Ok(rep) => {
-                        if rep.compacted && rep.after_tokens < rep.before_tokens {
-                            on_event(LoopEvent.Compacted {
-                                before_tokens: rep.before_tokens,
-                                after_tokens: rep.after_tokens,
-                                before_messages: rep.before_messages,
-                                after_messages: rep.after_messages,
-                            })
-                            on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
-                            actual_prompt = Option.None
-                            actual_cut_seq = 0u64
-                        }
-                    },
-                    .Err(_) => {
-                        auto_compact_blocked = true
-                    },
-                }
+            match compact_res {
+                .Ok(rep) => {
+                    if rep.compacted && rep.after_tokens < rep.before_tokens {
+                        on_event(LoopEvent.Compacted {
+                            before_tokens: rep.before_tokens,
+                            after_tokens: rep.after_tokens,
+                            before_messages: rep.before_messages,
+                            after_messages: rep.after_messages,
+                        })
+                        on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+                        actual_prompt = Option.None
+                        actual_cut_seq = 0u64
+                    }
+                },
+                .Err(_) => {
+                    auto_compact_blocked = true
+                },
             }
         }
         let specs: Vec<ToolSpec> = view.tools.clone()
@@ -596,6 +585,10 @@ priv fn run_loop_inner(
                         let pruned: u64 = apply_tool_prune(ov_view, ov_budget, on_event)
                         let ov_view2: CompactionView = if pruned > 0u64 { build_compaction_view(cwd) } else { build_compaction_view(cwd) }
                         let ov_budget2: CompactionBudget = build_budget_for_view(config, ov_view2, Option.None, 0u64)
+                        if pruned > 0u64 {
+                            actual_prompt = Option.None
+                            actual_cut_seq = 0u64
+                        }
                         if pruned > 0u64 && CompactionBudget.used_tokens(ov_budget2) < ov_budget2.threshold_tokens {
                             continue
                         }
@@ -751,36 +744,40 @@ priv fn run_loop_inner(
             0u64
         }
         let final_budget: CompactionBudget = build_budget_for_view(config, final_view, actual_prompt, final_tail)
+        let post_view = final_view.clone()
+        let post_budget = final_budget
         if CompactionStrategy.should_compact(final_view, final_budget, CompactionTrigger.Auto) {
-            let _pruned: u64 = apply_tool_prune(final_view, final_budget, on_event)
-        }
-        let final_view: CompactionView = build_compaction_view(cwd)
-        let final_tail: u64 = if actual_prompt is .Some(_) {
-            estimate_tail_tokens(final_view.entries, actual_cut_seq)
-        } else {
-            0u64
-        }
-        let final_budget: CompactionBudget = build_budget_for_view(config, final_view, actual_prompt, final_tail)
-        let post_res: Result<CompactionReport, LoopError> = try {
-            Result.Ok(compact_loop_with(CompactionTrigger.Auto, final_view, final_budget, config.prefer_prefix_replay)?)
-        } catch {
-            LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
-                message,
-                cancelled: was_cancelled,
-                kind,
-                retryable,
-            }),
-        }
-        if post_res is .Ok(rep) {
-            if rep.compacted && rep.after_tokens < rep.before_tokens {
-                on_event(LoopEvent.Compacted {
-                    before_tokens: rep.before_tokens,
-                    after_tokens: rep.after_tokens,
-                    before_messages: rep.before_messages,
-                    after_messages: rep.after_messages,
-                })
-                on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+            let pruned: u64 = apply_tool_prune(final_view, final_budget, on_event)
+            if pruned > 0u64 {
+                actual_prompt = Option.None
+                actual_cut_seq = 0u64
                 clear_prompt = true
+                post_view = build_compaction_view(cwd)
+                post_budget = build_budget_for_view(config, post_view, Option.None, 0u64)
+            }
+        }
+        if !auto_compact_blocked && CompactionStrategy.should_compact(post_view, post_budget, CompactionTrigger.Auto) {
+            let post_res: Result<CompactionReport, LoopError> = try {
+                Result.Ok(compact_loop_with(CompactionTrigger.Auto, post_view, post_budget, config.prefer_prefix_replay)?)
+            } catch {
+                LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
+                    message,
+                    cancelled: was_cancelled,
+                    kind,
+                    retryable,
+                }),
+            }
+            if post_res is .Ok(rep) {
+                if rep.compacted && rep.after_tokens < rep.before_tokens {
+                    on_event(LoopEvent.Compacted {
+                        before_tokens: rep.before_tokens,
+                        after_tokens: rep.after_tokens,
+                        before_messages: rep.before_messages,
+                        after_messages: rep.after_messages,
+                    })
+                    on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+                    clear_prompt = true
+                }
             }
         }
     }

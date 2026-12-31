@@ -1648,6 +1648,80 @@ test "auto compaction prunes old tool results before calling the summarizer" {
     }
 }
 
+/// Model that reports a large provider prompt-usage snapshot on a tool-call reply.
+layer HighUsageToolModel: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "done" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled" } }
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            return ModelReply {
+                tool_calls: [ToolCall { id: "call-usage", name: "echo", arguments: "x" }],
+                usage: .Some(TokenUsage { prompt_tokens: 9_000u64, completion_tokens: 10u64, total_tokens: 9_010u64 }),
+            }
+        }
+        on_event(ModelStreamEvent.Text { delta: "done" })
+        ModelReply { text: "done" }
+    }
+}
+
+test "pruning drops the stale provider usage snapshot so compaction can be skipped" {
+    provide {
+        NoJobs,
+        MemorySession,
+        BigEchoTools,
+        MinimalPrompt,
+        HighUsageToolModel,
+        PiCompactionStrategy,
+        FailingSummarizer,
+        DefaultLoop,
+        DefaultInbox,
+        AllowAllInput,
+        NoTurnStopping,
+        RecentToolPruner,
+        std.sys.Clock = std.sys.Clock.Live,
+    } {
+        // Two older tool results from an earlier turn.
+        for i in 0..2u64 {
+            SessionStore.append(Message { role: .Assistant, tool_calls: [ToolCall { id: "old-${i}", name: "echo", arguments: "x" }] })
+            SessionStore.append(Message { role: .Tool, name: "echo", tool_call_id: "old-${i}", content: big_echo_body() })
+        }
+        // threshold = window - reserve = 24_000 - 12_000 = 12_000.
+        AgentLoop.set_context_window(24_000u64)
+        AgentLoop.set_keep_recent_tokens(500u64)
+        let pruned_events: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "go",
+            "/work",
+            { ev => match ev {
+                .Pruned { pruned, .. } => pruned_events.push("${pruned}"),
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "done"
+        assert report.model_calls == 2u64
+        assert pruned_events.len() >= 1u64
+        // The second request saw a placeholder for the pruned older tool result.
+        let projected = SessionStore.messages()
+        let mut_pruned = 0u64
+        for m in projected {
+            if m.role is Role.Tool && m.content.starts_with("[pruned tool result ") { mut_pruned += 1u64 }
+        }
+        assert mut_pruned >= 1u64
+    }
+}
+
 test "overflow retry prunes tool results first and skips the summarizer when that suffices" {
     provide {
         NoJobs,
