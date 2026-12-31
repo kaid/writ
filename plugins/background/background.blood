@@ -645,7 +645,7 @@ priv fn cancel_step(s: JobSlot, now: u64) -> JobSlot needs { std.sys.Process } {
 
 /// One pump pass: pull producer log files and settle detached process jobs whose process is gone.
 /// Attached jobs belong to their producer's wait loop until it settles or detaches them.
-priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.SessionStore, writ.core.JobMetadataStore, writ.core.Inbox } {
+priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.JobMetadataStore } {
     let out: Vec<JobSlot> = []
     let events: Vec<writ.core.JobEvent> = st.events.clone()
     for s in st.slots {

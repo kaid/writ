@@ -1694,3 +1694,28 @@ test "overflow retry prunes tool results first and skips the summarizer when tha
         assert mut_pruned == 1u64
     }
 }
+
+test "projection collapses consecutive identical job notices without touching the log" {
+    let notices = [
+        message_event(2u64, Message { role: .User, content: "background job bash-1 finished", source: "job" }),
+        message_event(3u64, Message { role: .User, content: "background job bash-1 finished", source: "job" }),
+        message_event(4u64, Message { role: .User, content: "background job bash-1 finished", source: "job" }),
+    ]
+    let events: Vec<SessionEvent> = [
+        meta_event(0u64),
+        message_event(1u64, Message { role: .User, content: "real prompt" }),
+        notices[0u64].clone(),
+        notices[1u64].clone(),
+        notices[2u64].clone(),
+        message_event(5u64, Message { role: .User, content: "background job bash-2 finished", source: "job" }),
+        message_event(6u64, Message { role: .User, content: "background job bash-3 finished", source: "job" }),
+    ]
+    let projected = project_messages(events)
+    assert projected.len() == 4u64
+    assert projected[0u64].content == "real prompt"
+    assert projected[1u64].content == "background job bash-1 finished"
+    assert projected[2u64].content == "background job bash-2 finished"
+    assert projected[3u64].content == "background job bash-3 finished"
+    // The raw log still holds every original event.
+    assert raw_messages(events).len() == 6u64
+}

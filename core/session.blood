@@ -272,6 +272,7 @@ pub struct ProjectionOptions {
     pub apply_compaction: bool = true,
     pub apply_shadow: bool = true,
     pub apply_prune: bool = true,
+    pub dedup_notices: bool = true,
     /// If `.Some(seq)`, ignore events after that seq (time-travel/replay view).
     pub through_seq: Option<u64> = .None,
 }
@@ -395,7 +396,26 @@ pub fn project_log_with(events: Vec<SessionEvent>, options: ProjectionOptions) -
             raw.push(ProjectedMessage { seq: ev.seq, message: pruned_message(ev.seq, m, prune_list) })
         }
     }
-    repair_tool_pairs(raw)
+    let cleaned: Vec<ProjectedMessage> = if options.dedup_notices { dedup_job_notices(raw) } else { raw }
+    repair_tool_pairs(cleaned)
+}
+
+/// Collapses runs of identical consecutive injected job notices. This heals logs written while
+/// a settlement could be delivered more than once (the duplicate-notice incident) without
+/// rewriting the append-only log; distinct consecutive notices are preserved.
+priv fn dedup_job_notices(entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessage> {
+    let out: Vec<ProjectedMessage> = []
+    for e in entries {
+        let mut_skip = false
+        if !e.synthetic && e.message.role is .User && e.message.source == "job" && out.len() > 0u64 {
+            let last = out[out.len() - 1u64]
+            if last.message.role is .User && last.message.source == "job" && last.message.content == e.message.content {
+                mut_skip = true
+            }
+        }
+        if !mut_skip { out.push(e.clone()) }
+    }
+    out
 }
 
 /// Pure projection to the model-facing message list.
@@ -417,7 +437,7 @@ pub fn project_messages_with(events: Vec<SessionEvent>, options: ProjectionOptio
 
 /// Raw/debug view: all original message events, ignoring checkpoints and shadow markers.
 pub fn raw_messages(events: Vec<SessionEvent>) -> Vec<Message> {
-    project_messages_with(events, ProjectionOptions { apply_compaction: false, apply_shadow: false, apply_prune: false })
+    project_messages_with(events, ProjectionOptions { apply_compaction: false, apply_shadow: false, apply_prune: false, dedup_notices: false })
 }
 
 pub service SessionStore {
