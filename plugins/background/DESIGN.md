@@ -176,6 +176,13 @@ owner-scoped like every other call. `poll()` is the only delivery mechanism — 
 instead of a subscription bus; there are tens of jobs, not thousands, and the TUI poller already
 ticks at 80 ms.
 
+**Implemented split (the dsh registry ↔ `dsh-tool-jobs` line):** state pumps (`pump_state`,
+`settle`, `recover`) never write the session log or deliver a notice — they flip the slot terminal
+and queue the `Settled` event. The effects (one `job/settled` record + one completion notice per
+settlement, honouring `awaited`/already-read) are emitted only where `poll` drains that event, so
+observer reads (`list`, `get`, `read_at`) cannot re-deliver anything and a repeated pump cannot
+duplicate a settlement. See the README section "Where settlement effects are emitted".
+
 The registry implementation is `writ.background.LocalJobs(...)` in this plugin, composed next to
 the tools layer in `tui/main.blood` (and in the profile-driven compositions). `available()` is
 false whenever the plugin is not in the profile, which is what makes `bash` degrade instead of

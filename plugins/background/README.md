@@ -65,7 +65,8 @@ When a job settles the registry builds one model-facing notice (`background job 
 `job_output` and the consuming read is left intact; otherwise the notice spends the read
 (cursor advanced, result delivered), so output is never delivered twice. The notice is delivered
 once into the session inbox (`writ.core.Inbox`, `next-step` lane, `Message.source = "job"`)
-when the slot becomes terminal (pump, `settle`, `recover`); `LocalJobs` remembers the inbox id:
+when the settlement's `Settled` event is drained by `Jobs.poll(owner)` (or by `recover` for a
+recovered dead orphan); `LocalJobs` remembers the inbox id:
 
 - **while a turn is running**, the loop claims it at the next step boundary and appends it as a
   user-role message — nothing else appends to the log mid-step;
@@ -84,6 +85,27 @@ Settlement is also written to the append-only session log as a log-only `EVENT_J
 `SessionStore.append_event` — never by touching `.jsonl`. `writ.core.project_log` ignores
 non-message events, so compaction, rewind and replay are unaffected; `job_records(events)` reads
 them back for audit/resume.
+
+### Where settlement effects are emitted (single delivery point)
+
+States pump and events drain are separate, as in dsh (`JobRegistry` ↔ `dsh-tool-jobs`):
+
+- `settle`, the pump inside `pump_state` and `recover` only move the slot to its terminal state
+  and queue a `Settled` event. They write no session record and deliver no notice.
+- `poll(owner)` is the only place a settlement's effects are emitted: one `job/settled` record
+  and (unless `awaited`, already read, or already noticed) one completion notice per `Settled`
+  event it drains. The event is drained once, so re-delivery is impossible by construction — not
+  by a flag that a discarded state copy could revert.
+- Observer reads (`list`, `get`, `read_at`) never pump, settle, record or notice. `read_at` is a
+  pure projection at an absolute offset (`job_tails` in the TUI); `read` is the single consuming
+  read (it pumps and commits the slots, and its terminal read marks `notice_taken`, which the
+  drain honours).
+- This is the fix for the "same dead job re-settled hundreds of times" incident: `read_at` used
+  to pump without committing the pumped slots while the pump recorded settlements and delivered
+  notices, so every UI refresh re-settled one job (211 duplicate `job/settled` records and 211
+  pending notices in one session log). The regression tests are "read_at is a pure observer and
+  never re-settles or re-notices a dead job" and "settlement effects happen only when poll drains
+  the Settled event, never inside a pump".
 
 ## Derived metadata
 

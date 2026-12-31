@@ -662,7 +662,6 @@ priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.s
             let outcome: writ.core.JobOutcome = outcome_from_exit(drained)
             let next: JobSlot = settle_slot(drained, outcome, finished)
             events.push(writ.core.JobEvent.Settled { job: next.info.clone(), cause: settle_cause(next.info), awaited: false })
-            record_job_event(next.info, "settled", false)
             let log_path: str = if next.info.spill_path.len() > 0u64 {
                 next.info.spill_path.clone()
             } else {
@@ -672,10 +671,7 @@ priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.s
             out.push(next)
         }
     }
-    let noted: Vec<JobSlot> = []
-    let now: u64 = now_ms()
-    for s in out { noted.push(deliver_notice(s, now)) }
-    RegState { slots: noted, events }
+    RegState { slots: out, events }
 }
 
 priv fn release_state(move s: std.sync.Shared<std.sync.Mutex<RegState>>) {
@@ -937,7 +933,8 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                         notice_id: s.notice_id.clone(),
                         held: s.held.clone(),
                     }
-                    let fresh: JobSlot = deliver_notice(fresh, finished)
+                    // State transition only: the session-log record and the completion notice are
+                    // emitted once when `poll` drains the `Settled` event pushed below.
                     out.push(fresh)
                 } else if s.info.id == id {
                     // Already terminal: keep the slot (and its notice state) untouched; no new
@@ -980,7 +977,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                     out
                 })
                 writ.core.JobMetadataStore.save(record_of(info, pid, log_path, cursor))
-                record_job_event(info, "settled", awaited_settled)
+                let _ = awaited_settled
             }
             .None => (),
         }
@@ -1220,9 +1217,14 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
         })
     }
 
+    /// Drain the events for `owner`. This is the only place a settlement's effects are emitted:
+    /// the session-log `job/settled` record and the completion notice. State pumps (`pump_state`,
+    /// `settle`, `recover`) only move the slot to its terminal state and queue the `Settled`
+    /// event, so an observer read, a retried pump or a discarded state copy can never re-record
+    /// or re-notice the same settlement.
     fn poll(owner: str) -> Vec<writ.core.JobEvent> {
         if !config.enabled { return [] }
-        std.sync.Shared.with_mutex(state, { mut st =>
+        let drained: Vec<writ.core.JobEvent> = std.sync.Shared.with_mutex(state, { mut st =>
             let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
             st.slots = pumped.slots.clone()
             let pending: Vec<writ.core.JobEvent> = pumped.events.clone()
@@ -1235,6 +1237,34 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             st.events = rest
             out
         })
+        for ev in drained {
+            match ev {
+                .Settled { job, awaited, .. } => {
+                    let jid: str = job.id.clone()
+                    record_job_event(job.clone(), "settled", awaited)
+                    // `awaited` settlements were already handed to the model as a wait result;
+                    // everything else gets one completion notice (unless a consuming read or an
+                    // earlier notice already spent it).
+                    if !awaited {
+                        let now: u64 = now_ms()
+                        std.sync.Shared.with_mutex(state, { mut st =>
+                            let existing: Vec<JobSlot> = st.slots.clone()
+                            let out: Vec<JobSlot> = []
+                            for s in existing {
+                                if s.info.id == jid && is_terminal(s.info.status) && !s.notice_taken && s.notice_id.len() == 0u64 {
+                                    out.push(deliver_notice(s, now))
+                                } else {
+                                    out.push(s.clone())
+                                }
+                            }
+                            st.slots = out
+                        })
+                    }
+                },
+                _ => (),
+            }
+        }
+        drained
     }
 
     fn recover(owner: str) -> u64 {

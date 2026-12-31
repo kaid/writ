@@ -445,6 +445,7 @@ test "completion notice is delivered into the inbox inline once and spends the r
         }
         writ.core.Jobs.append(id, "hello\n", "stdout")
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let _ = writ.core.Jobs.poll("sess-1")
         let notices = pending_notices()
         assert notices.len() == 1u64
         assert notices[0u64].contains("background job bash-1 (bash: make) finished")
@@ -478,6 +479,7 @@ test "oversized output notice points at job_output and leaves the read intact" {
         }
         writ.core.Jobs.append(id, big, "stdout")
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let _ = writ.core.Jobs.poll("sess-1")
         let notices = pending_notices()
         assert notices.len() == 1u64
         assert notices[0u64].contains("Output exceeds the inline limit; collect it with job_output")
@@ -498,6 +500,7 @@ test "reading a terminal job through job_output suppresses its notice" {
         }
         writ.core.Jobs.append(id, "xyz\n", "stdout")
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let _ = writ.core.Jobs.poll("sess-1")
         assert pending_notices().len() == 1u64
         let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"bash-1\"}" })
         assert read.content.contains("xyz")
@@ -515,6 +518,7 @@ test "job lifecycle records go through SessionStore as non-message events" {
         assert writ.core.SessionStore.messages().len() == 0u64
         writ.core.Jobs.append(id, "out\n", "stdout")
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Failed, detail: "exit code: 2", exit_code: Option.Some(2i64) })
+        let _ = writ.core.Jobs.poll("sess-1")
         let records = writ.core.job_records(writ.core.SessionStore.events())
         assert records.len() == 2u64
         assert records[0u64].event == "registered"
@@ -535,6 +539,7 @@ test "job lifecycle records go through SessionStore as non-message events" {
         }
         let _ = writ.core.Jobs.kill(id2, "not needed")
         writ.core.Jobs.settle(id2, writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.None })
+        let _ = writ.core.Jobs.poll("sess-1")
         let after = writ.core.job_records(writ.core.SessionStore.events())
         assert after[after.len() - 1u64].cause == "kill"
         assert after[after.len() - 1u64].status == "killed"
@@ -563,6 +568,7 @@ test "the agent loop drains a pending completion notice into the conversation at
         }
         writ.core.Jobs.append(id, "built\n", "stdout")
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        let _ = writ.core.Jobs.poll("sess-1")
         let report = writ.core.AgentLoop.run_turn("hello", "/tmp")?
         assert report.steps >= 1u64
         let msgs = writ.core.SessionStore.messages()
@@ -777,5 +783,56 @@ test "read_at is a pure observer and never re-settles or re-notices a dead job" 
         let final_records = writ.core.job_records(writ.core.SessionStore.events())
         assert final_records.len() == 2u64
         assert writ.core.Inbox.state().next_step.len() == 1u64
+    }
+}
+
+test "settlement effects happen only when poll drains the Settled event, never inside a pump" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+        // Producer settlement flips the slot terminal at once, but neither the session-log
+        // record nor the completion notice exists until the owner's poll drains the event.
+        let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
+            .Some(v) => v,
+            .None => "",
+        }
+        writ.core.Jobs.append(id, "hello\n", "stdout")
+        writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        assert writ.core.job_records(writ.core.SessionStore.events()).len() == 1u64
+        assert pending_notices().len() == 0u64
+        let drained = writ.core.Jobs.poll("sess-1")
+        // the register event plus the one Settled event
+        assert drained.len() == 2u64
+        assert pending_notices().len() == 1u64
+        assert pending_notices()[0u64].contains("bash-1")
+        let recs = writ.core.job_records(writ.core.SessionStore.events())
+        assert recs.len() == 2u64 && recs[1u64].event == "settled"
+        // Repeated polls and observer reads are inert: one record, one notice.
+        for _i in 0..5u64 {
+            let _ = writ.core.Jobs.poll("sess-1")
+            let _ = writ.core.Jobs.read_at(id, 0u64)
+        }
+        assert writ.core.job_records(writ.core.SessionStore.events()).len() == 2u64
+        assert pending_notices().len() == 1u64
+
+        // Pump settlement (dead process, exit sidecar present): the pump only queues the event;
+        // observer reads neither settle nor notice; one poll records and notices it once.
+        std.sys.Fs.make_dir_all("/tmp/writ-bg-test")?
+        let id2: str = match writ.core.Jobs.register("bash", "dead", "sess-1", false, "durable", "/tmp/writ-bg-test/dead2.log") {
+            .Some(v) => v,
+            .None => "",
+        }
+        std.sys.Fs.write("/tmp/writ-bg-test/dead2.log", std.bytes.of_str("out2\n"))?
+        std.sys.Fs.write("/tmp/writ-bg-test/dead2.log.exit", std.bytes.of_str("0"))?
+        writ.core.Jobs.set_pid(id2, 99_999_999u64)
+        for _i in 0..3u64 { let _ = writ.core.Jobs.read_at(id2, 0u64) }
+        assert writ.core.job_records(writ.core.SessionStore.events()).len() == 3u64
+        assert pending_notices().len() == 1u64
+        let _ = writ.core.Jobs.poll("sess-1")
+        let notices = pending_notices()
+        assert notices.len() == 2u64
+        assert notices[1u64].contains("bash-2")
+        assert writ.core.job_records(writ.core.SessionStore.events()).len() == 4u64
+        for _i in 0..3u64 { let _ = writ.core.Jobs.poll("sess-1") }
+        assert pending_notices().len() == 2u64
+        assert writ.core.job_records(writ.core.SessionStore.events()).len() == 4u64
     }
 }
