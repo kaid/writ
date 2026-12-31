@@ -145,7 +145,12 @@ writ run --prompt "..." --cwd ./worktree --json   # one headless turn: ndjson ev
 writ describe                                     # capability card (JSON): models, tools, capabilities, host
 writ record <session-id>                          # rebuild the run record from a session log
 writ serve --stdio                                # newline-delimited JSON control plane (submit/steer/cancel/approve/inbox)
+writ skill show | setup                           # the skill that teaches other agents to drive writ
 ```
+
+When writ runs inside a host terminal (a Rex block via `REX_BLOCK`/`REX_SERVER`, a Herdr pane via
+`HERDR_ENV=1`) the prompt carries one line naming that host and the CLI that reaches peers
+(`tui/host.blood`: `HostPromptFrom`); `writ describe` reports the detected host too.
 
 `writ run` exit codes: 0 ok, 2 approval denied, 3 model failure, 4 cancelled, 5 step limit,
 6 usage, 7 internal. Nothing in writ schedules, leases or verifies work — that belongs to the

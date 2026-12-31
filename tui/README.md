@@ -371,3 +371,30 @@ notification. When the owner is idle and a job-origin notice is pending, the pum
 a queued prompt (`source: "job"`) and wakes the loop, so a finished background job gets its
 wakeup turn without the client asking (the `writ run` rule, unbounded wakes). Background jobs
 need `writ.background` in the profile (and a job-capable `bash` tool).
+
+
+## Host adapters and the skill
+
+`tui/host.blood` keeps writ a good tenant of the terminal hosts that carry several agents
+(Rex, Herdr):
+
+- `host_context_of(rex_block, rex_server, rex_client, herdr_env, herdr_pane)` (pure, tested) and
+  `host_context()` detect a host from the environment values it sets in every terminal
+  (`REX_BLOCK`/`REX_SERVER`/`REX_CLIENT`, `HERDR_ENV=1` + `HERDR_PANE_ID`). Rex wins if both are
+  present.
+- The frontends compose `HostPromptFrom(host_line)` instead of `writ.core.MinimalPrompt`: the
+  minimal prompt plus one line naming the host, its block/pane and the CLI that reaches peers
+  (`rex ls|split|block call|block stream`, `herdr agent list|prompt|wait|pane split`). The line is
+  read once at startup because `std.sys.Env` is not shareable and the prompt is built on the
+  loop's worker task. With no host in the environment the prompt is byte-identical to
+  `MinimalPrompt` (core stays Env-free; `writ.core.minimal_prompt_text(input)` is the shared
+  pure body). `writ describe`'s `host{rex, rexBlock, rexServer, herdr}` reports the same
+  detection.
+- `writ skill show` prints the skill (markdown with YAML frontmatter) that teaches another agent
+  to drive writ: `writ run --json` flags/events/exit codes, the `writ serve --stdio` method
+  table, `writ describe` and `writ record`. `writ skill setup` installs it where the agents on
+  this machine read skills — `~/.claude/skills/writ/SKILL.md` (or `$CLAUDE_CONFIG_DIR`) when
+  `~/.claude` exists, and `~/.agents/skills/writ/SKILL.md` (Codex, OpenCode, Pi, Antigravity CLI)
+  when `~/.agents` or `~/.codex` exists — reporting `created` / `updated` / `unchanged` per
+  target (`skill_targets` is pure and tested). No settings file is edited and no hook is
+  installed: writ's own prompt already carries the host line.

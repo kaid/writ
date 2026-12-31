@@ -4110,6 +4110,8 @@ pub struct Startup {
     pub describe: bool = false,
     /// `writ serve`: run the stdio JSON control plane after composition.
     pub serve: bool = false,
+    /// Host line for the prompt layer (`HostPromptFrom`), read once from the environment.
+    pub host_line: Option<str> = .None,
 }
 
 /// Active profile JSON path: `--profile <path>`, `WRIT_PROFILE`, a local `writ.profile.json`,
@@ -4963,6 +4965,9 @@ pub fn main() -> u8 {
         if cli == "record" {
             return cli_record(cli_args.clone())
         }
+        if cli == "skill" {
+            return cli_skill(cli_args.clone())
+        }
         let describe: bool = cli == "describe"
         let serve: bool = cli == "serve"
         if serve {
@@ -4981,7 +4986,7 @@ pub fn main() -> u8 {
             }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  resume the latest or named session\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  resume the latest or named session\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true
@@ -5017,6 +5022,7 @@ pub fn main() -> u8 {
         } else {
             Option.None
         }
+        let host_line: Option<str> = host_context()
         let cfg = writ.opencode.load_config()
         let vercel_cfg = writ.vercel.load_config()
         let cwd: str = match run_opts {
@@ -5048,7 +5054,7 @@ pub fn main() -> u8 {
         } else {
             Option.None
         }
-        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve }
+        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve, host_line }
     }
     let profile = startup.profile
     let cwd = startup.cwd
@@ -5075,6 +5081,7 @@ pub fn main() -> u8 {
     let enable_codemode: bool = profile.has_plugin("writ.codemode")
     let codemode_allow: str = startup.codemode_allow.clone()
     let attachments_root: str = startup.attachments_root.clone()
+    let host_line: Option<str> = startup.host_line.clone()
 
     if (want_opencode || want_vercel) && use_builtin {
         let routes = build_provider_routes(want_opencode, want_vercel, startup.config, startup.vercel_config)
@@ -5102,7 +5109,7 @@ pub fn main() -> u8 {
             writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
             writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
             writ.session.FileSession(session_cfg),
-            writ.core.MinimalPrompt,
+            HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
             writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
@@ -5140,7 +5147,7 @@ pub fn main() -> u8 {
             writ.core.NoJobs,
             writ.core.NoJobRunner,
             writ.session.FileSession(session_cfg),
-            writ.core.MinimalPrompt,
+            HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
             writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
@@ -5179,7 +5186,7 @@ pub fn main() -> u8 {
             writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
             writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
             writ.session.FileSession(session_cfg),
-            writ.core.MinimalPrompt,
+            HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
             writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
@@ -5212,7 +5219,7 @@ pub fn main() -> u8 {
             writ.core.NoJobs,
             writ.core.NoJobRunner,
             writ.session.FileSession(session_cfg),
-            writ.core.MinimalPrompt,
+            HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
             writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,

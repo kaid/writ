@@ -1,0 +1,77 @@
+/// Tests for the host adapters (`tui/host.blood`): the host line in the prompt and the skill
+/// that teaches other agents to drive writ.
+namespace writ.tui
+
+test "host_context_of names Rex and Herdr and stays silent otherwise" {
+    assert host_context_of("", "", "", "", "") is .None
+    match host_context_of("block:abc", "unix:///tmp/rex.sock", "", "", "") {
+        .Some(line) => {
+            assert line.contains("Rex")
+            assert line.contains("block:abc")
+            assert line.contains("unix:///tmp/rex.sock")
+            assert line.contains("rex block call")
+        },
+        .None => assert false,
+    }
+    match host_context_of("", "", "", "1", "pane-7") {
+        .Some(line) => {
+            assert line.contains("Herdr")
+            assert line.contains("pane-7")
+            assert line.contains("herdr agent")
+        },
+        .None => assert false,
+    }
+    // A server-only Rex environment (no block) still names Rex.
+    match host_context_of("", "unix:///x", "", "", "") {
+        .Some(line) => assert line.contains("Rex"),
+        .None => assert false,
+    }
+    // Rex wins over Herdr when both are present (writ inside a Rex terminal inside Herdr).
+    match host_context_of("block:1", "", "", "1", "p") {
+        .Some(line) => assert line.contains("Rex"),
+        .None => assert false,
+    }
+    // An unrelated HERDR_ENV value is not a host.
+    assert host_context_of("", "", "", "0", "") is .None
+}
+
+test "HostPromptFrom appends the host line to the minimal prompt" {
+    let input = writ.core.PromptInput { cwd: "/work", tools: [] }
+    let plain: str = writ.core.minimal_prompt_text(input.clone())
+    provide { HostPromptFrom(Option.Some("Host: you are inside a test terminal.")) } {
+        assert writ.core.Prompt.build(input.clone()) == "${plain}\n\nHost: you are inside a test terminal."
+    }
+    provide { HostPromptFrom(Option.None) } {
+        assert writ.core.Prompt.build(input.clone()) == plain
+    }
+}
+
+test "skill_targets offers only the agent skill directories that exist" {
+    let none = skill_targets("/home/x/.claude", "/home/x/.agents", false, false)
+    assert none.len() == 0u64
+    let one = skill_targets("/home/x/.claude", "/home/x/.agents", true, false)
+    assert one.len() == 1u64
+    assert one[0u64].agent == "Claude Code"
+    assert one[0u64].path == "/home/x/.claude/skills/writ/SKILL.md"
+    let both = skill_targets("/home/x/.claude", "/home/x/.agents", true, true)
+    assert both.len() == 2u64
+    assert both[0u64].path == "/home/x/.claude/skills/writ/SKILL.md"
+    assert both[1u64].path == "/home/x/.agents/skills/writ/SKILL.md"
+}
+
+test "the writ skill documents the machine surface" {
+    let text: str = skill_text()
+    assert text.starts_with("---\nname: writ\n")
+    assert text.contains("writ run")
+    assert text.contains("--prompt-file")
+    assert text.contains("--approval-policy")
+    assert text.contains("Exit codes: 0 ok")
+    assert text.contains("writ serve --stdio")
+    assert text.contains("task.submit")
+    assert text.contains("task.steer")
+    assert text.contains("approval.respond")
+    assert text.contains("inbox.clear")
+    assert text.contains("writ describe")
+    assert text.contains("writ record")
+    assert text.contains("exitReason")
+}

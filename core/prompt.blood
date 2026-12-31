@@ -14,6 +14,14 @@ pub service Prompt {
 
 pub layer MinimalPrompt: Prompt {
     fn build(input: PromptInput) -> str {
+        minimal_prompt_text(input)
+    }
+}
+
+/// The pure text of `MinimalPrompt`, shared by host-aware prompt layers that prepend their own
+/// context (e.g. `writ.tui.HostPrompt` adds the host line for Rex/Herdr) without copying it.
+pub fn minimal_prompt_text(input: PromptInput) -> str {
+    {
         let parts: Vec<str> = []
         parts.push("You are writ, an autonomous coding agent working in a terminal. No one will answer questions: work until the task is fully done, verify the result, then reply with a short summary. If the user asks a question or for an opinion/plan, answer directly instead of running broad experiments.")
         if input.tools.len() == 0u64 {
