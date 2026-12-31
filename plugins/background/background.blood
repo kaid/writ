@@ -1131,12 +1131,13 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
         })
     }
 
+    /// Pure observer read: never pumps, settles, delivers notices or writes the log. Pumping
+    /// inside this read used to discard the pumped slots while still recording settlements and
+    /// inbox notices, so every UI `job_tails` pass re-settled the same dead job hundreds of times.
     fn read_at(id: str, from: u64) -> writ.core.JobRead {
         if !config.enabled { return writ.core.JobRead {} }
-        std.sync.Shared.with_mutex(state, { mut st =>
-            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
-            st.events = pumped.events.clone()
-            match slot_of(pumped, id) {
+        std.sync.Shared.with_mutex(state, { st =>
+            match slot_of(st, id) {
                 .Some(s) => {
                     let (chunks, lossy) = collect_chunks(s, from)
                     writ.core.JobRead {

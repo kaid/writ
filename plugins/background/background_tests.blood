@@ -737,3 +737,45 @@ test "foreground bash settles awaited and emits no duplicate completion notice" 
         assert notices[0u64].contains("bg-out")
     }
 }
+
+test "read_at is a pure observer and never re-settles or re-notices a dead job" {
+    provide {
+        writ.core.MemorySession,
+        std.sys.MemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock = std.sys.Clock.Live,
+        writ.core.NoJobMetadata,
+        writ.core.DefaultInbox,
+        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }),
+    } {
+        let id: str = match writ.core.Jobs.register("bash", "dead", "sess-1", false, "durable", "/tmp/writ-bg-test/dead.log") {
+            .Some(v) => v,
+            .None => "",
+        }
+        std.sys.Fs.make_dir_all("/tmp/writ-bg-test")?
+        std.sys.Fs.write("/tmp/writ-bg-test/dead.log", std.bytes.of_str("out\n"))?
+        std.sys.Fs.write("/tmp/writ-bg-test/dead.log.exit", std.bytes.of_str("0"))?
+        writ.core.Jobs.set_pid(id, 99_999_999u64)
+        // Observer reads must not settle the job or emit anything.
+        for _i in 0..5u64 {
+            let _ = writ.core.Jobs.read_at(id, 0u64)
+        }
+        let before = writ.core.job_records(writ.core.SessionStore.events())
+        assert before.len() == 1u64
+        assert writ.core.Inbox.state().next_step.len() == 0u64
+        // The pump settles exactly once and delivers one notice.
+        let _ = writ.core.Jobs.poll("sess-1")
+        let after = writ.core.job_records(writ.core.SessionStore.events())
+        assert after.len() == 2u64
+        assert after[1u64].event == "settled"
+        assert writ.core.Inbox.state().next_step.len() == 1u64
+        // Repeated polls and observer reads stay idempotent (the old bug re-settled every pass).
+        for _i in 0..5u64 {
+            let _ = writ.core.Jobs.poll("sess-1")
+            let _ = writ.core.Jobs.read_at(id, 0u64)
+        }
+        let final_records = writ.core.job_records(writ.core.SessionStore.events())
+        assert final_records.len() == 2u64
+        assert writ.core.Inbox.state().next_step.len() == 1u64
+    }
+}
