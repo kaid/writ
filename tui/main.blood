@@ -4104,9 +4104,23 @@ pub struct Startup {
     pub codemode_allow: str = "",
     pub attachments_root: str = "",
     pub store_path: str = "",
+    /// Present when the process was started as `writ run ...` (headless one-shot frontend).
+    pub run: Option<RunOptions> = .None,
+    /// `writ describe`: print the capability card after composition and exit.
+    pub describe: bool = false,
+    /// `writ serve`: run the stdio JSON control plane after composition.
+    pub serve: bool = false,
 }
 
-fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
+/// Active profile JSON path: `--profile <path>`, `WRIT_PROFILE`, a local `writ.profile.json`,
+/// or `$HOME/.writ/profile.json` (the first that is named wins).
+fn profile_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--profile" && i + 1u64 < args.len() { return args[i + 1u64].clone() }
+        i += 1u64
+    }
     let home: str = std.sys.Env.var("HOME") ?? "."
     let local: str = "writ.profile.json"
     let local_exists: bool = try {
@@ -4115,7 +4129,11 @@ fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
         std.sys.IoError { .. } => false,
     }
     let default_path: str = if local_exists { local.clone() } else { std.path.join(home, ".writ/profile.json") }
-    let path: str = std.sys.Env.var("WRIT_PROFILE") ?? default_path
+    std.sys.Env.var("WRIT_PROFILE") ?? default_path
+}
+
+fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
+    let path: str = profile_path()
     let text: str = try {
         std.sys.Fs.read_text(path)?
     } catch {
@@ -4942,8 +4960,28 @@ pub fn main() -> u8 {
             }
             return if ok { 0 } else { 1 }
         }
+        if cli == "record" {
+            return cli_record(cli_args.clone())
+        }
+        let describe: bool = cli == "describe"
+        let serve: bool = cli == "serve"
+        if serve {
+            let wants_help: bool = false
+            for a in cli_args {
+                if a == "--help" || a == "-h" { wants_help = true }
+            }
+            if wants_help {
+                let ok: bool = try {
+                    std.sys.Stdio.write_out(serve_help())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                return if ok { 0 } else { 1 }
+            }
+        }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  resume the latest or named session\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true
@@ -4952,9 +4990,39 @@ pub fn main() -> u8 {
             }
             return if ok { 0 } else { 1 }
         }
+        let run_opts: Option<RunOptions> = if cli == "run" {
+            let parsed: Option<RunOptions> = try {
+                Option.Some(parse_run_args(cli_args.clone())?)
+            } catch {
+                RunArgError { message } => {
+                    std.sys.Stdio.eprintln("writ: ${message}")
+                    return 6
+                },
+            }
+            match parsed {
+                .Some(o) => {
+                    if o.help {
+                        let ok: bool = try {
+                            std.sys.Stdio.write_out(run_help())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        return if ok { 0 } else { 1 }
+                    }
+                    Option.Some(o)
+                },
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        }
         let cfg = writ.opencode.load_config()
         let vercel_cfg = writ.vercel.load_config()
-        let cwd: str = std.sys.Env.var("PWD") ?? "."
+        let cwd: str = match run_opts {
+            .Some(o) if o.cwd.len() > 0u64 => o.cwd.clone(),
+            _ => std.sys.Env.var("PWD") ?? ".",
+        }
         let session = writ.session.resolve_session()
         let profile = load_profile()
         let home: str = std.sys.Env.var("HOME") ?? "."
@@ -4980,7 +5048,7 @@ pub fn main() -> u8 {
         } else {
             Option.None
         }
-        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path() }
+        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve }
     }
     let profile = startup.profile
     let cwd = startup.cwd
@@ -4997,7 +5065,7 @@ pub fn main() -> u8 {
     }
     let use_builtin: bool = profile.tools != "none"
     let session_path: str = if profile.session == "memory" { "" } else { startup.session.path.clone() }
-    let session_cfg = writ.session.SessionConfig { path: session_path, id: startup.session.id.clone(), dir: startup.session.dir.clone() }
+    let session_cfg = writ.session.SessionConfig { path: session_path.clone(), id: startup.session.id.clone(), dir: startup.session.dir.clone() }
     let store_path: str = startup.store_path.clone()
     let jobs_dir: str = startup.jobs_dir.clone()
     let mcp_path: str = startup.mcp_path.clone()
@@ -5041,7 +5109,16 @@ pub fn main() -> u8 {
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
-            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+            if startup.describe {
+                cli_describe(profile)
+            } else if startup.serve {
+                serve_stdio(profile, session_path.clone())
+            } else {
+                match startup.run {
+                    .Some(opts) => run_headless(opts, profile, session_path.clone()),
+                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
+                }
+            }
         }
     } else if want_opencode || want_vercel {
         let routes = build_provider_routes(want_opencode, want_vercel, startup.config, startup.vercel_config)
@@ -5070,7 +5147,16 @@ pub fn main() -> u8 {
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
-            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+            if startup.describe {
+                cli_describe(profile)
+            } else if startup.serve {
+                serve_stdio(profile, session_path.clone())
+            } else {
+                match startup.run {
+                    .Some(opts) => run_headless(opts, profile, session_path.clone()),
+                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
+                }
+            }
         }
     } else if use_builtin {
         provide {
@@ -5100,7 +5186,16 @@ pub fn main() -> u8 {
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
-            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+            if startup.describe {
+                cli_describe(profile)
+            } else if startup.serve {
+                serve_stdio(profile, session_path.clone())
+            } else {
+                match startup.run {
+                    .Some(opts) => run_headless(opts, profile, session_path.clone()),
+                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
+                }
+            }
         }
     } else {
         provide {
@@ -5124,7 +5219,16 @@ pub fn main() -> u8 {
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
-            run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
+            if startup.describe {
+                cli_describe(profile)
+            } else if startup.serve {
+                serve_stdio(profile, session_path.clone())
+            } else {
+                match startup.run {
+                    .Some(opts) => run_headless(opts, profile, session_path.clone()),
+                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
+                }
+            }
         }
     }
 }

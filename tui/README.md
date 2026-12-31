@@ -238,3 +238,126 @@ prompt row, and a key-hint footer. UI text is localized (English default, Chines
 `WRIT_LANG=zh` or profile `"lang": "zh"`): placeholders, statuses, panels, slash-command labels
 and help, buttons, undo confirmation, failure notes, compact/reconnect notices, and tool/thinking
 hints all switch together; reasoning content and model/tool output stay verbatim.
+
+## Headless frontends (the machine surface)
+
+Besides the interactive TUI the same binary is a headless agent a middleware/orchestrator can
+drive. Nothing here schedules, leases or verifies work: one prompt in, an event stream and a
+record out. The sources are `tui/run.blood` (`run`, `describe`, `record`) and `tui/serve.blood`
+(`serve`); tests live in `tui/run_tests.blood` and `tui/serve_tests.blood`.
+
+### `writ run` — one headless turn
+
+```sh
+writ run --prompt "fix the failing test" --cwd ./worktree --json --tag task=42 --tag attempt=1
+writ run --prompt-file brief.md --append-prompt acceptance.md --session task-42 --events run.ndjson
+```
+
+Flags (all optional except a prompt source; `writ run --help` prints the same list):
+`--prompt <text>` / `--prompt-file <path>` / `--prompt -` (stdin), `--append-prompt <path>`
+(text appended to the prompt — brief / acceptance / budget), `--cwd <dir>`, `--profile <path>`,
+`--model <spec>`, `--effort <name>`, `--approval off|dangerous|all`,
+`--approval-policy deny|allow`, `--max-steps <n>`, `--max-wakes <n>`, `--tag key=value`
+(repeatable, opaque to writ), `--session <id>`, `-r/--resume [id]`, `--json`, `--events <path>`,
+`-h/--help`.
+
+The prompt is delivered into the durable inbox (`next-turn`) and the run drives the same
+`AgentLoop.run_next` the TUI drives: it drains every queued prompt, waits for background jobs to
+settle, and promotes a job completion notice into a wakeup turn (subject to `--max-wakes`,
+0 = unlimited). `--json` prints one JSON object per line on stdout, each with `"schema":1` and a
+`"type"`:
+
+| `type` | Shape (camelCase) |
+|---|---|
+| `started` | `session`, `sessionPath`, `provider`, `model`, `effort`, `profile`, `cwd`, `approval`, `approvalPolicy`, `tags` |
+| `user_message` | `text`, `source` (empty = human, `steer`, `job`, …), `msgIndex` |
+| `text_delta` / `reasoning_delta` | `delta` |
+| `assistant_end` | `text` (one model reply finished) |
+| `model_usage` | `promptTokens`, `completionTokens`, `totalTokens`, `cachedTokens`, `reasoningTokens` |
+| `tool_start` | `id`, `name`, `arguments` |
+| `tool_end` | `id`, `name`, `content`, `isError` |
+| `approval_request` | `id`, `name`, `arguments`, `decision` (`allow`/`deny`) — the headless policy's answer |
+| `retrying` | `attempt`, `maxRetries`, `delayMs`, `message` |
+| `compacted` / `pruned` | `beforeTokens`, `afterTokens`, (`beforeMessages`, `afterMessages`) / `pruned` |
+| `job` | `jobEvent` (`registered`/`progress`/`stopping`/`detached`/`settled`/`removed`), `job` (the run-record job row) |
+| `error` | `message` (`exitReason` of a failed run; the `done` record repeats it) |
+| `done` | `exit`, `record` (the run record envelope below) — always last |
+
+`--approval-policy` is what a headless run does when a tool call needs approval (there is no
+human attached): `deny` (default) answers `deny` — the loop returns `tool call denied by user`
+to the model and the run exits `2` — and `allow` answers `allow`. The gate itself is the profile
+policy: `off` asks nothing, `dangerous` asks for risky bash, `all` asks for bash/edit/write.
+
+Exit codes (stable contract):
+
+| code | meaning |
+|---|---|
+| 0 | ok |
+| 2 | at least one tool call was denied by the approval policy (`exitReason: approval_denied`) |
+| 3 | the model call failed after the loop's retry budget (`model_error*`) |
+| 4 | the turn was cancelled |
+| 5 | the per-turn step cap was reached (`max_steps`) |
+| 6 | usage: unknown flag, missing/empty prompt, unknown model/effort |
+| 7 | internal |
+
+Without `--json` the run streams the assistant text to stdout (nothing else); errors go to
+stderr with the same exit codes. `--events <path>` writes the ndjson stream (the same lines the
+`--json` run printed) to a file when the run ends.
+
+### The run record
+
+`writ run`'s `done` event and `writ record` share one envelope (`RunRecord`, `"schema":1`):
+`session`, `sessionPath`, `tags[]`, `provider`, `model`, `effort`, `profile`, `cwd`, `approval`,
+`exit`, `exitReason`, `result` (the final assistant text), `usage{promptTokens, completionTokens,
+totalTokens, cachedTokens, reasoningTokens, contextTokens, messages, steps, toolCalls,
+modelCalls}`, `jobs[]{id, kind, label, status, detail, exitCode, startedAt, finishedAt,
+durability, spillPath}`, `files{read[], modified[]}` (the compaction file-op projection of the
+session: modified wins over read-only), `approvals{asked, denied, policy}`, `durationMs`.
+
+### `writ record <session-id|path> [--json]`
+
+Rebuilds the same envelope from a stored session log: `result` (last assistant text), `usage`
+(counts/estimates: steps = assistant messages, toolCalls = their tool calls), `files` (checkpoint
+chain + projected tool calls), `jobs` (from the log's `EVENT_JOB` records: `registered` opens a
+row, `settled` closes it with status/detail/exitCode/finishedAt). Facts only a live run knows
+(provider token usage, exit code, tags, profile, cwd) keep their defaults and `exitReason` reads
+`from_log`. Exits 6 when the session file does not exist.
+
+### `writ describe [--json]`
+
+Prints the capability card (always JSON): `name`, `version`, `profile`, `approval{default, modes,
+policy}`, `capabilities{headless, describe, record, steer, inbox, jobs, resume, approval, serve,
+worktree:"cwd-only", acp}`, `current{provider, model, effort, label, contextWindow,
+inputModalities}`, `models[]` (cached provider choices), `tools[]{name, summary}`, `host{rex,
+rexBlock?, rexServer?, herdr}` (detected from `REX_BLOCK`/`REX_SERVER`/`HERDR_ENV=1`) and
+`paths{sessionDir, jobsDir}`. `serve`/`acp` are false until those surfaces land.
+
+### `writ serve --stdio` — the long-lived control plane
+
+Newline-delimited JSON on stdin/stdout. Requests are `{"id":N,"method":"...","params":{...}}`;
+responses are `{"id":N,"ok":true,"result":{...}}` or `{"id":N,"ok":false,"error":{"code":...,
+"message":...}}`; everything the loop emits is a notification line with `"type"` — the same
+shapes as `writ run --json` (`started` is not repeated; `turn_done{text}`, `turn_failed{message}`,
+`turn_cancelled{message}`, `approval_request{id,name,arguments}` and
+`approval_decision{id,decision}` bracket the turn events).
+
+| method | params | result |
+|---|---|---|
+| `ping` | — | `{pong:true}` |
+| `describe` | — | the capability card |
+| `session` | — | `{session, sessionPath, messages, tokens, busy}` |
+| `record` | — | the run record envelope built from the live log |
+| `task.submit` | `{prompt}` | `{queued:true, session, pending}` — queues a next-turn prompt and wakes the loop |
+| `task.steer` | `{text}` | `{steered, queued}` — mid-turn `next-step` (`source: steer`) when a turn runs, otherwise queued as the next prompt |
+| `task.cancel` | — | `{}` — cancels the running turn (the loop rolls the claim back, so the prompt is pending again; `inbox.remove`/`inbox.clear` drop it) |
+| `approval.respond` | `{id, decision: allow\|deny}` | `{accepted}` — answers the pending `approval_request` |
+| `inbox.state` | — | `{nextStep[], nextTurn[]}` rows `{id, target, text, source}` |
+| `inbox.remove` | `{id}` | `{removed}` |
+| `inbox.clear` | — | `{n}` — returned to the sender, not run |
+| `shutdown` | — | `{}` then EOF-like exit: cancel, join the worker, drain the writer |
+
+One turn runs per queued prompt; a failed or cancelled turn ends the drain (the rolled-back
+prompt stays pending, the client decides what to do with it). Approval-gated tools block the
+turn until `approval.respond` arrives (or the turn is cancelled); the profile's `approval` is
+the gate, same as `run`'s `--approval`. EOF on stdin is a shutdown. `writ serve --help` prints
+the method list.

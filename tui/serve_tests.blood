@@ -1,0 +1,160 @@
+/// Tests for `writ serve --stdio` request handling (tui/serve.blood), driven through
+/// `handle_request` with an in-memory composition (no stdin/stdout involved).
+namespace writ.tui
+
+priv fn next_line_of(ch: std.sync.Channel<str>) -> str {
+    let got: Option<str> = try {
+        Option.Some(ch.try_recv()?)
+    } catch {
+        _ => Option.None,
+    }
+    match got {
+        .Some(line) => line,
+        .None => "".clone(),
+    }
+}
+
+test "writ serve answers requests, queues tasks, steers, edits the inbox and stops on shutdown" {
+    provide {
+        std.sys.Host,
+        writ.core.NoMetadataStore,
+        writ.session.FileSession(writ.session.SessionConfig { path: "", id: "srv-test", dir: "" }),
+        writ.core.NoJobs,
+        writ.core.NoJobRunner,
+        writ.core.NoTools,
+        writ.core.MinimalPrompt,
+        writ.core.EchoModel,
+        writ.core.PiCompactionStrategy,
+        writ.core.PiSummarizer,
+        writ.core.DefaultLoop,
+        writ.core.DefaultInbox,
+        writ.core.AllowAllInput,
+        writ.core.NoTurnStopping,
+        writ.core.RecentToolPruner,
+        writ.core.DefaultSessionHistory,
+    } {
+        let out_ch = std.sync.Channel.unbounded<str>()
+        let out = out_ch.sink()
+        let worker_ch = std.sync.Channel.unbounded<WorkerMsg>()
+        let worker = worker_ch.sink()
+        let decisions_ch = std.sync.Channel.unbounded<bool>()
+        let decisions = decisions_ch.sink()
+        let cancel: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let busy: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let profile = writ.core.default_profile()
+
+        // ping
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":1,"method":"ping"}"#)
+        let reply: str = next_line_of(out_ch)
+        assert reply.contains("\"id\":1")
+        assert reply.contains("\"ok\":true")
+        assert reply.contains("\"pong\":true")
+
+        // session
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "/tmp/s.jsonl", r#"{"id":2,"method":"session"}"#)
+        let sreply: str = next_line_of(out_ch)
+        assert sreply.contains("\"session\":\"srv-test\"")
+        assert sreply.contains("\"sessionPath\":\"/tmp/s.jsonl\"")
+        assert sreply.contains("\"busy\":false")
+
+        // task.submit queues a next-turn prompt and wakes the worker
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":3,"method":"task.submit","params":{"prompt":"hello served"}}"#)
+        let qreply: str = next_line_of(out_ch)
+        assert qreply.contains("\"queued\":true")
+        assert qreply.contains("\"pending\":1")
+        match worker_ch.try_recv() {
+            .Ok(.Wake) => (),
+            _ => assert false,
+        }
+        let st1 = writ.core.Inbox.state()
+        assert st1.next_turn.len() == 1u64 && st1.next_turn[0u64].message.content == "hello served"
+
+        // task.steer while no turn is active queues the text as the next prompt
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":4,"method":"task.steer","params":{"text":"and then this"}}"#)
+        let sreply2: str = next_line_of(out_ch)
+        assert sreply2.contains("\"steered\":false")
+        assert sreply2.contains("\"queued\":true")
+        assert writ.core.Inbox.state().next_turn.len() == 2u64
+
+        // inbox.state lists both lanes with ids, targets and sources
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":5,"method":"inbox.state"}"#)
+        let istate: str = next_line_of(out_ch)
+        assert istate.contains("\"nextTurn\":[")
+        assert istate.contains("\"target\":\"next-turn\"")
+        assert istate.contains("hello served")
+        assert istate.contains("\"nextStep\":[]")
+
+        // inbox.remove drops one item by id
+        let first_id: str = st1.next_turn[0u64].id.clone()
+        let remove_req: str = "{\"id\":6,\"method\":\"inbox.remove\",\"params\":{\"id\":\"${first_id}\"}}"
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", remove_req)
+        let rreply: str = next_line_of(out_ch)
+        assert rreply.contains("\"removed\":true")
+        assert writ.core.Inbox.state().next_turn.len() == 1u64
+
+        // inbox.clear returns how many pending items it returned to the editor
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":7,"method":"inbox.clear"}"#)
+        let creply: str = next_line_of(out_ch)
+        assert creply.contains("\"n\":1")
+        assert writ.core.Inbox.state().next_turn.len() == 0u64
+
+        // approval.respond forwards the decision to the waiting worker
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":8,"method":"approval.respond","params":{"id":"call-1","decision":"allow"}}"#)
+        let areply: str = next_line_of(out_ch)
+        assert areply.contains("\"accepted\":true")
+        match decisions_ch.try_recv() {
+            .Ok(allow) => assert allow,
+            _ => assert false,
+        }
+
+        // task.cancel sets the shared cancel flag the loop's `cancelled` closure reads
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":9,"method":"task.cancel"}"#)
+        let _ = next_line_of(out_ch)
+        let cancelled: bool = std.sync.Shared.with(cancel, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) != 0u64 })
+        assert cancelled
+
+        // describe and record answer with the capability card and the run record envelope
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":10,"method":"describe"}"#)
+        let dreply: str = next_line_of(out_ch)
+        assert dreply.contains("\"name\":\"writ\"")
+        assert dreply.contains("\"headless\":true")
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":11,"method":"record"}"#)
+        let rcreply: str = next_line_of(out_ch)
+        assert rcreply.contains("\"exitReason\":\"from_log\"")
+
+        // an unknown method is an error response, not a crash; bad JSON too
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":12,"method":"task.explode"}"#)
+        let ereply: str = next_line_of(out_ch)
+        assert ereply.contains("\"ok\":false")
+        assert ereply.contains("\"code\":\"unknown_method\"")
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"not json at all"#)
+        let breply: str = next_line_of(out_ch)
+        assert breply.contains("\"code\":\"bad_json\"")
+
+        // a submit without a prompt is a bad_params error, and shutdown stops the server
+        assert handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":13,"method":"task.submit","params":{}}"#)
+        let preply: str = next_line_of(out_ch)
+        assert preply.contains("\"code\":\"bad_params\"")
+        assert !handle_request(out, worker, decisions, cancel, busy, profile.clone(), "", r#"{"id":14,"method":"shutdown"}"#)
+        let shut: str = next_line_of(out_ch)
+        assert shut.contains("\"ok\":true")
+
+        std.sync.Sink.release(out)
+        std.sync.Sink.release(worker)
+        std.sync.Sink.release(decisions)
+        std.sync.Channel.release(out_ch)
+        std.sync.Channel.release(worker_ch)
+        std.sync.Channel.release(decisions_ch)
+        std.sync.Shared.release_atomic(move cancel)
+        std.sync.Shared.release_atomic(move busy)
+    }
+}
+
+test "writ serve help lists the methods" {
+    let help: str = serve_help()
+    assert help.contains("task.submit")
+    assert help.contains("task.steer")
+    assert help.contains("approval.respond")
+    assert help.contains("inbox.state")
+    assert help.contains("shutdown")
+}

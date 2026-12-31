@@ -115,7 +115,7 @@ separate plugin manifest. See [core/README.md](core/README.md) for the host and 
 | [plugins/mcp/README.md](plugins/mcp/README.md) | MCP config and `mcp__<server>__<tool>` tools |
 | [plugins/codemode/README.md](plugins/codemode/README.md) | Code Mode sandbox and crimsonjs bindings |
 | [plugins/crimsonjs/SCOPE.md](plugins/crimsonjs/SCOPE.md) | supported crimsonjs language subset |
-| [tui/README.md](tui/README.md) | TUI keymap, panels, streaming, rendering, activity, i18n |
+| [tui/README.md](tui/README.md) | TUI keymap, panels, streaming, rendering, activity, i18n, headless frontends (`run`/`record`/`describe`/`serve`) |
 
 ## Quick start
 
@@ -136,6 +136,20 @@ writ profile      # print the active profile JSON
 writ -r           # resume the latest session (alias: --resume)
 writ --help
 ```
+
+Headless machine surface (for an external orchestrator/middleware; details in
+[tui/README.md](tui/README.md#headless-frontends-the-machine-surface)):
+
+```sh
+writ run --prompt "..." --cwd ./worktree --json   # one headless turn: ndjson events + run record + exit code
+writ describe                                     # capability card (JSON): models, tools, capabilities, host
+writ record <session-id>                          # rebuild the run record from a session log
+writ serve --stdio                                # newline-delimited JSON control plane (submit/steer/cancel/approve/inbox)
+```
+
+`writ run` exit codes: 0 ok, 2 approval denied, 3 model failure, 4 cancelled, 5 step limit,
+6 usage, 7 internal. Nothing in writ schedules, leases or verifies work — that belongs to the
+middleware.
 
 ## License
 

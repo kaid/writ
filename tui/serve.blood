@@ -1,0 +1,492 @@
+/// `writ serve --stdio`: the long-lived control plane an external orchestrator drives.
+///
+/// Newline-delimited JSON on stdin/stdout: requests are `{"id": N, "method": "...", "params": {...}}`,
+/// responses are `{"id": N, "ok": true, "result": {...}}` / `{"id": N, "ok": false, "error": {...}}`,
+/// and everything the loop emits is a notification line with `"type"` (the same shapes as
+/// `writ run --json`). It drives the one durable inbox + loop; it adds no scheduling of its own.
+namespace writ.tui
+
+/// Messages the stdin loop sends to the single loop-worker task.
+@derive(std.Show, std.Eq)
+pub enum WorkerMsg {
+    /// Drain the inbox: run a turn for every queued next-turn prompt.
+    Wake,
+}
+
+// --- wire types -------------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct RpcParams {
+    pub prompt: str = "",
+    pub text: str = "",
+    /// Approval id (the tool call id) for `approval.respond`; inbox id for `inbox.remove`.
+    pub id: str = "",
+    /// `allow` | `deny` for `approval.respond`.
+    pub decision: str = "",
+}
+
+@derive(std.Json)
+pub struct RpcRequest {
+    /// 0 for a notification without a response.
+    pub id: u64 = 0u64,
+    pub method: str = "",
+    pub params: RpcParams = RpcParams {},
+}
+
+@derive(std.Json)
+pub struct RpcError {
+    pub code: str = "",
+    pub message: str = "",
+}
+
+@derive(std.Json)
+pub struct SvcPong {
+    pub pong: bool = true,
+}
+
+@derive(std.Json)
+pub struct SvcEmpty {}
+
+@derive(std.Json)
+pub struct SvcQueued {
+    pub queued: bool = true,
+    pub session: str = "",
+    /// Pending next-turn prompts after this one was queued.
+    pub pending: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct SvcSteered {
+    /// True when the text went into the running turn (`next-step`, source `steer`).
+    pub steered: bool = false,
+    /// True when no turn was running and the text was queued as the next prompt.
+    pub queued: bool = false,
+}
+
+@derive(std.Json)
+pub struct SvcAccepted {
+    pub accepted: bool = false,
+}
+
+@derive(std.Json)
+pub struct SvcRemoved {
+    pub removed: bool = false,
+}
+
+@derive(std.Json)
+pub struct SvcNum {
+    pub n: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct SvcSession {
+    pub session: str = "",
+    @std.Json(rename: "sessionPath") pub session_path: str = "",
+    pub messages: u64 = 0u64,
+    pub tokens: u64 = 0u64,
+    pub busy: bool = false,
+}
+
+@derive(std.Json)
+pub struct SvcInboxItem {
+    pub id: str = "",
+    pub target: str = "",
+    pub text: str = "",
+    pub source: str = "",
+}
+
+@derive(std.Json)
+pub struct SvcInbox {
+    @std.Json(rename: "nextStep") pub next_step: Vec<SvcInboxItem> = [],
+    @std.Json(rename: "nextTurn") pub next_turn: Vec<SvcInboxItem> = [],
+}
+
+// --- line emitters ----------------------------------------------------------------------------
+
+priv fn rpc_ok(out: std.sync.Sink<str>, id: u64, result_json: str) {
+    let _ = out.send("{\"id\":${id},\"ok\":true,\"result\":${result_json}}\n".clone())
+}
+
+priv fn rpc_err(out: std.sync.Sink<str>, id: u64, code: str, message: str) {
+    let err_json: str = std.json.encode<RpcError>(RpcError { code: code.clone(), message: message.clone() })
+    let _ = out.send("{\"id\":${id},\"ok\":false,\"error\":${err_json}}\n".clone())
+}
+
+pub fn serve_emit(out: std.sync.Sink<str>, ev: RunEvent) {
+    let _ = out.send("${std.json.encode<RunEvent>(ev)}\n".clone())
+}
+
+pub fn serve_emit_done(out: std.sync.Sink<str>, ev: RunDone) {
+    let _ = out.send("${std.json.encode<RunDone>(ev)}\n".clone())
+}
+
+// --- shared flag helpers (same lock-free pattern the TUI uses) --------------------------------
+
+priv fn serve_cancel_requested(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) != 0u64 })
+}
+
+priv fn serve_request_cancel(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, 1u64, std.sync.Ordering.Release) })
+}
+
+priv fn serve_clear_cancel(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, 0u64, std.sync.Ordering.Release) })
+}
+
+priv fn serve_busy(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) != 0u64 })
+}
+
+priv fn serve_set_busy(flag: std.sync.Shared<std.sync.Atomic<u64>>, on: bool) {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, if on { 1u64 } else { 0u64 }, std.sync.Ordering.Release) })
+}
+
+// --- request handling (pure over the composed services; testable without stdin/stdout) -------
+
+/// Handles one request line and writes its reply to `out`. Returns false when the server should
+/// stop (`shutdown`).
+pub fn handle_request(
+    out: std.sync.Sink<str>,
+    worker: std.sync.Sink<WorkerMsg>,
+    decisions: std.sync.Sink<bool>,
+    cancel: std.sync.Shared<std.sync.Atomic<u64>>,
+    busy: std.sync.Shared<std.sync.Atomic<u64>>,
+    profile: writ.core.Profile,
+    session_path: str,
+    line: str,
+) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    writ.core.Inbox,
+    writ.core.AgentLoop,
+    writ.core.SessionControl,
+    writ.core.SessionStore,
+    writ.core.ModelSwitch,
+    writ.core.Tools,
+} {
+    let req: RpcRequest = try {
+        std.json.decode<RpcRequest>(line)?
+    } catch {
+        std.json.Bad { .. } => {
+            rpc_err(out, 0u64, "bad_json", "request is not a JSON object")
+            return true
+        },
+    }
+    if req.method == "ping" {
+        rpc_ok(out, req.id, std.json.encode<SvcPong>(SvcPong { pong: true }))
+        return true
+    }
+    if req.method == "describe" {
+        rpc_ok(out, req.id, std.json.encode<Describe>(describe(profile.clone())))
+        return true
+    }
+    if req.method == "session" {
+        let s: SvcSession = SvcSession {
+            session: writ.core.SessionControl.current_id(),
+            session_path: session_path.clone(),
+            messages: writ.core.SessionStore.len(),
+            tokens: writ.core.AgentLoop.usage_tokens(),
+            busy: serve_busy(busy),
+        }
+        rpc_ok(out, req.id, std.json.encode<SvcSession>(s))
+        return true
+    }
+    if req.method == "record" {
+        let rec: RunRecord = record_from_events(writ.core.SessionControl.current_id(), session_path.clone(), writ.core.SessionStore.events())
+        rpc_ok(out, req.id, std.json.encode<RunRecord>(rec))
+        return true
+    }
+    if req.method == "task.submit" {
+        let prompt: str = req.params.prompt.trim().clone()
+        if prompt.len() == 0u64 {
+            rpc_err(out, req.id, "bad_params", "task.submit needs params.prompt")
+            return true
+        }
+        let _ = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: prompt.clone() })
+        let pending: u64 = writ.core.Inbox.state().next_turn.len()
+        let _ = worker.send(.Wake)
+        rpc_ok(out, req.id, std.json.encode<SvcQueued>(SvcQueued { queued: true, session: writ.core.SessionControl.current_id(), pending }))
+        return true
+    }
+    if req.method == "task.steer" {
+        let text: str = req.params.text.trim().clone()
+        if text.len() == 0u64 {
+            rpc_err(out, req.id, "bad_params", "task.steer needs params.text")
+            return true
+        }
+        let steered: bool = writ.core.AgentLoop.steer(text.clone())
+        let queued: bool = false
+        if !steered {
+            // No turn is running: the text becomes the next queued prompt.
+            let _ = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: text.clone() })
+            let _ = worker.send(.Wake)
+            queued = true
+        }
+        rpc_ok(out, req.id, std.json.encode<SvcSteered>(SvcSteered { steered, queued }))
+        return true
+    }
+    if req.method == "task.cancel" {
+        serve_request_cancel(cancel)
+        rpc_ok(out, req.id, std.json.encode<SvcEmpty>(SvcEmpty {}))
+        return true
+    }
+    if req.method == "approval.respond" {
+        let allow: bool = req.params.decision == "allow"
+        let accepted: bool = match decisions.send(allow) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        rpc_ok(out, req.id, std.json.encode<SvcAccepted>(SvcAccepted { accepted }))
+        return true
+    }
+    if req.method == "inbox.state" {
+        let st: writ.core.InboxState = writ.core.Inbox.state()
+        let reply: SvcInbox = SvcInbox {}
+        for p in st.next_step {
+            reply.next_step.push(SvcInboxItem { id: p.id.clone(), target: "next-step".clone(), text: p.message.content.clone(), source: p.message.source.clone() })
+        }
+        for p in st.next_turn {
+            reply.next_turn.push(SvcInboxItem { id: p.id.clone(), target: "next-turn".clone(), text: p.message.content.clone(), source: p.message.source.clone() })
+        }
+        rpc_ok(out, req.id, std.json.encode<SvcInbox>(reply))
+        return true
+    }
+    if req.method == "inbox.remove" {
+        let removed: bool = writ.core.Inbox.remove(req.params.id.clone())
+        rpc_ok(out, req.id, std.json.encode<SvcRemoved>(SvcRemoved { removed }))
+        return true
+    }
+    if req.method == "inbox.clear" {
+        let items = writ.core.Inbox.take_all()
+        rpc_ok(out, req.id, std.json.encode<SvcNum>(SvcNum { n: items.len() }))
+        return true
+    }
+    if req.method == "shutdown" {
+        rpc_ok(out, req.id, std.json.encode<SvcEmpty>(SvcEmpty {}))
+        return false
+    }
+    rpc_err(out, req.id, "unknown_method", "unknown method ${req.method}")
+    true
+}
+
+// --- the server loop ---------------------------------------------------------------------------
+
+/// Approval provider for the served loop: emits `approval_request` and blocks until the client
+/// answers with `approval.respond` (or the turn is cancelled / the channel closes).
+priv fn serve_approve(
+    out: std.sync.Sink<str>,
+    decisions: std.sync.Channel<bool>,
+    cancel: std.sync.Shared<std.sync.Atomic<u64>>,
+    approval_mode: str,
+    req: writ.core.ToolRequest,
+) -> bool needs { std.tasks.Tasks } {
+    if !approval_required(req.clone(), approval_mode) { return true }
+    serve_emit(out, RunEvent {
+        kind: "approval_request",
+        id: req.id.clone(),
+        name: req.name.clone(),
+        arguments: req.arguments.clone(),
+    })
+    let allow: bool = false
+    let waiting: bool = true
+    while waiting {
+        if serve_cancel_requested(cancel) {
+            waiting = false
+        } else {
+            match decisions.try_recv() {
+                .Ok(decision) => {
+                    allow = decision
+                    waiting = false
+                },
+                .Err(_) => {
+                    let slept: bool = try {
+                        std.tasks.sleep(std.time.Duration { ns: 20_000_000i64 })?
+                        true
+                    } catch {
+                        std.tasks.Cancelled { .. } => false,
+                    }
+                    if !slept { waiting = false }
+                },
+            }
+        }
+    }
+    let decision: str = if allow { "allow".clone() } else { "deny".clone() }
+    serve_emit(out, RunEvent { kind: "approval_decision", id: req.id.clone(), decision })
+    allow
+}
+
+/// `writ serve --stdio`: reads request lines from stdin until EOF or `shutdown`, driving the
+/// loop on a worker task and streaming events as ndjson notifications.
+pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    writ.core.AgentLoop,
+    writ.core.SessionStore,
+    writ.core.SessionControl,
+    writ.core.Inbox,
+    writ.core.Jobs,
+    writ.core.ModelSwitch,
+    writ.core.Tools,
+} {
+    let cwd: str = std.sys.Env.var("PWD") ?? "."
+    let approval_mode: str = profile.approval.clone()
+    let _ = writ.core.Inbox.repair()
+    let owner: str = writ.core.SessionControl.current_id()
+
+    let out_ch = std.sync.Channel.unbounded<str>()
+    let out = out_ch.sink()
+    let worker_ch = std.sync.Channel.unbounded<WorkerMsg>()
+    let worker = worker_ch.sink()
+    let decisions_ch = std.sync.Channel.unbounded<bool>()
+    let decisions = decisions_ch.sink()
+    let cancel: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let busy: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let acc: std.sync.Shared<std.sync.Mutex<RunUsage>> = std.sync.Shared.new_mutex<RunUsage>(RunUsage {})
+    // Set once the request stream ended (`shutdown`/EOF): the worker must not open another turn.
+    let stop: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let stopped: bool = false
+    scope {
+        // One writer task owns stdout: every producer sends a whole line.
+        let writer = fork {
+            let going: bool = true
+            while going {
+                let got: Option<str> = try {
+                    Option.Some(out_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => Option.None,
+                }
+                match got {
+                    .Some(line) => write_out_quiet(line),
+                    .None => going = false,
+                }
+            }
+        }
+        // The loop worker: one turn per queued prompt, same drive as `writ run`.
+        let loop_task = fork {
+            let going: bool = true
+            while going {
+                let msg: Option<WorkerMsg> = try {
+                    Option.Some(worker_ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => Option.None,
+                }
+                match msg {
+                    .Some(.Wake) => {
+                        // One turn per queued prompt. A failed or cancelled turn ends the drain: the
+                        // loop rolled its claim back, so the prompt is pending again for the client.
+                        let drain: bool = true
+                        while drain && writ.core.AgentLoop.has_pending_turn() && !serve_cancel_requested(stop) {
+                            serve_set_busy(busy, true)
+                            let outcome: Result<Option<writ.core.TurnReport>, writ.core.LoopError> = try {
+                                Result.Ok(writ.core.AgentLoop.run_next(
+                                    cwd.clone(),
+                                    { ev => match run_event_of(ev) {
+                                        .Some(e) => {
+                                            if e.kind == "model_usage" { add_usage_from_event(acc, e.clone()) }
+                                            serve_emit(out, e)
+                                        },
+                                        .None => (),
+                                    } },
+                                    { => serve_cancel_requested(cancel) },
+                                    { req => serve_approve(out, decisions_ch, cancel, approval_mode.clone(), req) },
+                                )?)
+                            } catch {
+                                writ.core.LoopError { message, cancelled, kind, retryable } => Result.Err(writ.core.LoopError { message, cancelled, kind, retryable }),
+                            }
+                            serve_clear_cancel(cancel)
+                            serve_set_busy(busy, false)
+                            match outcome {
+                                .Ok(.Some(report)) => {
+                                    serve_emit(out, RunEvent { kind: "turn_done", text: report.text.clone() })
+                                },
+                                .Ok(.None) => {
+                                    drain = false
+                                },
+                                .Err(err) => {
+                                    if err.cancelled {
+                                        serve_emit(out, RunEvent { kind: "turn_cancelled", message: "cancelled".clone() })
+                                    } else {
+                                        serve_emit(out, RunEvent { kind: "turn_failed", message: err.message.clone() })
+                                    }
+                                    drain = false
+                                },
+                            }
+                        }
+                    },
+                    .None => going = false,
+                }
+            }
+        }
+
+        // Request reader: blocks on stdin lines; EOF ends the server.
+        let reader = std.io.StdinLineReader.new(std.io.Options.default())
+        let running: bool = true
+        while running {
+            let line: Option<str> = try {
+                reader.next_line()?
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+                std.Malformed { .. } => Option.None,
+                std.io.TooLong { .. } => Option.None,
+            }
+            match line {
+                .Some(text) => {
+                    let trimmed: str = text.trim().clone()
+                    if trimmed.len() > 0u64 {
+                        let keep: bool = handle_request(out, worker, decisions, cancel, busy, profile.clone(), session_path.clone(), trimmed)
+                        if !keep {
+                            running = false
+                            stopped = true
+                        }
+                    }
+                },
+                .None => running = false,
+            }
+        }
+
+        // Shutdown: cancel the running turn, close the worker's queue so its `recv` fails, join
+        // it (it drains the inbox no further), then close the writer's queue and join the writer
+        // so every queued line reaches stdout before the process exits.
+        serve_request_cancel(stop)
+        serve_request_cancel(cancel)
+        std.sync.Channel.close(worker_ch)
+        std.tasks.Task.join_ok(move loop_task)
+        std.sync.Channel.close(out_ch)
+        std.tasks.Task.join_ok(move writer)
+        std.sync.Channel.close(decisions_ch)
+        let _ = stopped
+    }
+    let _ = owner
+    std.sync.Sink.release(out)
+    std.sync.Sink.release(worker)
+    std.sync.Sink.release(decisions)
+    std.sync.Channel.release(out_ch)
+    std.sync.Channel.release(worker_ch)
+    std.sync.Channel.release(decisions_ch)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move busy)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move acc)
+    RUN_EXIT_OK
+}
+
+/// Accumulates a `model_usage` event into the run accounting (serve keeps one per-session total).
+priv fn add_usage_from_event(acc: std.sync.Shared<std.sync.Mutex<RunUsage>>, ev: RunEvent) {
+    std.sync.Shared.with_mutex(acc, { mut u => {
+        u.prompt_tokens += ev.prompt_tokens ?? 0u64
+        u.completion_tokens += ev.completion_tokens ?? 0u64
+        u.total_tokens += ev.total_tokens ?? 0u64
+        u.cached_tokens += ev.cached_tokens ?? 0u64
+        u.reasoning_tokens += ev.reasoning_tokens ?? 0u64
+    } })
+}
+
+/// Usage line for `writ serve --help`.
+pub fn serve_help() -> str {
+    "writ serve --stdio — newline-delimited JSON control plane\n\nrequests: {\"id\":N,\"method\":\"...\",\"params\":{...}}\nresponses: {\"id\":N,\"ok\":true,\"result\":{...}} | {\"id\":N,\"ok\":false,\"error\":{\"code\":\"...\",\"message\":\"...\"}}\nevents: {\"type\":\"...\",...} — the same shapes as `writ run --json`\n\nmethods:\n  ping\n  describe\n  session\n  record\n  task.submit {prompt}       queue a prompt (runs as the next turn)\n  task.steer {text}          mid-turn steer; queued as the next prompt when idle\n  task.cancel                cancel the running turn\n  approval.respond {id, decision: allow|deny}\n  inbox.state | inbox.remove {id} | inbox.clear\n  shutdown\n"
+}

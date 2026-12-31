@@ -1,0 +1,1268 @@
+/// Headless one-shot frontend: `writ run`.
+///
+/// It drives exactly the loop the TUI drives (the durable inbox + `writ.core.AgentLoop.run_next`)
+/// but without a terminal: one prompt in, a newline-delimited JSON event stream (`--json`) on
+/// stdout, a `done` event carrying the run record, and an exit code an orchestrator can branch
+/// on. It adds no scheduling, no leasing and no policy of its own — external middleware owns the
+/// orchestration; this file is only the machine surface (`writ run`, `writ record`).
+namespace writ.tui
+
+pub const RUN_SCHEMA: u64 = 1u64
+
+/// Stable exit codes of `writ run` (documented in tui/README.md; an orchestrator branches on them).
+pub const RUN_EXIT_OK: u8 = 0u8
+/// At least one tool call was denied by the approval policy (nothing asked a human: headless).
+pub const RUN_EXIT_APPROVAL: u8 = 2u8
+/// The model call failed (after the loop's retry budget).
+pub const RUN_EXIT_MODEL: u8 = 3u8
+/// The turn was cancelled.
+pub const RUN_EXIT_CANCELLED: u8 = 4u8
+/// The per-turn step cap was reached (`--max-steps`).
+pub const RUN_EXIT_LIMIT: u8 = 5u8
+/// Bad usage: unknown flag, missing prompt, unknown model/effort.
+pub const RUN_EXIT_USAGE: u8 = 6u8
+/// Internal failure (composition, profile, store).
+pub const RUN_EXIT_INTERNAL: u8 = 7u8
+
+pub struct RunArgError {
+    pub message: str,
+}
+
+/// One `--tag k=v` stamped on a run. Opaque to writ: the orchestrator owns the meaning.
+@derive(std.Show, std.Eq, std.Json)
+pub struct RunTag {
+    pub key: str = "",
+    pub value: str = "",
+}
+
+/// Parsed `writ run` options (all optional; defaults documented in `run_help()`).
+@derive(std.Show, std.Eq)
+pub struct RunOptions {
+    pub prompt: str = "",
+    pub prompt_file: str = "",
+    pub append_prompt: str = "",
+    pub cwd: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+    /// `off` | `dangerous` | `all`; empty means the profile's `approval`.
+    pub approval: str = "",
+    /// What a headless run does when a tool call needs approval: `deny` (default) or `allow`.
+    pub approval_policy: str = "deny",
+    pub max_steps: Option<u64> = .None,
+    /// Consecutive idle wakeup turns for background-job notices; 0 = unlimited.
+    pub max_wakes: u64 = 0u64,
+    pub tags: Vec<RunTag> = [],
+    pub json: bool = false,
+    /// Also write the ndjson event stream to this file when the run ends.
+    pub events: str = "",
+    /// `--session <id>` / `--resume [id]` are resolved by `writ.session.resolve_session()`;
+    /// recorded here so the stream and record say which session the run attached to.
+    pub session: str = "",
+    pub resume: bool = false,
+    pub help: bool = false,
+}
+
+/// Token / step accounting of a run (provider usage is summed over every model call).
+@derive(std.Show, std.Eq, std.Json)
+pub struct RunUsage {
+    @std.Json(rename: "promptTokens") pub prompt_tokens: u64 = 0u64,
+    @std.Json(rename: "completionTokens") pub completion_tokens: u64 = 0u64,
+    @std.Json(rename: "totalTokens") pub total_tokens: u64 = 0u64,
+    @std.Json(rename: "cachedTokens") pub cached_tokens: u64 = 0u64,
+    @std.Json(rename: "reasoningTokens") pub reasoning_tokens: u64 = 0u64,
+    /// Estimated projected-context tokens at the end of the run (`AgentLoop.usage_tokens()`).
+    @std.Json(rename: "contextTokens") pub context_tokens: u64 = 0u64,
+    pub messages: u64 = 0u64,
+    pub steps: u64 = 0u64,
+    @std.Json(rename: "toolCalls") pub tool_calls: u64 = 0u64,
+    @std.Json(rename: "modelCalls") pub model_calls: u64 = 0u64,
+}
+
+/// One background job the run observed (`writ.core.Jobs.list(owner)`).
+@derive(std.Show, std.Eq, std.Json)
+pub struct RunJob {
+    pub id: str = "",
+    pub kind: str = "",
+    pub label: str = "",
+    /// `running` | `stopping` | `completed` | `failed` | `killed`.
+    pub status: str = "",
+    @std.Json(omit_empty: true) pub detail: str = "",
+    @std.Json(omit_empty: true, rename: "exitCode") pub exit_code: Option<i64> = .None,
+    @std.Json(rename: "startedAt") pub started_at: u64 = 0u64,
+    @std.Json(rename: "finishedAt") pub finished_at: u64 = 0u64,
+    @std.Json(omit_empty: true) pub durability: str = "",
+    @std.Json(omit_empty: true, rename: "spillPath") pub spill_path: str = "",
+}
+
+/// File operations the run performed, projected from the session log exactly like compaction's
+/// checkpoint chain (`writ.core.merge_file_operations`): modified wins over read-only, sorted.
+@derive(std.Show, std.Eq, std.Json)
+pub struct RunFiles {
+    pub read: Vec<str> = [],
+    pub modified: Vec<str> = [],
+}
+
+@derive(std.Show, std.Eq, std.Json)
+pub struct RunApprovals {
+    pub asked: u64 = 0u64,
+    pub denied: u64 = 0u64,
+    pub policy: str = "",
+}
+
+/// The stable per-run envelope: `writ run`'s `done` event and `writ record --json` share it.
+@derive(std.Show, std.Eq, std.Json)
+pub struct RunRecord {
+    pub schema: u64 = RUN_SCHEMA,
+    pub session: str = "",
+    @std.Json(rename: "sessionPath") pub session_path: str = "",
+    pub tags: Vec<RunTag> = [],
+    pub provider: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+    pub profile: str = "",
+    pub cwd: str = "",
+    pub approval: str = "",
+    pub exit: u8 = 0u8,
+    @std.Json(rename: "exitReason") pub exit_reason: str = "",
+    pub result: str = "",
+    pub usage: RunUsage = RunUsage {},
+    pub jobs: Vec<RunJob> = [],
+    pub files: RunFiles = RunFiles {},
+    pub approvals: RunApprovals = RunApprovals {},
+    @std.Json(rename: "durationMs") pub duration_ms: u64 = 0u64,
+}
+
+/// One ndjson event line (`type` selects the shape; irrelevant fields are omitted).
+@derive(std.Show, std.Eq, std.Json)
+pub struct RunEvent {
+    @std.Json(rename: "type") pub kind: str = "",
+    pub schema: u64 = RUN_SCHEMA,
+    // started
+    @std.Json(omit_empty: true) pub session: str = "",
+    @std.Json(omit_empty: true, rename: "sessionPath") pub session_path: str = "",
+    @std.Json(omit_empty: true) pub provider: str = "",
+    @std.Json(omit_empty: true) pub model: str = "",
+    @std.Json(omit_empty: true) pub effort: str = "",
+    @std.Json(omit_empty: true) pub profile: str = "",
+    @std.Json(omit_empty: true) pub cwd: str = "",
+    @std.Json(omit_empty: true) pub approval: str = "",
+    @std.Json(omit_empty: true, rename: "approvalPolicy") pub approval_policy: str = "",
+    @std.Json(omit_empty: true) pub tags: Vec<RunTag> = [],
+    // messages
+    @std.Json(omit_empty: true) pub text: str = "",
+    @std.Json(omit_empty: true) pub delta: str = "",
+    @std.Json(omit_empty: true) pub source: str = "",
+    @std.Json(omit_empty: true, rename: "msgIndex") pub msg_index: Option<i64> = .None,
+    // tools / approvals
+    @std.Json(omit_empty: true) pub id: str = "",
+    @std.Json(omit_empty: true) pub name: str = "",
+    @std.Json(omit_empty: true) pub arguments: str = "",
+    @std.Json(omit_empty: true) pub content: str = "",
+    @std.Json(omit_empty: true, rename: "isError") pub is_error: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub decision: str = "",
+    // usage / counters
+    @std.Json(omit_empty: true, rename: "promptTokens") pub prompt_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "completionTokens") pub completion_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "totalTokens") pub total_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "cachedTokens") pub cached_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "reasoningTokens") pub reasoning_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub attempt: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "maxRetries") pub max_retries: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "delayMs") pub delay_ms: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub message: str = "",
+    @std.Json(omit_empty: true, rename: "beforeTokens") pub before_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "afterTokens") pub after_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "beforeMessages") pub before_messages: Option<u64> = .None,
+    @std.Json(omit_empty: true, rename: "afterMessages") pub after_messages: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub pruned: Option<u64> = .None,
+    // jobs
+    @std.Json(omit_empty: true, rename: "jobEvent") pub job_event: str = "",
+    @std.Json(omit_empty: true) pub job: Option<RunJob> = .None,
+}
+
+/// The terminal event: always present, always last on the stream.
+@derive(std.Show, std.Eq, std.Json)
+pub struct RunDone {
+    @std.Json(rename: "type") pub kind: str = "done",
+    pub schema: u64 = RUN_SCHEMA,
+    pub exit: u8 = 0u8,
+    pub record: RunRecord,
+}
+
+/// Usage line for `writ run --help` / `writ help`.
+pub fn run_help() -> str {
+    "writ run — one headless turn against the writ loop\n\nusage: writ run --prompt <text> | --prompt-file <path> | --prompt - (stdin) [options]\n\noptions:\n  -p, --prompt <text>          prompt text (- reads stdin)\n  --prompt-file <path>         read the prompt from a file\n  --append-prompt <path>       append this file's text to the prompt (brief / acceptance / budget)\n  --cwd <dir>                  working directory for tools and the prompt (default: the PWD environment variable)\n  --profile <path>             profile JSON (default WRIT_PROFILE, ./writ.profile.json, ~/.writ/profile.json)\n  --model <spec>               model spec, e.g. 'provider/model effort'\n  --effort <name>              reasoning effort for the selected model\n  --approval <off|dangerous|all>  which tool calls need approval (default: the profile's)\n  --approval-policy <deny|allow>  headless answer when approval is needed (default deny)\n  --max-steps <n>              per-turn tool-step cap (0 = unlimited)\n  --max-wakes <n>              idle wakeup turns for background-job notices (0 = unlimited)\n  --tag <key=value>            opaque tag stamped on the run record (repeatable)\n  --session <id>               resume/create a named session\n  -r, --resume [id]            resume the latest or named session\n  --json                       newline-delimited JSON events on stdout\n  --events <path>              also write the ndjson event stream to this file\n  -h, --help                   this text\n\nexit codes: 0 ok, 2 approval denied, 3 model failure, 4 cancelled, 5 step limit, 6 usage, 7 internal\n"
+}
+
+/// Parses `writ run` arguments (including the leading `run` token).
+pub fn parse_run_args(args: Vec<str>) -> RunOptions fails { RunArgError } {
+    let out = RunOptions {}
+    let i = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--prompt" || a == "-p" {
+            out.prompt = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--prompt-file" {
+            out.prompt_file = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--append-prompt" {
+            out.append_prompt = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--cwd" {
+            out.cwd = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--model" {
+            out.model = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--effort" {
+            out.effort = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--approval" {
+            let v: str = arg_value(args, i, a.clone())?
+            if v != "off" && v != "dangerous" && v != "all" {
+                fail RunArgError { message: "--approval must be off, dangerous or all (got ${v})" }
+            }
+            out.approval = v
+            i += 1u64
+        } else if a == "--approval-policy" {
+            let v: str = arg_value(args, i, a.clone())?
+            if v != "deny" && v != "allow" {
+                fail RunArgError { message: "--approval-policy must be deny or allow (got ${v})" }
+            }
+            out.approval_policy = v
+            i += 1u64
+        } else if a == "--max-steps" {
+            let v: str = arg_value(args, i, a.clone())?
+            out.max_steps = Option.Some(parse_u64_arg(v, "--max-steps")?)
+            i += 1u64
+        } else if a == "--max-wakes" {
+            let v: str = arg_value(args, i, a.clone())?
+            out.max_wakes = parse_u64_arg(v, "--max-wakes")?
+            i += 1u64
+        } else if a == "--tag" {
+            let v: str = arg_value(args, i, a.clone())?
+            out.tags.push(parse_tag(v)?)
+            i += 1u64
+        } else if a == "--json" {
+            out.json = true
+        } else if a == "--events" {
+            out.events = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--session" {
+            out.session = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--resume" || a == "-r" {
+            out.resume = true
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                out.session = args[i + 1u64].clone()
+                i += 1u64
+            }
+        } else if a == "--help" || a == "-h" {
+            out.help = true
+        } else {
+            fail RunArgError { message: "unknown option ${a} (see writ run --help)" }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn arg_value(args: Vec<str>, i: u64, flag: str) -> str fails { RunArgError } {
+    if i + 1u64 >= args.len() { fail RunArgError { message: "${flag} needs a value" } }
+    args[i + 1u64].clone()
+}
+
+priv fn parse_u64_arg(v: str, flag: str) -> u64 fails { RunArgError } {
+    try {
+        std.num.parse_u64(v.trim())?
+    } catch {
+        std.Malformed { .. } => fail RunArgError { message: "${flag} expects a number (got ${v})" },
+        std.Overflow { .. } => fail RunArgError { message: "${flag} is too large (got ${v})" },
+    }
+}
+
+priv fn parse_tag(v: str) -> RunTag fails { RunArgError } {
+    let idx: u64 = try {
+        v.find("=")?
+    } catch {
+        std.NotFound { .. } => fail RunArgError { message: "--tag expects key=value (got ${v})" },
+    }
+    if idx == 0u64 { fail RunArgError { message: "--tag expects key=value (got ${v})" } }
+    RunTag { key: v[0..idx].clone(), value: v[idx + 1u64..v.len()].clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Event sink (ndjson to stdout, buffered for --events)
+// ---------------------------------------------------------------------------------------------
+
+priv struct RunSink {
+    json: bool,
+    lines: Vec<str>,
+}
+
+priv fn new_run_sink(json: bool) -> std.sync.Shared<std.sync.Mutex<RunSink>> {
+    std.sync.Shared.new_mutex<RunSink>(RunSink { json, lines: [] })
+}
+
+priv fn write_out_quiet(s: str) needs { std.sys.Stdio } {
+    let ok: bool = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = ok
+}
+
+/// Appends one already-encoded JSON line to the sink and (in `--json` mode) to stdout.
+priv fn emit_line(sink: std.sync.Shared<std.sync.Mutex<RunSink>>, line: str) needs { std.sys.Stdio } {
+    let json_mode: bool = std.sync.Shared.with_mutex(sink, { st => st.json })
+    let nl: str = "${line}\n"
+    std.sync.Shared.with_mutex(sink, { mut st => { st.lines.push(nl.clone()) } })
+    if json_mode { write_out_quiet(nl) }
+}
+
+/// Emits one event: always buffered for `--events`; in `--json` mode the ndjson line goes to
+/// stdout, in human mode only the assistant text stream is written.
+priv fn emit(sink: std.sync.Shared<std.sync.Mutex<RunSink>>, ev: RunEvent) needs { std.sys.Stdio } {
+    let json_mode: bool = std.sync.Shared.with_mutex(sink, { st => st.json })
+    let line: str = std.json.encode<RunEvent>(ev.clone())
+    let nl: str = "${line}\n"
+    std.sync.Shared.with_mutex(sink, { mut st => { st.lines.push(nl.clone()) } })
+    if json_mode {
+        write_out_quiet(nl)
+    } else if ev.kind == "text_delta" {
+        write_out_quiet(ev.delta.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accounting helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn bump(counter: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(counter, { a => { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel) } })
+}
+
+priv fn counter_value(counter: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(counter, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+}
+
+priv fn add_usage(acc: std.sync.Shared<std.sync.Mutex<RunUsage>>, usage: writ.core.TokenUsage) {
+    std.sync.Shared.with_mutex(acc, { mut u => {
+        u.prompt_tokens += usage.prompt_tokens
+        u.completion_tokens += usage.completion_tokens
+        u.total_tokens += usage.total_tokens
+        u.cached_tokens += usage.cached_tokens ?? 0u64
+        u.reasoning_tokens += usage.reasoning_tokens ?? 0u64
+    } })
+}
+
+/// Whether a tool call needs approval under `mode` — the same policy the TUI enforces:
+/// `off` asks nothing, `dangerous` asks for risky bash, `all` asks for bash/edit/write.
+pub fn approval_required(req: writ.core.ToolRequest, mode: str) -> bool {
+    if mode == "all" {
+        return req.name == "bash" || req.name == "edit" || req.name == "write"
+    }
+    if mode == "dangerous" {
+        return req.name == "bash" && is_dangerous_command(req.arguments.clone())
+    }
+    false
+}
+
+/// Headless answer for a tool call that needs approval: emit `approval_request` and apply the
+/// run's approval policy (`deny` by default — no human is attached in a headless run).
+priv fn approve_run_tool(
+    sink: std.sync.Shared<std.sync.Mutex<RunSink>>,
+    asked: std.sync.Shared<std.sync.Atomic<u64>>,
+    denied: std.sync.Shared<std.sync.Atomic<u64>>,
+    approval_mode: str,
+    approval_policy: str,
+    req: writ.core.ToolRequest,
+) -> bool needs { std.sys.Stdio } {
+    if !approval_required(req.clone(), approval_mode) { return true }
+    bump(asked)
+    let allow: bool = approval_policy == "allow"
+    if !allow { bump(denied) }
+    let decision: str = if allow { "allow".clone() } else { "deny".clone() }
+    emit(sink, RunEvent {
+        kind: "approval_request",
+        id: req.id.clone(),
+        name: req.name.clone(),
+        arguments: req.arguments.clone(),
+        decision,
+    })
+    allow
+}
+
+priv fn model_failure_reason(kind: writ.core.ModelErrorKind) -> str {
+    match kind {
+        .Auth => "model_error:auth",
+        .RateLimit => "model_error:rate_limit",
+        .Quota => "model_error:quota",
+        .Network => "model_error:network",
+        .Server => "model_error:server",
+        .Cancelled => "cancelled",
+        .ContextOverflow => "model_error:context_overflow",
+        .Unknown => "model_error",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loop event → ndjson
+// ---------------------------------------------------------------------------------------------
+
+priv fn drain_job_events(ch: std.sync.Channel<RunEvent>, sink: std.sync.Shared<std.sync.Mutex<RunSink>>) needs { std.sys.Stdio } {
+    let more: bool = true
+    while more {
+        match ch.try_recv() {
+            .Ok(ev) => emit(sink, ev),
+            .Err(_) => more = false,
+        }
+    }
+}
+
+/// Maps one loop event to its ndjson event; `Progress` ticks have no event of their own.
+pub fn run_event_of(ev: writ.core.LoopEvent) -> Option<RunEvent> {
+    match ev {
+        .Text { delta } => Option.Some(RunEvent { kind: "text_delta", delta: delta.clone() }),
+        .Reasoning { delta } => Option.Some(RunEvent { kind: "reasoning_delta", delta: delta.clone() }),
+        .AssistantEnd { text } => Option.Some(RunEvent { kind: "assistant_end", text: text.clone() }),
+        .UserMessage { text, source, msg_index } => Option.Some(RunEvent {
+            kind: "user_message",
+            text: text.clone(),
+            source: source.clone(),
+            msg_index: Option.Some(msg_index),
+        }),
+        .ModelUsage { usage } => Option.Some(RunEvent {
+            kind: "model_usage",
+            prompt_tokens: Option.Some(usage.prompt_tokens),
+            completion_tokens: Option.Some(usage.completion_tokens),
+            total_tokens: Option.Some(usage.total_tokens),
+            cached_tokens: Option.Some(usage.cached_tokens ?? 0u64),
+            reasoning_tokens: Option.Some(usage.reasoning_tokens ?? 0u64),
+        }),
+        .Retrying { attempt, max_retries, delay_ms, message } => Option.Some(RunEvent {
+            kind: "retrying",
+            attempt: Option.Some(attempt),
+            max_retries: Option.Some(max_retries),
+            delay_ms: Option.Some(delay_ms),
+            message: message.clone(),
+        }),
+        .Progress { .. } => Option.None,
+        .Compacted { before_tokens, after_tokens, before_messages, after_messages } => Option.Some(RunEvent {
+            kind: "compacted",
+            before_tokens: Option.Some(before_tokens),
+            after_tokens: Option.Some(after_tokens),
+            before_messages: Option.Some(before_messages),
+            after_messages: Option.Some(after_messages),
+        }),
+        .Pruned { before_tokens, after_tokens, pruned } => Option.Some(RunEvent {
+            kind: "pruned",
+            before_tokens: Option.Some(before_tokens),
+            after_tokens: Option.Some(after_tokens),
+            pruned: Option.Some(pruned),
+        }),
+        .ToolStart { id, name, arguments } => Option.Some(RunEvent {
+            kind: "tool_start",
+            id: id.clone(),
+            name: name.clone(),
+            arguments: arguments.clone(),
+        }),
+        .ToolEnd { id, name, content, is_error, .. } => Option.Some(RunEvent {
+            kind: "tool_end",
+            id: id.clone(),
+            name: name.clone(),
+            content: content.clone(),
+            is_error: Option.Some(is_error),
+        }),
+    }
+}
+
+pub fn on_run_event(
+    sink: std.sync.Shared<std.sync.Mutex<RunSink>>,
+    acc: std.sync.Shared<std.sync.Mutex<RunUsage>>,
+    job_ch: std.sync.Channel<RunEvent>,
+    ev: writ.core.LoopEvent,
+) needs { std.sys.Stdio } {
+    match ev {
+        .ModelUsage { usage } => {
+            add_usage(acc, usage)
+            match run_event_of(.ModelUsage { usage }) {
+                .Some(e) => emit(sink, e),
+                .None => (),
+            }
+        },
+        .ToolEnd { .. } => {
+            match run_event_of(ev.clone()) {
+                .Some(e) => emit(sink, e),
+                .None => (),
+            }
+            drain_job_events(job_ch, sink)
+        },
+        _ => match run_event_of(ev) {
+            .Some(e) => emit(sink, e),
+            .None => (),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jobs outsiders (poll → ndjson; wait for settlement before the run ends)
+// ---------------------------------------------------------------------------------------------
+
+priv fn job_to_run_job(info: writ.core.JobInfo) -> RunJob {
+    RunJob {
+        id: info.id.clone(),
+        kind: info.kind.clone(),
+        label: info.label.clone(),
+        status: writ.background.status_text(info.status),
+        detail: info.detail.clone(),
+        exit_code: info.exit_code,
+        started_at: info.started_at,
+        finished_at: info.finished_at,
+        durability: info.durability.clone(),
+        spill_path: info.spill_path.clone(),
+    }
+}
+
+priv fn job_event_name(ev: writ.core.JobEvent) -> str {
+    match ev {
+        .Registered { .. } => "registered",
+        .Progress { .. } => "progress",
+        .Stopping { .. } => "stopping",
+        .Detached { .. } => "detached",
+        .Settled { .. } => "settled",
+        .Removed { .. } => "removed",
+    }
+}
+
+priv fn job_event_into_run_event(ev: writ.core.JobEvent) -> RunEvent {
+    let name: str = job_event_name(ev.clone())
+    let info: writ.core.JobInfo = match ev {
+        .Registered { job } => job,
+        .Progress { job } => job,
+        .Stopping { job } => job,
+        .Detached { job } => job,
+        .Settled { job, .. } => job,
+        .Removed { job } => job,
+    }
+    RunEvent { kind: "job", job_event: name, job: Option.Some(job_to_run_job(info)) }
+}
+
+priv fn job_summaries(owner: str) -> Vec<RunJob> needs { writ.core.Jobs } {
+    let out: Vec<RunJob> = []
+    for info in writ.core.Jobs.list(owner) {
+        out.push(job_to_run_job(info))
+    }
+    out
+}
+
+priv fn jobs_running(owner: str) -> bool needs { writ.core.Jobs } {
+    for info in writ.core.Jobs.list(owner) {
+        if info.status is .Running | .Stopping { return true }
+    }
+    false
+}
+
+/// File operations the session performed so far: the active checkpoint's cumulative lists plus
+/// the tool calls still in the projected view (same rule compaction uses).
+pub fn session_files() -> RunFiles needs { writ.core.SessionStore } {
+    let events: Vec<writ.core.SessionEvent> = writ.core.SessionStore.events()
+    let msgs: Vec<writ.core.Message> = writ.core.SessionStore.messages()
+    let prev_read: Vec<str> = []
+    let prev_mod: Vec<str> = []
+    match writ.core.active_checkpoint(events) {
+        .Some(cp) => {
+            prev_read = cp.read_files.clone()
+            prev_mod = cp.modified_files.clone()
+        },
+        .None => (),
+    }
+    let ops: writ.core.CompactionFileOps = writ.core.merge_file_operations(prev_read, prev_mod, msgs)
+    RunFiles { read: ops.read_files.clone(), modified: ops.modified_files.clone() }
+}
+
+/// Promotes a pending job completion notice (`next-step`, `source: "job"`) into a wakeup turn
+/// when no prompt is queued — the headless counterpart of the TUI's idle wakeup poller.
+pub fn promote_job_notice(max_wakes: u64, wakes: u64) -> bool needs { writ.core.Inbox } {
+    if max_wakes > 0u64 && wakes >= max_wakes { return false }
+    let st: writ.core.InboxState = writ.core.Inbox.state()
+    let promoted: bool = false
+    for p in st.next_step {
+        if promoted { continue }
+        if p.message.source != "job" { continue }
+        let removed: bool = writ.core.Inbox.remove(p.id.clone())
+        if removed {
+            let _ = writ.core.Inbox.deliver(.NextTurn, p.message.clone())
+            promoted = true
+        }
+    }
+    promoted
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prompt resolution & the run itself
+// ---------------------------------------------------------------------------------------------
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    } catch {
+        std.sys.IoError { .. } => return Option.None,
+    }
+    let out: Option<str> = try {
+        Option.Some(bytes.to_str()?)
+    } catch {
+        _ => Option.None,
+    }
+    out
+}
+
+priv fn resolve_run_prompt(opts: RunOptions) -> str needs { std.sys.Fs, std.sys.Stdio } fails { RunArgError } {
+    let text: str = ""
+    if opts.prompt.len() > 0u64 {
+        if opts.prompt == "-" {
+            match read_stdin_text() {
+                .Some(s) => text = s,
+                .None => fail RunArgError { message: "cannot read the prompt from stdin" },
+            }
+        } else {
+            text = opts.prompt.clone()
+        }
+    } else if opts.prompt_file.len() > 0u64 {
+        let raw: str = try {
+            std.sys.Fs.read_text(opts.prompt_file.clone())?
+        } catch {
+            std.sys.IoError { .. } => fail RunArgError { message: "cannot read prompt file ${opts.prompt_file}" },
+            std.Malformed { .. } => fail RunArgError { message: "prompt file ${opts.prompt_file} is not valid text" },
+        }
+        text = raw
+    } else {
+        fail RunArgError { message: "no prompt: pass --prompt <text>, --prompt-file <path>, or --prompt - (stdin)" }
+    }
+    if opts.append_prompt.len() > 0u64 {
+        let extra: str = try {
+            std.sys.Fs.read_text(opts.append_prompt.clone())?
+        } catch {
+            std.sys.IoError { .. } => fail RunArgError { message: "cannot read --append-prompt file ${opts.append_prompt}" },
+            std.Malformed { .. } => fail RunArgError { message: "--append-prompt file ${opts.append_prompt} is not valid text" },
+        }
+        text = "${text}\n\n${extra}"
+    }
+    if text.trim().len() == 0u64 { fail RunArgError { message: "prompt is empty" } }
+    text
+}
+
+/// Runs one headless turn (plus any idle wakeups for background-job notices) and prints the
+/// ndjson stream. Returns the process exit code (`RUN_EXIT_*`).
+pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    writ.core.AgentLoop,
+    writ.core.SessionStore,
+    writ.core.SessionControl,
+    writ.core.Jobs,
+    writ.core.JobRunner,
+    writ.core.Inbox,
+    writ.core.ModelSwitch,
+    writ.core.Tools,
+} {
+    let start_ns: u64 = std.sys.Clock.now()
+    let prompt: str = try {
+        resolve_run_prompt(opts.clone())?
+    } catch {
+        RunArgError { message } => {
+            std.sys.Stdio.eprintln("writ: ${message}")
+            return RUN_EXIT_USAGE
+        },
+    }
+    let cwd: str = if opts.cwd.len() > 0u64 { opts.cwd.clone() } else { std.sys.Env.var("PWD") ?? "." }
+    let approval_mode: str = if opts.approval.len() > 0u64 { opts.approval.clone() } else { profile.approval.clone() }
+    let approval_policy: str = opts.approval_policy.clone()
+    if opts.model.len() > 0u64 {
+        let ok: bool = writ.core.ModelSwitch.select(opts.model.clone())
+        if !ok {
+            std.sys.Stdio.eprintln("writ: unknown model spec ${opts.model}")
+            return RUN_EXIT_USAGE
+        }
+    }
+    if opts.effort.len() > 0u64 {
+        let ok: bool = writ.core.ModelSwitch.select_effort(opts.effort.clone())
+        if !ok {
+            std.sys.Stdio.eprintln("writ: unknown effort ${opts.effort}")
+            return RUN_EXIT_USAGE
+        }
+    }
+    writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
+    writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
+    if opts.max_steps is .Some(n) { writ.core.AgentLoop.set_max_steps(n) }
+
+    // Crash repair, then queue the prompt as the turn's opening item. Only the loop appends.
+    let _ = writ.core.Inbox.repair()
+    let owner: str = writ.core.SessionControl.current_id()
+    let _ = writ.core.Jobs.recover(owner.clone())
+    let _ = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: prompt.clone() })
+
+    let sink = new_run_sink(opts.json)
+    let acc: std.sync.Shared<std.sync.Mutex<RunUsage>> = std.sync.Shared.new_mutex<RunUsage>(RunUsage {})
+    let asked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let denied: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let job_ch = std.sync.Channel.unbounded<RunEvent>()
+    let job_sink = job_ch.sink()
+
+    emit(sink, RunEvent {
+        kind: "started",
+        session: owner.clone(),
+        session_path: session_path.clone(),
+        provider: writ.core.ModelSwitch.current_provider(),
+        model: writ.core.ModelSwitch.current_model(),
+        effort: writ.core.ModelSwitch.current_effort(),
+        profile: profile_path(),
+        cwd: cwd.clone(),
+        approval: approval_mode.clone(),
+        approval_policy: approval_policy.clone(),
+        tags: opts.tags.clone(),
+    })
+
+    let exit_code: u8 = RUN_EXIT_OK
+    let exit_reason: str = ""
+    let final_text: str = ""
+    let wakes: u64 = 0u64
+    scope {
+        // Background pump: host-runner tasks (codemode / subagent) settle queued jobs, and
+        // `Jobs.poll` pulls producer logs and delivers completion notices into the inbox.
+        let pump = fork {
+            let pulse: bool = true
+            while pulse {
+                match writ.core.JobRunner.next() {
+                    .Some(task) => {
+                        let pre_cancel: bool = writ.core.Jobs.cancel_requested(task.id.clone())
+                        if pre_cancel {
+                            writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Killed, detail: "killed before start", exit_code: Option.None, result: Option.None })
+                        } else {
+                            let res: writ.core.ToolResult = writ.core.Tools.call(writ.core.ToolCall { id: task.id.clone(), name: task.tool.clone(), arguments: task.arguments.clone() })
+                            let killed: bool = writ.core.Jobs.cancel_requested(task.id.clone())
+                            if killed {
+                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                            } else if res.is_error {
+                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Failed, detail: "tool error", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                            } else {
+                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                            }
+                        }
+                        writ.core.JobRunner.finish(task.id.clone())
+                    },
+                    .None => (),
+                }
+                let evs: Vec<writ.core.JobEvent> = writ.core.Jobs.poll(owner.clone())
+                for e in evs {
+                    let _ = job_sink.send(job_event_into_run_event(e))
+                }
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.Duration { ns: 80_000_000i64 })?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept { pulse = false }
+            }
+        }
+
+        drain_job_events(job_ch, sink)
+        let running: bool = true
+        while running {
+            if writ.core.AgentLoop.has_pending_turn() {
+                let outcome: Result<Option<writ.core.TurnReport>, writ.core.LoopError> = try {
+                    Result.Ok(writ.core.AgentLoop.run_next(
+                        cwd.clone(),
+                        { ev => on_run_event(sink, acc, job_ch, ev) },
+                        { => false },
+                        { req => approve_run_tool(sink, asked, denied, approval_mode.clone(), approval_policy.clone(), req) },
+                    )?)
+                } catch {
+                    writ.core.LoopError { message, cancelled, kind, retryable } => Result.Err(writ.core.LoopError { message, cancelled, kind, retryable }),
+                }
+                match outcome {
+                    .Ok(maybe) => {
+                        match maybe {
+                            .Some(report) => {
+                                final_text = report.text.clone()
+                                std.sync.Shared.with_mutex(acc, { mut u => {
+                                    u.steps += report.steps
+                                    u.tool_calls += report.tool_calls
+                                    u.model_calls += report.model_calls
+                                } })
+                            },
+                            .None => (),
+                        }
+                    },
+                    .Err(err) => {
+                        if err.cancelled {
+                            exit_code = RUN_EXIT_CANCELLED
+                            exit_reason = "cancelled"
+                        } else if err.message.contains("step limit") {
+                            exit_code = RUN_EXIT_LIMIT
+                            exit_reason = "max_steps"
+                        } else {
+                            exit_code = RUN_EXIT_MODEL
+                            exit_reason = model_failure_reason(err.kind)
+                        }
+                        std.sys.Stdio.eprintln("writ: run failed: ${err.message}")
+                        running = false
+                    },
+                }
+            } else if promote_job_notice(opts.max_wakes, wakes) {
+                wakes += 1u64
+            } else if jobs_running(owner.clone()) {
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.Duration { ns: 80_000_000i64 })?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                let _ = slept
+            } else {
+                running = false
+            }
+            drain_job_events(job_ch, sink)
+        }
+
+        // Stop the pump and let the scope join it before releasing the channel handles.
+        std.sync.Channel.close(job_ch)
+        std.tasks.Task.cancel(move pump)
+    }
+    std.sync.Sink.release(job_sink)
+    std.sync.Channel.release(job_ch)
+
+    let denied_n: u64 = counter_value(denied)
+    if exit_code == RUN_EXIT_OK && denied_n > 0u64 {
+        exit_code = RUN_EXIT_APPROVAL
+        exit_reason = "approval_denied"
+    }
+    if !opts.json && final_text.len() > 0u64 && !final_text.ends_with("\n") { write_out_quiet("\n") }
+    if exit_code != RUN_EXIT_OK && opts.json {
+        emit(sink, RunEvent { kind: "error", message: exit_reason.clone() })
+    }
+
+    let acc_final: RunUsage = std.sync.Shared.with_mutex(acc, { u => u.clone() })
+    let record: RunRecord = RunRecord {
+        schema: RUN_SCHEMA,
+        session: owner.clone(),
+        session_path: session_path.clone(),
+        tags: opts.tags.clone(),
+        provider: writ.core.ModelSwitch.current_provider(),
+        model: writ.core.ModelSwitch.current_model(),
+        effort: writ.core.ModelSwitch.current_effort(),
+        profile: profile_path(),
+        cwd: cwd.clone(),
+        approval: approval_mode.clone(),
+        exit: exit_code,
+        exit_reason: exit_reason.clone(),
+        result: final_text.clone(),
+        usage: RunUsage {
+            prompt_tokens: acc_final.prompt_tokens,
+            completion_tokens: acc_final.completion_tokens,
+            total_tokens: acc_final.total_tokens,
+            cached_tokens: acc_final.cached_tokens,
+            reasoning_tokens: acc_final.reasoning_tokens,
+            context_tokens: writ.core.AgentLoop.usage_tokens(),
+            messages: writ.core.SessionStore.len(),
+            steps: acc_final.steps,
+            tool_calls: acc_final.tool_calls,
+            model_calls: acc_final.model_calls,
+        },
+        jobs: job_summaries(owner.clone()),
+        files: session_files(),
+        approvals: RunApprovals { asked: counter_value(asked), denied: denied_n, policy: approval_policy.clone() },
+        duration_ms: (std.sys.Clock.now() - start_ns) / 1_000_000u64,
+    }
+    let done: RunDone = RunDone { exit: exit_code, record: record.clone() }
+    emit_line(sink, std.json.encode<RunDone>(done))
+
+    if opts.events.len() > 0u64 { flush_events(opts.events.clone(), sink) }
+
+    std.sync.Shared.release_atomic(move asked)
+    std.sync.Shared.release_atomic(move denied)
+    std.sync.Shared.release_mutex(move acc)
+    std.sync.Shared.release_mutex(move sink)
+    exit_code
+}
+
+priv fn flush_events(path: str, sink: std.sync.Shared<std.sync.Mutex<RunSink>>) needs { std.sys.Fs, std.sys.Stdio } {
+    let all: str = std.sync.Shared.with_mutex(sink, { st => {
+        let out: str = ""
+        for line in st.lines { out.push(line.clone()) }
+        out
+    } })
+    let ok: bool = try {
+        std.sys.write_text(path.clone(), all)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok { std.sys.Stdio.eprintln("writ: could not write --events file ${path}") }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `writ describe` — the capability card an orchestrator routes on
+// ---------------------------------------------------------------------------------------------
+
+@derive(std.Show, std.Eq, std.Json)
+pub struct DescribeApproval {
+    /// Profile default (`off` | `dangerous` | `all`).
+    pub default: str = "off",
+    pub modes: Vec<str> = [],
+    /// Headless answer when a gated tool call needs a decision: `deny` | `allow`.
+    pub policy: str = "deny",
+}
+
+@derive(std.Show, std.Eq, std.Json)
+pub struct DescribeCapabilities {
+    pub headless: bool = true,
+    pub describe: bool = true,
+    pub record: bool = true,
+    pub steer: bool = true,
+    pub inbox: bool = true,
+    pub jobs: bool = true,
+    pub resume: bool = true,
+    pub approval: bool = true,
+    /// Reserved: the long-lived `serve --stdio` control plane (not implemented yet).
+    pub serve: bool = false,
+    /// Isolation writ itself provides: it runs in `--cwd`; worktrees are the caller's job.
+    pub worktree: str = "cwd-only",
+    /// Reserved: Agent Client Protocol adapter (T3 Code and editors).
+    pub acp: bool = false,
+}
+
+@derive(std.Show, std.Eq, std.Json)
+pub struct DescribeCurrent {
+    pub provider: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+    pub label: str = "",
+    @std.Json(rename: "contextWindow") pub context_window: u64 = 0u64,
+    @std.Json(rename: "inputModalities") pub input_modalities: Vec<str> = [],
+}
+
+@derive(std.Show, std.Eq, std.Json)
+pub struct DescribeModelChoice {
+    pub provider: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+    pub label: str = "",
+    @std.Json(rename: "contextWindow") pub context_window: u64 = 0u64,
+    @std.Json(rename: "inputModalities") pub input_modalities: Vec<str> = [],
+}
+
+@derive(std.Show, std.Eq, std.Json)
+pub struct DescribeTool {
+    pub name: str = "",
+    pub summary: str = "",
+}
+
+/// Which host the process was started under (detected from the environment only).
+@derive(std.Show, std.Eq, std.Json)
+pub struct DescribeHost {
+    pub rex: bool = false,
+    @std.Json(omit_empty: true, rename: "rexBlock") pub rex_block: str = "",
+    @std.Json(omit_empty: true, rename: "rexServer") pub rex_server: str = "",
+    pub herdr: bool = false,
+}
+
+@derive(std.Show, std.Eq, std.Json)
+pub struct DescribePaths {
+    @std.Json(rename: "sessionDir") pub session_dir: str = "",
+    @std.Json(rename: "jobsDir") pub jobs_dir: str = "",
+}
+
+@derive(std.Show, std.Eq, std.Json)
+pub struct Describe {
+    pub schema: u64 = RUN_SCHEMA,
+    pub name: str = "writ",
+    pub version: str = "",
+    pub profile: str = "",
+    pub approval: DescribeApproval = DescribeApproval {},
+    pub capabilities: DescribeCapabilities = DescribeCapabilities {},
+    pub current: DescribeCurrent = DescribeCurrent {},
+    pub models: Vec<DescribeModelChoice> = [],
+    pub tools: Vec<DescribeTool> = [],
+    pub host: DescribeHost = DescribeHost {},
+    pub paths: DescribePaths = DescribePaths {},
+}
+
+priv fn first_line(text: str) -> str {
+    let out: str = ""
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() > 0u64 { out = t.clone() }
+        if out.len() > 0u64 { break }
+    }
+    if out.len() > 160u64 { out[0..160u64].clone() } else { out }
+}
+
+/// The capability card: what this writ binary can do, right now, on this machine.
+pub fn describe(profile: writ.core.Profile) -> Describe needs { std.sys.Env, std.sys.Fs, writ.core.ModelSwitch, writ.core.Tools } {
+    let choices: Vec<DescribeModelChoice> = []
+    for c in writ.core.ModelSwitch.choices() {
+        choices.push(DescribeModelChoice {
+            provider: c.provider.clone(),
+            model: c.model.clone(),
+            effort: c.effort.clone(),
+            label: c.label.clone(),
+            context_window: c.context_window,
+            input_modalities: c.input_modalities.clone(),
+        })
+    }
+    let tools: Vec<DescribeTool> = []
+    for t in writ.core.Tools.specs() {
+        tools.push(DescribeTool { name: t.name.clone(), summary: first_line(t.description.clone()) })
+    }
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let default_jobs: str = std.path.join(home, ".writ/jobs")
+    let rex_block: str = std.sys.Env.var("REX_BLOCK") ?? ""
+    let rex_server: str = std.sys.Env.var("REX_SERVER") ?? ""
+    let herdr: str = std.sys.Env.var("HERDR_ENV") ?? ""
+    Describe {
+        schema: RUN_SCHEMA,
+        name: "writ",
+        version: manifest().version.clone(),
+        profile: profile_path(),
+        approval: DescribeApproval { default: profile.approval.clone(), modes: ["off", "dangerous", "all"], policy: "deny" },
+        capabilities: DescribeCapabilities {
+            headless: true,
+            describe: true,
+            record: true,
+            steer: true,
+            inbox: true,
+            jobs: true,
+            resume: true,
+            approval: true,
+            serve: false,
+            worktree: "cwd-only",
+            acp: false,
+        },
+        current: DescribeCurrent {
+            provider: writ.core.ModelSwitch.current_provider(),
+            model: writ.core.ModelSwitch.current_model(),
+            effort: writ.core.ModelSwitch.current_effort(),
+            label: writ.core.ModelSwitch.current(),
+            context_window: writ.core.ModelSwitch.context_window(),
+            input_modalities: writ.core.ModelSwitch.input_modalities(),
+        },
+        models: choices,
+        tools,
+        host: DescribeHost { rex: rex_block.len() > 0u64 || rex_server.len() > 0u64, rex_block, rex_server, herdr: herdr == "1" },
+        paths: DescribePaths { session_dir: writ.session.session_dir_from_env(), jobs_dir: std.sys.Env.var("WRIT_JOBS_DIR") ?? default_jobs },
+    }
+}
+
+/// `writ describe [--json]`: prints the capability card (always JSON).
+pub fn cli_describe(profile: writ.core.Profile) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, writ.core.ModelSwitch, writ.core.Tools } {
+    let out: str = "${std.json.encode<Describe>(describe(profile))}\n"
+    let ok: bool = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { 0u8 } else { RUN_EXIT_INTERNAL }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `writ record <session>` — rebuild the run record from a stored session log
+// ---------------------------------------------------------------------------------------------
+
+/// Tolerant reader for the append-only session log (unparseable lines are skipped).
+priv fn load_log_events(path: str) -> Vec<writ.core.SessionEvent> needs { std.sys.Fs } {
+    let out: Vec<writ.core.SessionEvent> = []
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        let ev: writ.core.SessionEvent = try {
+            std.json.decode<writ.core.SessionEvent>(trimmed)?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        out.push(ev)
+    }
+    out
+}
+
+priv fn session_id_from_path(path: str) -> str {
+    let start: u64 = 0u64
+    let i = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' { start = i + 1u64 }
+        i += 1u64
+    }
+    let base: str = path[start..path.len()].clone()
+    if base.ends_with(".jsonl") { base[0..base.len() - 6u64].clone() } else { base }
+}
+
+/// Rebuilds the `RunRecord` envelope from a stored session log. Facts the log carries (files
+/// touched, jobs, the final reply, message counts, step/tool counts) are filled; facts only a
+/// live run knows (provider token usage, exit code, tags, profile, cwd) keep their defaults and
+/// `exitReason` reads `from_log`.
+pub fn record_from_events(session_id: str, session_path: str, events: Vec<writ.core.SessionEvent>) -> RunRecord {
+    let msgs: Vec<writ.core.Message> = writ.core.project_messages(events)
+    let mut_steps: u64 = 0u64
+    let mut_tools: u64 = 0u64
+    let mut_result: str = ""
+    for m in msgs {
+        if m.role is .Assistant {
+            mut_steps += 1u64
+            mut_tools += m.tool_calls.len()
+            if m.content.len() > 0u64 { mut_result = m.content.clone() }
+        }
+    }
+    let prev_read: Vec<str> = []
+    let prev_mod: Vec<str> = []
+    match writ.core.active_checkpoint(events) {
+        .Some(cp) => {
+            prev_read = cp.read_files.clone()
+            prev_mod = cp.modified_files.clone()
+        },
+        .None => (),
+    }
+    let ops: writ.core.CompactionFileOps = writ.core.merge_file_operations(prev_read, prev_mod, msgs)
+    let jobs: Vec<RunJob> = jobs_from_events(events)
+    RunRecord {
+        schema: RUN_SCHEMA,
+        session: session_id.clone(),
+        session_path: session_path.clone(),
+        tags: [],
+        provider: "",
+        model: "",
+        effort: "",
+        profile: "",
+        cwd: "",
+        approval: "",
+        exit: 0u8,
+        exit_reason: "from_log",
+        result: mut_result,
+        usage: RunUsage {
+            prompt_tokens: 0u64,
+            completion_tokens: 0u64,
+            total_tokens: 0u64,
+            cached_tokens: 0u64,
+            reasoning_tokens: 0u64,
+            context_tokens: writ.core.estimate_messages_tokens(msgs),
+            messages: msgs.len(),
+            steps: mut_steps,
+            tool_calls: mut_tools,
+            model_calls: mut_steps,
+        },
+        jobs,
+        files: RunFiles { read: ops.read_files.clone(), modified: ops.modified_files.clone() },
+        approvals: RunApprovals { asked: 0u64, denied: 0u64, policy: "from_log" },
+        duration_ms: 0u64,
+    }
+}
+
+/// Job rows from the log's `EVENT_JOB` records: `registered` opens a row, `settled` closes it.
+priv fn jobs_from_events(events: Vec<writ.core.SessionEvent>) -> Vec<RunJob> {
+    let out: Vec<RunJob> = []
+    for rec in writ.core.job_records(events) {
+        let mut_found: bool = false
+        let idx: u64 = 0u64
+        for i in 0..out.len() {
+            if out[i].id == rec.job_id {
+                mut_found = true
+                idx = i
+            }
+        }
+        if !mut_found {
+            out.push(RunJob {
+                id: rec.job_id.clone(),
+                kind: rec.kind.clone(),
+                label: rec.label.clone(),
+                status: if rec.event == "settled" { rec.status.clone() } else { "running".clone() },
+                detail: rec.detail.clone(),
+                exit_code: rec.exit_code,
+                started_at: rec.started_at,
+                finished_at: rec.finished_at,
+                durability: "",
+                spill_path: "",
+            })
+        } else {
+            out[idx].kind = rec.kind.clone()
+            out[idx].label = rec.label.clone()
+            if rec.event == "settled" {
+                out[idx].status = rec.status.clone()
+                out[idx].detail = rec.detail.clone()
+                out[idx].exit_code = rec.exit_code
+                out[idx].finished_at = rec.finished_at
+            }
+        }
+    }
+    out
+}
+
+/// `writ record <session-id|path> [--json]`: prints the run record of a stored session.
+pub fn cli_record(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let target: str = ""
+    let i = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--json" {
+            // always JSON; accepted for symmetry with `writ run --json`
+        } else if a == "--help" || a == "-h" {
+            let ok: bool = try {
+                std.sys.Stdio.write_out("writ record <session-id|path> [--json] — rebuild the run record (run record envelope) from a stored session log\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return if ok { 0u8 } else { 1u8 }
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("writ: unknown option ${a}")
+            return RUN_EXIT_USAGE
+        } else if target.len() == 0u64 {
+            target = a.clone()
+        } else {
+            std.sys.Stdio.eprintln("writ: record takes one session id or path (got ${target} and ${a})")
+            return RUN_EXIT_USAGE
+        }
+        i += 1u64
+    }
+    if target.len() == 0u64 {
+        std.sys.Stdio.eprintln("writ: record needs a session id or path (see writ record --help)")
+        return RUN_EXIT_USAGE
+    }
+    let path: str = if target.contains("/") {
+        if target.ends_with(".jsonl") { target.clone() } else { "${target}.jsonl" }
+    } else {
+        std.path.join(writ.session.session_dir_from_env(), "${target}.jsonl")
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        std.sys.Stdio.eprintln("writ: no session at ${path}")
+        return RUN_EXIT_USAGE
+    }
+    let events: Vec<writ.core.SessionEvent> = load_log_events(path.clone())
+    let id: str = if target.contains("/") { session_id_from_path(path.clone()) } else { target.clone() }
+    let rec: RunRecord = record_from_events(id, path.clone(), events)
+    let out: str = "${std.json.encode<RunRecord>(rec)}\n"
+    let ok: bool = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { RUN_EXIT_OK } else { RUN_EXIT_INTERNAL }
+}
