@@ -42,6 +42,8 @@ pub struct RunOptions {
     pub prompt_file: str = "",
     pub append_prompt: str = "",
     pub cwd: str = "",
+    /// `--profile <path>`: the profile JSON (`profile_path()` also reads it from the args).
+    pub profile: str = "",
     pub model: str = "",
     pub effort: str = "",
     /// `off` | `dangerous` | `all`; empty means the profile's `approval`.
@@ -211,6 +213,9 @@ pub fn parse_run_args(args: Vec<str>) -> RunOptions fails { RunArgError } {
             i += 1u64
         } else if a == "--cwd" {
             out.cwd = arg_value(args, i, a.clone())?
+            i += 1u64
+        } else if a == "--profile" {
+            out.profile = arg_value(args, i, a.clone())?
             i += 1u64
         } else if a == "--model" {
             out.model = arg_value(args, i, a.clone())?

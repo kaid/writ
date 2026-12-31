@@ -17,12 +17,13 @@ priv fn parse_ok(xs: [str]) -> Option<RunOptions> {
 }
 
 test "writ run parses its flags and rejects unknown or malformed ones" {
-    let o: RunOptions = parse_ok(["run", "--prompt", "hello", "--cwd", "/work", "--model", "vercel/x high",
+    let o: RunOptions = parse_ok(["run", "--prompt", "hello", "--cwd", "/work", "--profile", "/tmp/p.json", "--model", "vercel/x high",
         "--effort", "low", "--approval", "dangerous", "--approval-policy", "allow", "--max-steps", "5",
         "--max-wakes", "2", "--tag", "task=42", "--tag", "dispatch=7", "--json", "--events", "/tmp/e.ndjson",
         "--session", "s1", "--append-prompt", "/tmp/brief.md"]) ?? RunOptions {}
     assert o.prompt == "hello"
     assert o.cwd == "/work"
+    assert o.profile == "/tmp/p.json"
     assert o.model == "vercel/x high"
     assert o.effort == "low"
     assert o.approval == "dangerous" && o.approval_policy == "allow"
