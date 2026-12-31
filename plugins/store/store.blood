@@ -344,9 +344,6 @@ pub fn job_schema_version(path: str) -> u64 needs { std.sys.Fs } {
     let loaded: Result<u64, bsqlite.Error> = try {
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)
-        let _ = db.exec(SCHEMA)?
-        let _ = db.exec(JOB_SCHEMA)?
-        let _ = db.exec(SCHEMA_VERSION_SQL)?
         let rows = db.query("SELECT v FROM schema_meta WHERE k = 'schema_version'")?
         let v: u64 = if rows.len() == 0u64 {
             0u64

@@ -186,6 +186,12 @@ pub struct State {
     pub transcript_w: u64 = 0u64,
     pub transcript_content_w: u64 = 0u64,
     pub transcript_wm: ui.tokens.WidthMethod = .Unicode,
+    /// Render-layout cache key: a cheap fingerprint of everything the transcript projection
+    /// depends on, plus the column/viewport size it was built for.
+    pub transcript_cache_fp: u64 = 0u64,
+    pub transcript_cache_cols: u64 = 0u64,
+    pub transcript_cache_rows: u64 = 0u64,
+    pub transcript_cache_valid: bool = false,
     /// Mouse text selection: anchor/focus are inclusive cells in content coordinates.
     pub sel_active: bool = false,
     pub sel_valid: bool = false,
@@ -645,6 +651,38 @@ fn entry_tools_expanded(s: State, e: Entry) -> bool {
     if e.expand_override == 1i8 { return true }
     if e.expand_override == 0i8 { return false }
     s.expand_tools
+}
+
+priv fn layout_fp_mix(h: u64, v: u64) -> u64 {
+    (h * 131u64 + (v % 1_000_000_007u64)) % 1_000_000_007u64
+}
+
+/// Cheap scalar fingerprint of the transcript's layout inputs. Avoids copying or scanning large
+/// text: streams and tool results grow in length, flags change in place, and toggles flip bits.
+priv fn transcript_fingerprint(s: State, cols: u64, viewport: u64) -> u64 {
+    let h: u64 = 17u64
+    let h0: u64 = layout_fp_mix(layout_fp_mix(layout_fp_mix(h, cols), viewport), s.entries.len())
+    let h1: u64 = layout_fp_mix(layout_fp_mix(h0, if s.expand_tools { 1u64 } else { 0u64 }), if s.lang == "zh" { 1u64 } else { 0u64 })
+    let h2: u64 = layout_fp_mix(h1, s.shown_images.len())
+    let h3: u64 = h2
+    for img in s.shown_images {
+        h3 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h3, img.id.len()), img.cols), img.rows), img.id.len())
+    }
+    let h4: u64 = h3
+    for e in s.entries {
+        let f: u64 = (if e.running { 1u64 } else { 0u64 })
+            + (if e.is_error { 2u64 } else { 0u64 })
+            + (if e.streaming { 4u64 } else { 0u64 })
+            + (if e.show_reasoning { 8u64 } else { 0u64 })
+            + (if e.expand_override > 0i8 { 16u64 } else if e.expand_override < 0i8 { 32u64 } else { 0u64 })
+        let mi: u64 = if e.msg_index >= 0i64 { e.msg_index.to_u64() } else { 0u64 }
+        h4 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h4, e.who.len()), e.text.len()), e.id.len()), e.title.len()), e.reasoning.len())
+        h4 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h4, mi), f), e.images.len()), e.effort.len())
+        for img in e.images {
+            h4 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h4, img.id.len()), img.name.len()), img.width), img.height), img.bytes), img.media_type.len())
+        }
+    }
+    h4
 }
 
 /// Builds the screen-text projection of the transcript (including 2-cell left padding, entry
@@ -1714,21 +1752,39 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     let s_rows: u64 = suggestion_rows(s)
     let fixed_rows: u64 = 3u64 + in_rows + p_rows + s_rows
     let viewport: u64 = if rows > fixed_rows { rows - fixed_rows } else { 1u64 }
-    // With no scrollbar the text gets cols-4; an overflowing transcript reserves one scrollbar
-    // column, so rebuild at cols-5 for the exact bottom offset and the selection projection.
-    let w_no_bar: u64 = if cols > 4u64 { cols - 4u64 } else { 8u64 }
-    let hits_no: Vec<UndoHit> = []
-    let lines_no: Vec<str> = build_transcript_lines(s, w_no_bar, wm, mut hits_no)
-    let overflow: bool = lines_no.len() > viewport
-    let content_w: u64 = if overflow {
-        if cols > 5u64 { cols - 5u64 } else { 8u64 }
+    // The transcript projection is only rebuilt when its inputs (entries/flags/lang/images),
+    // width, or viewport height change. Spinner ticks, scrolling and prompt typing reuse it.
+    let fp: u64 = transcript_fingerprint(s, cols, viewport)
+    let reuse: bool = s.transcript_cache_valid && s.transcript_cache_cols == cols && s.transcript_cache_rows == viewport && s.transcript_cache_fp == fp
+    let content_h: u64 = if reuse {
+        s.transcript_lines.len()
     } else {
-        w_no_bar
+        // With no scrollbar the text gets cols-4; an overflowing transcript reserves one
+        // scrollbar column, so rebuild at cols-5 for the exact bottom offset and selection.
+        let w_no_bar: u64 = if cols > 4u64 { cols - 4u64 } else { 8u64 }
+        let hits_no: Vec<UndoHit> = []
+        let lines_no: Vec<str> = build_transcript_lines(s, w_no_bar, wm, mut hits_no)
+        let overflow0: bool = lines_no.len() > viewport
+        let content_w0: u64 = if overflow0 {
+            if cols > 5u64 { cols - 5u64 } else { 8u64 }
+        } else {
+            w_no_bar
+        }
+        let hits: Vec<UndoHit> = []
+        let lines: Vec<str> = if overflow0 { build_transcript_lines(s, content_w0, wm, mut hits) } else { lines_no }
+        if !overflow0 { hits = hits_no }
+        let ch: u64 = lines.len()
+        s.transcript_lines = lines
+        s.undo_hits = hits
+        s.transcript_content_w = content_w0
+        s.transcript_content_h = ch
+        s.transcript_cache_fp = fp
+        s.transcript_cache_cols = cols
+        s.transcript_cache_rows = viewport
+        s.transcript_cache_valid = true
+        ch
     }
-    let hits: Vec<UndoHit> = []
-    let lines: Vec<str> = if overflow { build_transcript_lines(s, content_w, wm, mut hits) } else { lines_no }
-    if !overflow { hits = hits_no }
-    let content_h: u64 = lines.len()
+    let overflow: bool = content_h > viewport
     let max_scroll: u64 = if content_h > viewport { content_h - viewport } else { 0u64 }
     let max_scroll32: u32 = if max_scroll > 4_294_967_295u64 { 4_294_967_295u32 } else { max_scroll.to_u32() }
     if s.follow_tail {
@@ -1743,11 +1799,8 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     s.transcript_content_h = content_h
     s.transcript_max_scroll = max_scroll
     s.transcript_scrollable = max_scroll > 0u64
-    s.transcript_lines = lines
-    s.transcript_content_w = content_w
     s.transcript_w = if overflow && cols > 0u64 { cols - 1u64 } else { cols }
     s.transcript_wm = wm
-    s.undo_hits = hits
     if !s.transcript_scrollable {
         s.scrollbar_hover = false
         s.scrollbar_dragging = false
@@ -2576,6 +2629,24 @@ fn is_interrupt_key(ev: terminal.Event) -> bool {
             if kind == terminal.KEY_RELEASE { return false }
             if code == terminal.KEY_ESCAPE { return (mods & tui.engine.KEY_MOD_MASK) == 0u8 }
             (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3)
+        },
+        _ => false,
+    }
+}
+
+/// Whether an interrupt key should cancel the running turn. An open panel (and its own
+/// bindings) or a modal confirmation/search consumes Esc first: the panel/modal closes or runs
+/// its action, and only a following Esc with nothing open cancels the turn.
+fn should_cancel_turn(s: State, ev: terminal.Event) -> bool {
+    if !s.busy || s.approval_id.len() > 0u64 { return false }
+    if s.panel != .None { return false }
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return false }
+            if code == terminal.KEY_ESCAPE && (mods & tui.engine.KEY_MOD_MASK) == 0u8 {
+                if s.undo_confirm_index >= 0i64 || s.hist_search_active { return false }
+            }
+            is_interrupt_key(ev)
         },
         _ => false,
     }
@@ -4192,7 +4263,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             // notice stays pending and is drained by the next user turn's loop.
                             let allowed: bool = max_wakes == 0u64 || wake_budget_load(poller_budget) < max_wakes
                             if allowed {
-                                let notices = writ.core.Jobs.take_notices("")
+                                let notices = writ.core.Jobs.take_notices(owner)
                                 if notices.len() > 0u64 {
                                     wake_budget_bump(poller_budget)
                                     let text: str = std.text.join(notices, "\n\n")
@@ -4240,11 +4311,11 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             let res: writ.core.ToolResult = writ.core.Tools.call(writ.core.ToolCall { id: task.id.clone(), name: task.tool.clone(), arguments: task.arguments.clone() })
                             let out: str = res.content.clone()
                             let killed: bool = writ.core.Jobs.cancel_requested(task.id)
+                            // The tool result is delivered once as the job result; appending it to
+                            // the ring as well would duplicate it in job_output/notices.
                             if killed {
-                                writ.core.Jobs.append(task.id, out, "stdout")
                                 writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.Some(out.clone()) })
                             } else if res.is_error {
-                                writ.core.Jobs.append(task.id, out, "stdout")
                                 writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Failed, detail: "tool error", exit_code: Option.None, result: Option.Some(out.clone()) })
                             } else {
                                 writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(out.clone()) })
@@ -4324,7 +4395,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         _ => return on_event(mut s, ev, rx, job_sink),
                     }
                 }
-                if s.busy && is_interrupt_key(ev) {
+                if should_cancel_turn(s, ev) {
                     request_cancel(cancel_flag)
                     s.status = tr(s.lang, "status.cancelling")
                     return .Redraw

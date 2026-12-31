@@ -273,3 +273,16 @@ test "SqliteJobMetadata implements the core job metadata seam" {
         }
     }
 }
+
+test "job_schema_version only reads: a fresh path reports 0 and is not stamped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-store-jobver")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+        assert job_schema_version(db_path) == 0u64
+        // Still unversioned after the query: opening a job store stamps the real schema.
+        assert job_schema_version(db_path) == 0u64
+        save_job(db_path, StoredJob { id: "bash-1", owner: "sess-1", kind: "bash", label: "x", status: "running", started_at: 1u64, log_path: "/tmp/jobs/bash-1.log" })?
+        assert job_schema_version(db_path) == SCHEMA_VERSION
+    }
+}

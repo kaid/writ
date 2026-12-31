@@ -251,6 +251,10 @@ test "capturing metadata store receives the register and settle records" {
         assert registered[0u64].log_path == "/tmp/writ-bg-test/bash-1.log"
         assert registered[0u64].kind == "bash"
         writ.core.Jobs.set_pid(id, 77u64)
+        let with_pid = writ.core.JobMetadataStore.list("sess-1")
+        assert with_pid.len() == 1u64
+        assert with_pid[0u64].pid == 77u64
+        assert with_pid[0u64].status == "running"
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Failed, detail: "exit code: 2", exit_code: Option.Some(2i64) })
         assert writ.core.Jobs.get(id) is .Some(info) && info.status is .Failed
         let settled = writ.core.JobMetadataStore.list("sess-1")
@@ -279,6 +283,39 @@ priv fn wait_terminal(owner: str, id: str, tries: u64) -> writ.core.JobInfo need
     match writ.core.Jobs.get(id) {
         .Some(info) => info,
         .None => writ.core.JobInfo { id: "" },
+    }
+}
+
+test "pump settlement persists the final job record and pid" {
+    provide {
+        writ.core.MemorySession,
+        CaptureStore,
+        TestSessionControl,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock = std.sys.Clock.Live,
+        writ.tools.BuiltinTools("/tmp"),
+        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+    } {
+        let started = writ.core.Tools.call(writ.core.ToolCall {
+            id: "s",
+            name: "bash",
+            arguments: r#"{"command":"printf 'bg-out\n'; exit 3","run_in_background":true}"#,
+        })
+        assert !started.is_error
+        assert started.content.contains("started background job bash-1")
+        let info = wait_terminal("sess-1", "bash-1", 120u64)
+        assert info.status is .Failed
+        let record = match writ.core.JobMetadataStore.get("bash-1") {
+            .Some(r) => r,
+            .None => writ.core.JobRecord { id: "" },
+        }
+        assert record.id == "bash-1"
+        assert record.status == "failed"
+        assert record.exit_code is .Some(3i64)
+        assert record.pid > 0u64
+        assert record.finished_at > 0u64
     }
 }
 
@@ -606,6 +643,12 @@ test "recover adopts durable records: history rows, live orphans and sidecar-set
         let read = writ.core.Jobs.read_at("bash-3", 0u64)
         assert read.chunks.len() == 1u64
         assert read.chunks[0u64].text == "orphan output\n"
+        // recovered terminal history stays history (no stale notice); the freshly settled dead
+        // orphan is the only pending completion notice.
+        let notices = writ.core.Jobs.take_notices("")
+        assert notices.len() == 1u64
+        assert notices[0u64].contains("bash-3")
+        assert !notices[0u64].contains("bash-1")
         // idempotent: nothing new is adopted twice
         assert writ.core.Jobs.recover("sess-1") == 0u64
         // new ids continue after the adopted ones

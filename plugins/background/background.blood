@@ -560,7 +560,7 @@ priv fn cancel_step(s: JobSlot, now: u64) -> JobSlot needs { std.sys.Process } {
 
 /// One pump pass: pull producer log files and settle detached process jobs whose process is gone.
 /// Attached jobs belong to their producer's wait loop until it settles or detaches them.
-priv fn pump_state(st: RegState) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.SessionStore } {
+priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.SessionStore, writ.core.JobMetadataStore } {
     let out: Vec<JobSlot> = []
     let events: Vec<writ.core.JobEvent> = st.events.clone()
     for s in st.slots {
@@ -578,6 +578,12 @@ priv fn pump_state(st: RegState) -> RegState needs { std.sys.Fs, std.sys.Process
             let next: JobSlot = settle_slot(drained, outcome, finished)
             events.push(writ.core.JobEvent.Settled { job: next.info.clone(), cause: settle_cause(next.info), awaited: false })
             record_job_event(next.info, "settled")
+            let log_path: str = if next.info.spill_path.len() > 0u64 {
+                next.info.spill_path.clone()
+            } else {
+                std.path.join(dir, "${next.info.id}.log")
+            }
+            writ.core.JobMetadataStore.save(record_of(next.info, next.pid, log_path, next.cursor))
             out.push(next)
         }
     }
@@ -668,12 +674,13 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
 
     fn set_pid(id: str, pid: u64) {
         if !config.enabled { return }
-        std.sync.Shared.with_mutex(state, { mut st =>
+        let record: Option<writ.core.JobRecord> = std.sync.Shared.with_mutex(state, { mut st =>
             let existing: Vec<JobSlot> = st.slots.clone()
             let out: Vec<JobSlot> = []
+            let found: Option<writ.core.JobRecord> = Option.None
             for s in existing {
                 if s.info.id == id {
-                    out.push(JobSlot {
+                    let updated: JobSlot = JobSlot {
                         info: s.info.clone(),
                         pid,
                         chunks: s.chunks.clone(),
@@ -684,13 +691,29 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                         result_delivered: s.result_delivered,
                         cancel: s.cancel,
                         kill_reason: s.kill_reason.clone(),
-                    })
+                        cancel_at: s.cancel_at,
+                        kill_sent: s.kill_sent,
+                        notice: s.notice.clone(),
+                        notice_taken: s.notice_taken,
+                    }
+                    let log_path: str = if updated.info.spill_path.len() > 0u64 {
+                        updated.info.spill_path.clone()
+                    } else {
+                        std.path.join(config.dir, "${updated.info.id}.log")
+                    }
+                    found = Option.Some(record_of(updated.info, pid, log_path, updated.cursor))
+                    out.push(updated)
                 } else {
                     out.push(s.clone())
                 }
             }
             st.slots = out
+            found
         })
+        match record {
+            .Some(rec) => writ.core.JobMetadataStore.save(rec),
+            .None => (),
+        }
     }
 
     fn append(id: str, text: str, channel: str) {
@@ -943,7 +966,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
     fn read(id: str) -> writ.core.JobRead {
         if !config.enabled { return writ.core.JobRead {} }
         std.sync.Shared.with_mutex(state, { mut st =>
-            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() })
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
             st.events = pumped.events.clone()
             let existing: Vec<JobSlot> = pumped.slots.clone()
             let out: Vec<JobSlot> = []
@@ -989,7 +1012,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
     fn read_at(id: str, from: u64) -> writ.core.JobRead {
         if !config.enabled { return writ.core.JobRead {} }
         std.sync.Shared.with_mutex(state, { mut st =>
-            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() })
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
             st.events = pumped.events.clone()
             match slot_of(pumped, id) {
                 .Some(s) => {
@@ -1075,7 +1098,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
     fn poll(owner: str) -> Vec<writ.core.JobEvent> {
         if !config.enabled { return [] }
         std.sync.Shared.with_mutex(state, { mut st =>
-            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() })
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
             st.slots = pumped.slots.clone()
             let pending: Vec<writ.core.JobEvent> = pumped.events.clone()
             let out: Vec<writ.core.JobEvent> = []
@@ -1092,7 +1115,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
     fn take_notices(owner: str) -> Vec<str> {
         if !config.enabled { return [] }
         std.sync.Shared.with_mutex(state, { mut st =>
-            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() })
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
             st.events = pumped.events.clone()
             let existing: Vec<JobSlot> = pumped.slots.clone()
             let out: Vec<JobSlot> = []
@@ -1160,18 +1183,37 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                 }
                 let base: JobSlot = JobSlot { info: info.clone(), pid: r.pid }
                 if r.finished_at > 0u64 || is_terminal(info.status) {
-                    // durable history: listable, never polled again
-                    out.push(base)
+                    // Durable history: listable, never polled again, and never re-delivered as a
+                    // fresh completion notice on a later turn.
+                    out.push(JobSlot {
+                        info: info.clone(),
+                        pid: r.pid,
+                        notice_taken: true,
+                        result_delivered: true,
+                    })
                     count += 1u64
                 } else if r.pid > 0u64 && alive(r.pid) {
                     // live orphan: the pump pulls its log and settles it when the process ends
                     out.push(base)
                     count += 1u64
                 } else {
-                    // dead while nobody watched: settle from the exit sidecar (exit unknown if absent)
+                    // Dead while nobody watched. A process-durable job (codemode/subagent) cannot
+                    // have survived the writ exit; a durable process job settles from its exit
+                    // sidecar (exit unknown if absent).
                     let pulled: JobSlot = pull_slot(base)
-                    let outcome: writ.core.JobOutcome = outcome_from_exit(pulled)
-                    out.push(settle_slot(pulled, outcome, now))
+                    let outcome: writ.core.JobOutcome = if r.durability == "process" && r.pid == 0u64 {
+                        writ.core.JobOutcome { status: .Failed, detail: "lost when writ exited", exit_code: Option.None, result: Option.None }
+                    } else {
+                        outcome_from_exit(pulled)
+                    }
+                    let settled: JobSlot = settle_slot(pulled, outcome, now)
+                    let log_path: str = if r.log_path.len() > 0u64 {
+                        r.log_path.clone()
+                    } else {
+                        std.path.join(config.dir, "${r.id}.log")
+                    }
+                    writ.core.JobMetadataStore.save(record_of(settled.info, settled.pid, log_path, settled.cursor))
+                    out.push(settled)
                     count += 1u64
                 }
             }

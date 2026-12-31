@@ -2080,3 +2080,78 @@ test "wake budget helpers reset, load and bump; a user submission asks for a ref
     let asked = match queued[0] { .Ask { text, .. } => text == "hello", _ => false }
     assert asked
 }
+
+test "esc closes an open panel or modal before cancelling the running turn" {
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+    let ctrl_c = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    let state = State { cwd: "/work", busy: true, input: tui.TextInputState.multiline() }
+    assert should_cancel_turn(state, esc)
+    assert should_cancel_turn(state, ctrl_c)
+
+    // Open panels consume Esc (and Ctrl-C) to close themselves first.
+    state.panel = .Jobs
+    assert !should_cancel_turn(state, esc)
+    assert !should_cancel_turn(state, ctrl_c)
+    state.panel = .Models
+    assert !should_cancel_turn(state, esc)
+    state.panel = .None
+
+    // Modal confirmation / history search consume Esc too.
+    state.undo_confirm_index = 2i64
+    assert !should_cancel_turn(state, esc)
+    assert should_cancel_turn(state, ctrl_c)
+    state.undo_confirm_index = -1i64
+    state.hist_search_active = true
+    assert !should_cancel_turn(state, esc)
+    state.hist_search_active = false
+
+    // Approval prompts already own Esc; non-busy turns never cancel.
+    state.approval_id = "a1"
+    assert !should_cancel_turn(state, esc)
+    state.approval_id = ""
+    state.busy = false
+    assert !should_cancel_turn(state, esc)
+}
+
+test "transcript layout cache reuses projection and invalidates on state or size changes" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.entries.push(Entry { who: "you", text: "question", msg_index: 0i64 })
+    let _ = on_ui(mut state, UiMsg.Done { text: "hello world" })
+    let app = tui.TestApp.new<UiMsg>(60u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_cache_valid
+    assert state.undo_hits.len() == 1u64
+    let fp0: u64 = state.transcript_cache_fp
+    let lines0: u64 = state.transcript_lines.len()
+    let rows0: u64 = state.transcript_content_h
+    // Same inputs: cache is reused (fingerprint unchanged) and undo hits are preserved.
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_cache_fp == fp0
+    assert state.transcript_lines.len() == lines0
+    assert state.transcript_content_h == rows0
+    assert state.undo_hits.len() == 1u64
+
+    // Growing streamed text invalidates the cache and reflows the projection.
+    let last: u64 = state.entries.len() - 1u64
+    state.entries[last].text.push("\nsecond line that wraps onto more rows when it grows longer than sixty columns")
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_cache_fp != fp0
+    assert state.transcript_content_h > rows0
+    let fp1: u64 = state.transcript_cache_fp
+
+    // Expanding tool cards invalidates the cache even without text changes.
+    state.entries.push(Entry { who: "tool", id: "t1", title: "bash echo", text: "a\nb\nc\nd\ne\nf\ng\nh\ni\nj", running: false })
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_cache_fp != fp1
+    let collapsed: u64 = state.transcript_content_h
+    state.expand_tools = true
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_content_h > collapsed
+    let fp2: u64 = state.transcript_cache_fp
+
+    // A narrower viewport invalidates and rewraps.
+    let app2 = tui.TestApp.new<UiMsg>(32u16, 16u16)
+    app2.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_cache_fp != fp2
+    assert state.transcript_content_h > collapsed
+}
