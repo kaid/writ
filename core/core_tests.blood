@@ -277,6 +277,7 @@ test "default loop streams text and tool events" {
                 .Reasoning { .. } => (),
                 .AssistantEnd { text } => assistant_ends.push(text.clone()),
                 .Steered { .. } => (),
+                .Notice { .. } => (),
                 .ModelUsage { .. } => (),
                 .Retrying { .. } => (),
                 .Progress { .. } => (),
@@ -324,6 +325,7 @@ test "default loop reports a denied tool without executing it" {
                 .Reasoning { .. } => (),
                 .AssistantEnd { .. } => (),
                 .Steered { .. } => (),
+                .Notice { .. } => (),
                 .ModelUsage { .. } => (),
                 .Retrying { .. } => (),
                 .Progress { .. } => (),
@@ -1234,5 +1236,35 @@ test "a message steered during the final reply keeps the turn alive for one more
         assert ms[2].role is Role.User
         assert ms[2].content == "second requirement"
         assert ms[3].content == "Echo: second requirement"
+    }
+}
+
+test "an injected wakeup prompt carries the job source and emits a Notice event" {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, EchoModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        AgentLoop.set_prompt_source("job")
+        let notices: Vec<str> = []
+        let texts: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "background job bash-1 finished",
+            "/work",
+            { ev => match ev {
+                .Notice { text } => notices.push(text.clone()),
+                .AssistantEnd { text } => texts.push(text.clone()),
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "Echo: background job bash-1 finished"
+        assert notices == ["background job bash-1 finished"]
+        assert texts == [report.text]
+        let ms = SessionStore.messages()
+        assert ms[0].source == "job"
+        assert ms[1].source == ""
+        // The source is consumed by that turn: the next prompt is human again.
+        let _ = AgentLoop.run_turn("normal question", "/work")?
+        let after = SessionStore.messages()
+        assert after[2].source == ""
+        assert after[2].role is Role.User
     }
 }

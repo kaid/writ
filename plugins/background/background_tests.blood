@@ -563,6 +563,7 @@ test "the agent loop drains a pending completion notice into the conversation at
         assert msgs[1u64].role is .User
         assert msgs[1u64].content.contains("background job bash-1 (bash: make) finished")
         assert msgs[1u64].content.contains("Output:\nbuilt")
+        assert msgs[1u64].source == "job"
         assert msgs[2u64].role is .Assistant
         // the notice was consumed, so another turn sees none
         let _ = writ.core.AgentLoop.run_turn("again", "/tmp")?

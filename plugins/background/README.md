@@ -70,6 +70,11 @@ read suppresses the notice. `Jobs.take_notices(owner)` hands the pending notices
   nothing else appends to the log mid-step;
 - **while idle**, the TUI poller wakes a follow-up turn with the notice text.
 
+Notice messages carry `Message.source = "job"` (the loop emits `LoopEvent.Notice` when it appends
+one). The TUI renders them as injected context (`who: "job"`), never as a human `›` bubble and
+never as an undo/rewind anchor; legacy logs from before this field are recognized by the notice's
+`background job … ) finished …` envelope. Human prompts keep an empty `source`.
+
 Settlement is also written to the append-only session log as a log-only `EVENT_JOB` record
 (`job/registered` on start, `job/settled` with status/detail/exit code/cause/awaited) through
 `SessionStore.append_event` — never by touching `.jsonl`. `writ.core.project_log` ignores

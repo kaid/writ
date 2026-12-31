@@ -5,7 +5,8 @@ namespace writ.tui
 
 @derive(std.Eq, std.Show)
 pub enum Job {
-    Ask { text: str, cwd: str },
+    /// Run one turn. `source` is "" for a human prompt, "job" for a wakeup notice.
+    Ask { text: str, cwd: str, source: str = "" },
     Reset,
     SetModel { spec: str },
     ListSessions,
@@ -31,6 +32,8 @@ pub enum UiMsg {
     Done { text: str },
     /// A user message submitted while a turn was busy was appended at a step boundary.
     UserSteer { text: str },
+    /// A job completion notice (injected context) was appended for the model.
+    JobNotice { text: str },
     /// A retryable failure is being retried after `delay_ms` (clears partial streamed output).
     Retrying { attempt: u64, max_retries: u64, delay_ms: u64, message: str },
     Failed { message: str, kind: writ.core.ModelErrorKind = .Unknown, retryable: bool = false },
@@ -705,6 +708,10 @@ priv fn build_transcript_lines(s: State, content_w: u64, method: ui.tokens.Width
                 push_image_text_lines(mut out, s, img, w, method)
             }
             out.push("")
+        } else if e.who == "job" {
+            out.push("")
+            push_wrapped_prefixed(mut out, "⚙ ${e.text}", w, method)
+            out.push("")
         } else if e.who == "tool" {
             let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
             let state_word: str = if e.running { tr(s.lang, "tool.running") } else if e.is_error { tr(s.lang, "tool.failed") } else { tr(s.lang, "tool.done") }
@@ -1245,6 +1252,10 @@ fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
                         draw_entry_images(mut v, s, e, eth)
                     }
                 }
+            } else if e.who == "job" {
+                v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
+                    v.text_untrusted("⚙ ${e.text}", .{ wrap: true, width: .Fill, foreground: th.quiet.foreground, dim: true })
+                }
             } else if e.who == "tool" {
                 let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
                 let marker_fg = if e.running { eth.accent.foreground } else if e.is_error { eth.danger.foreground } else { eth.ok.foreground }
@@ -1321,6 +1332,12 @@ fn tool_title(name: str, arguments: str) -> str {
     name.clone()
 }
 
+/// Legacy logs (written before `Message.source` existed) recorded job completion notices as
+/// plain user messages. Recognize their exact envelope so replay never offers them as human turns.
+fn looks_like_job_notice(text: str) -> bool {
+    text.starts_with("background job ") && text.contains(") finished ")
+}
+
 fn entries_from_messages(msgs: Vec<writ.core.Message>) -> Vec<Entry> {
     let entries: Vec<Entry> = []
     let pending: Vec<writ.core.ToolCall> = []
@@ -1328,7 +1345,14 @@ fn entries_from_messages(msgs: Vec<writ.core.Message>) -> Vec<Entry> {
         let msg = msgs[idx]
         let midx: i64 = idx.to_i64()
         match msg.role {
-            .User => entries.push(Entry { who: "you", text: msg.content.clone(), msg_index: midx, images: msg.images.clone() }),
+            .User => {
+                if msg.source == "job" || looks_like_job_notice(msg.content) {
+                    // Injected completion notice: not a human turn, no rewind anchor.
+                    entries.push(Entry { who: "job", text: msg.content.clone(), images: msg.images.clone() })
+                } else {
+                    entries.push(Entry { who: "you", text: msg.content.clone(), msg_index: midx, images: msg.images.clone() })
+                }
+            },
             .Assistant => {
                 if msg.tool_calls.len() > 0u64 {
                     for tc in msg.tool_calls {
@@ -3692,6 +3716,12 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.status = tr(s.lang, "status.thinking")
             .Redraw
         },
+        .JobNotice { text } => {
+            // Injected job completion notice: rendered as context, never as a user turn.
+            s.entries.push(Entry { who: "job", text })
+            s.follow_tail = true
+            .Redraw
+        },
         .Reasoning { text } => {
             if s.streaming && s.entries.len() > 0u64 && s.entries[s.entries.len() - 1u64].streaming {
                 let idx: u64 = s.entries.len() - 1u64
@@ -4162,8 +4192,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = ui_sink.send(UiMsg.ModelChanged { model: label, message: msg, context_window: writ.core.ModelSwitch.context_window() })
                         let _ = waker.wake()
                     },
-                    .Ask { text, cwd: job_cwd } => {
+                    .Ask { text, cwd: job_cwd, source } => {
                         busy_set(worker_busy, true)
+                        writ.core.AgentLoop.set_prompt_source(source)
                         let outcome: Result<writ.core.TurnReport, writ.core.LoopError> = try {
                             Result.Ok(writ.core.AgentLoop.run_turn_stream(
                                 text,
@@ -4174,6 +4205,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                         .Reasoning { delta } => UiMsg.Reasoning { text: delta.clone() },
                                         .AssistantEnd { text } => UiMsg.AssistantEnd { text: text.clone() },
                                         .Steered { text } => UiMsg.UserSteer { text: text.clone() },
+                                        .Notice { text } => UiMsg.JobNotice { text: text.clone() },
                                         .ModelUsage { usage } => UiMsg.ModelUsage { usage },
                                         .Progress { tokens, messages } => UiMsg.Usage { tokens, messages },
                                         .Compacted { before_tokens, after_tokens, before_messages, after_messages } => UiMsg.Compacted {
@@ -4305,8 +4337,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         if notices.len() > 0u64 {
                             wake_budget_bump(poller_budget)
                             let text: str = std.text.join(notices, "\n\n")
-                            let _ = poll_sink.send(UiMsg.Notice { text: text.clone() })
-                            let _ = job_sink.send(Job.Ask { text: text.clone(), cwd: cwd.clone() })
+                            let _ = job_sink.send(Job.Ask { text, cwd: cwd.clone(), source: "job" })
                             let _ = waker.wake()
                         }
                     }

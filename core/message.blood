@@ -54,6 +54,10 @@ pub struct Message {
     /// Image attachments carried by a user or tool message. `content` stays the text part; the
     /// session log stores only these content-addressed references, never base64.
     @std.Json(omit_empty: true) pub images: Vec<ImageRef> = [],
+    /// Producer of a user-role message: empty for a human prompt, `job` for a background-job
+    /// completion notice injected by the loop. Consumers use it to tell injected context from
+    /// human-authored turns (the TUI must not render them as user bubbles or offer undo).
+    @std.Json(omit_empty: true) pub source: str = "",
 }
 
 /// One context file (AGENTS.md and friends) included by the prompt builder.

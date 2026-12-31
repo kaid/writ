@@ -210,7 +210,7 @@ test "worker task runs the core loop and reports through the ui channel" {
                     std.sync.ChannelClosed { .. } => Option.None,
                 }
                 match got {
-                    .Some(.Ask { text, cwd }) => {
+                    .Some(.Ask { text, cwd, .. }) => {
                         let outcome: Result<writ.core.TurnReport, writ.core.LoopError> = try {
                             Result.Ok(writ.core.AgentLoop.run_turn(text, cwd)?)
                         } catch {
@@ -260,6 +260,7 @@ test "worker task runs the core loop and reports through the ui channel" {
             .Reasoning { .. } => false,
             .AssistantEnd { .. } => false,
             .UserSteer { .. } => false,
+            .JobNotice { .. } => false,
             .Retrying { .. } => false,
             .Retry => false,
             .CancelFailed => false,
@@ -2206,4 +2207,31 @@ test "job wakeup turns are suppressed while a turn is busy or quiet" {
     assert !wake_allowed(true, false, 2u64, 2u64)
     assert !wake_allowed(false, false, 0u64, 0u64)
     assert !wake_allowed(true, true, 0u64, 0u64)
+}
+
+test "job completion notices replay as injected context, not undoable user messages" {
+    let msgs: Vec<writ.core.Message> = [
+        writ.core.Message { role: .User, content: "real question" },
+        writ.core.Message { role: .Assistant, content: "answer" },
+        writ.core.Message { role: .User, content: "background job bash-1 (bash: make) finished [status: completed]. Output:\nok", source: "job" },
+        // Legacy log written before `source` existed: recognized by its envelope.
+        writ.core.Message { role: .User, content: "background job bash-2 (bash: ls) finished [status: completed]. Output:\nok" },
+        writ.core.Message { role: .User, content: "background job search: how do jobs work?" },
+    ]
+    let entries = entries_from_messages(msgs)
+    assert entries.len() == 5u64
+    assert entries[0].who == "you" && entries[0].msg_index == 0i64
+    assert entries[2].who == "job" && entries[2].msg_index == -1i64
+    assert entries[3].who == "job" && entries[3].msg_index == -1i64
+    // A human message merely mentioning background jobs stays a user turn.
+    assert entries[4].who == "you" && entries[4].msg_index == 4i64
+
+    // Live notices render as their own block and produce no undo hit.
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut state, UiMsg.JobNotice { text: "background job bash-3 (bash: make) finished [status: completed]" }) is .Redraw
+    assert state.entries[0].who == "job"
+    let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.undo_hits.len() == 0u64
+    assert app.contains("background job bash-3")
 }
