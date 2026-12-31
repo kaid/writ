@@ -583,7 +583,7 @@ test "compaction skips a single turn with no safe user boundary" {
     }
 }
 
-test "failed turn rolls back partial session messages" {
+test "failed turn keeps committed tool progress instead of hiding the whole turn" {
     provide { NoJobs, MemorySession, EchoToolOnly, MinimalPrompt, FailSecondModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, DefaultInbox, AllowAllInput, NoTurnStopping, NoToolPruner, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "previous" })
         SessionStore.append(Message { role: Role.Assistant, content: "answer" })
@@ -595,13 +595,25 @@ test "failed turn rolls back partial session messages" {
         }
         assert failed
         let msgs = SessionStore.messages()
-        assert msgs.len() == 2u64
+        assert msgs.len() == 5u64
         assert msgs[0].content == "previous"
         assert msgs[1].content == "answer"
+        assert msgs[2].content == "new task"
+        assert msgs[3].role is Role.Assistant
+        assert msgs[3].tool_calls.len() == 1u64
+        assert msgs[4].role is Role.Tool
+        // No rollback shadow: committed progress stays visible on resume.
+        let saw_rollback = false
+        for ev in SessionStore.events() {
+            if ev.kind == "shadow" && ev.shadow is .Some(sm) {
+                if sm.reason == "rollback" { saw_rollback = true }
+            }
+        }
+        assert !saw_rollback
     }
 }
 
-test "cancelled tool turn rolls back partial session messages" {
+test "cancelled tool turn keeps committed tool progress after a tool step" {
     provide { NoJobs, MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, DefaultInbox, AllowAllInput, NoTurnStopping, NoToolPruner, std.sys.Clock = std.sys.Clock.Live } {
         SessionStore.append(Message { role: Role.User, content: "before" })
         let stop: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
@@ -622,9 +634,49 @@ test "cancelled tool turn rolls back partial session messages" {
         }
         assert was_cancelled
         let msgs = SessionStore.messages()
+        // The user prompt and the completed tool step stay visible on resume.
+        assert msgs.len() == 4u64
+        assert msgs[0].content == "before"
+        assert msgs[1].content == "cancel me"
+        assert msgs[2].role is Role.Assistant
+        assert msgs[3].role is Role.Tool
+        assert msgs[3].content == "echo(from-model)"
+        std.sync.Shared.release_mutex(move stop)
+    }
+}
+
+test "a cancelled turn with no model reply still rolls back its opening prompt" {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, EchoModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, DefaultInbox, AllowAllInput, NoTurnStopping, NoToolPruner, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "before" })
+        let stop: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+        let was_cancelled: bool = try {
+            let _ = AgentLoop.run_turn_stream(
+                "never sent",
+                "/work",
+                { ev => match ev {
+                    .UserMessage { .. } => { let _ = std.sync.Shared.with_mutex(stop, { mut v => v = 1u64 }) },
+                    _ => (),
+                } },
+                { => std.sync.Shared.with_mutex(stop, { v => v != 0u64 }) },
+                { _req => true },
+            )?
+            false
+        } catch {
+            LoopError { cancelled, .. } => cancelled,
+        }
+        assert was_cancelled
+        let msgs = SessionStore.messages()
         assert msgs.len() == 1u64
         assert msgs[0].content == "before"
         std.sync.Shared.release_mutex(move stop)
+        // Rollback shadow hides the uncommitted prompt/claim.
+        let saw_rollback = false
+        for ev in SessionStore.events() {
+            if ev.kind == "shadow" && ev.shadow is .Some(sm) {
+                if sm.reason == "rollback" { saw_rollback = true }
+            }
+        }
+        assert saw_rollback
     }
 }
 
@@ -829,7 +881,7 @@ test "session history rewinds only at user boundaries" {
     }
 }
 
-test "tool loop stops at configured max steps and rolls back the turn" {
+test "tool loop stops at configured max steps and keeps committed steps" {
     provide { NoJobs, MemorySession, EchoToolOnly, MinimalPrompt, ScriptedToolModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, DefaultInbox, AllowAllInput, NoTurnStopping, NoToolPruner, std.sys.Clock = std.sys.Clock.Live } {
         AgentLoop.set_max_steps(1u64)
         let failed: bool = try {
@@ -839,7 +891,11 @@ test "tool loop stops at configured max steps and rolls back the turn" {
             LoopError { message, .. } => message.contains("1-step limit"),
         }
         assert failed
-        assert SessionStore.len() == 0u64
+        let msgs = SessionStore.messages()
+        assert msgs.len() == 3u64
+        assert msgs[0].content == "loop forever"
+        assert msgs[1].role is Role.Assistant
+        assert msgs[2].role is Role.Tool
     }
 }
 

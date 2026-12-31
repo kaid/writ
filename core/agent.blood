@@ -824,10 +824,19 @@ priv fn run_loop(
     match outcome {
         .Ok(report) => report,
         .Err(err) => {
-            // Append-only rollback: hide every event appended during the failed turn (including
-            // any compaction checkpoint) without deleting original log events.
+            // Append-only rollback only when the turn produced no durable conversation progress
+            // (e.g. the opening prompt failed on the first model call): hide the prompt/claim so
+            // a retry does not duplicate it. Once an assistant reply or tool result has been
+            // committed, the work is real progress — a late failure or cancellation (including
+            // shutting writ down mid-turn) must not hide an entire long turn on the next resume.
             let current: Vec<SessionEvent> = SessionStore.events()
-            if max_event_seq(current) is .Some(last_seq) {
+            let has_progress = for ev in current.clone() {
+                if ev.seq < baseline_seq { continue }
+                if ev.kind == EVENT_MESSAGE && ev.message is .Some(m) {
+                    if m.role is .Assistant || m.role is .Tool { break true }
+                }
+            } else { false }
+            if !has_progress && max_event_seq(current) is .Some(last_seq) {
                 if last_seq >= baseline_seq {
                     let mark: ShadowMark = ShadowMark {
                         from_seq: baseline_seq,
