@@ -1,0 +1,311 @@
+/// SQLite-backed metadata/cache storage. The JSONL session event log remains the canonical
+/// append-only conversation truth; these tables hold rebuildable metadata, provider model
+/// catalogs, session indexes and per-session preferences.
+namespace writ.store
+
+/// One cached provider catalog entry.
+pub struct StoredModel {
+    pub model: str = "",
+    pub label: str = "",
+    pub context_window: u64 = 0u64,
+    pub input_modalities: Vec<str> = [],
+}
+
+/// Cached catalog for one provider route.
+pub struct StoredCatalog {
+    pub fetched_at_ns: u64 = 0u64,
+    pub models: Vec<StoredModel> = [],
+}
+
+/// Derived metadata for one session JSONL file.
+pub struct StoredSession {
+    pub id: str = "",
+    pub path: str = "",
+    pub messages: u64 = 0u64,
+    pub tokens: u64 = 0u64,
+    pub updated_at_ns: u64 = 0u64,
+}
+
+/// Per-session model/effort preferences.
+pub struct StoredPrefs {
+    pub provider: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+}
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS model_cache_meta(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS model_cache(provider TEXT NOT NULL, position INTEGER NOT NULL, model TEXT NOT NULL, label TEXT NOT NULL, context_window INTEGER NOT NULL, input_modalities TEXT NOT NULL, PRIMARY KEY(provider, model)); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, path TEXT NOT NULL, messages INTEGER NOT NULL, tokens INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS session_prefs(session_id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL);"
+
+/// Default metadata database path: WRIT_STORE_DB, else `$HOME/.writ/writ.db`.
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("WRIT_STORE_DB") is .Some(v) {
+        let t: str = v.trim().clone()
+        if t.len() > 0u64 { return t }
+    }
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".writ/writ.db")
+}
+
+priv fn text_val(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+/// Replace one provider's cached model catalog.
+pub fn save_model_catalog(path: str, provider: str, fetched_at_ns: u64, models: Vec<StoredModel>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec_params("DELETE FROM model_cache WHERE provider = ?", [text_val(provider)])?
+    let position: i64 = 0i64
+    for m in models {
+        let mods: str = std.json.encode<Vec<str>>(m.input_modalities)
+        let _ = db.exec_params(
+            "INSERT INTO model_cache(provider, position, model, label, context_window, input_modalities) VALUES(?, ?, ?, ?, ?, ?)",
+            [text_val(provider), .Int(position), text_val(m.model), text_val(m.label), .Int(m.context_window.to_i64()), text_val(mods)],
+        )?
+        position += 1i64
+    }
+    let _ = db.exec_params(
+        "INSERT INTO model_cache_meta(provider, fetched_at_ns) VALUES(?, ?) ON CONFLICT(provider) DO UPDATE SET fetched_at_ns = excluded.fetched_at_ns",
+        [text_val(provider), .Int(fetched_at_ns.to_i64())],
+    )?
+}
+
+/// Load one provider's cached model catalog. `None` when missing.
+pub fn load_model_catalog(path: str, provider: str) -> Option<StoredCatalog> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let meta = db.query_params("SELECT fetched_at_ns FROM model_cache_meta WHERE provider = ?", [text_val(provider)])?
+    if meta.len() == 0u64 { return Option.None }
+    let fetched_raw: u64 = match meta.cell(0u64, 0u64) {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }.to_u64()
+    let rows = db.query_params(
+        "SELECT model, label, context_window, input_modalities FROM model_cache WHERE provider = ? ORDER BY position",
+        [text_val(provider)],
+    )?
+    let models: Vec<StoredModel> = []
+    let i = 0u64
+    while i < rows.len() {
+        let model: str = match rows.cell(i, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+        let label: str = match rows.cell(i, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+        let window: u64 = match rows.cell(i, 2u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }.to_u64()
+        let mods_raw: str = match rows.cell(i, 3u64) { .Some(v) => v.as_str() ?? "[]", .None => "[]" }
+        let mods: Vec<str> = try { std.json.decode<Vec<str>>(mods_raw)? } catch { err => { let _ = err; [] } }
+        if model.len() > 0u64 {
+            models.push(StoredModel { model, label, context_window: window, input_modalities: mods })
+        }
+        i += 1u64
+    }
+    Option.Some(StoredCatalog { fetched_at_ns: fetched_raw, models })
+}
+
+/// Insert or update a session's derived metadata.
+pub fn upsert_session(path: str, meta: StoredSession) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec_params(
+        "INSERT INTO sessions(id, path, messages, tokens, updated_at_ns) VALUES(?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET path = excluded.path, messages = excluded.messages, tokens = excluded.tokens, updated_at_ns = excluded.updated_at_ns",
+        [text_val(meta.id), text_val(meta.path), .Int(meta.messages.to_i64()), .Int(meta.tokens.to_i64()), .Int(meta.updated_at_ns.to_i64())],
+    )?
+}
+
+/// List indexed sessions, newest id first (matches the session panel ordering).
+pub fn list_sessions(path: str) -> Vec<StoredSession> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let rows = db.query("SELECT id, path, messages, tokens, updated_at_ns FROM sessions ORDER BY id DESC")?
+    let out: Vec<StoredSession> = []
+    let i = 0u64
+    while i < rows.len() {
+        let id: str = match rows.cell(i, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+        let sess_path: str = match rows.cell(i, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+        let messages: u64 = match rows.cell(i, 2u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }.to_u64()
+        let tokens: u64 = match rows.cell(i, 3u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }.to_u64()
+        let updated: u64 = match rows.cell(i, 4u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }.to_u64()
+        if id.len() > 0u64 {
+            out.push(StoredSession { id, path: sess_path, messages, tokens, updated_at_ns: updated })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Remove a session and its preferences from the metadata index. Returns true when a session
+/// row was removed.
+pub fn remove_session(path: str, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let removed: i64 = db.exec_params("DELETE FROM sessions WHERE id = ?", [text_val(id)])?
+    let _ = db.exec_params("DELETE FROM session_prefs WHERE session_id = ?", [text_val(id)])?
+    removed > 0i64
+}
+
+/// Save per-session provider/model/effort preferences.
+pub fn save_session_prefs(path: str, session_id: str, prefs: StoredPrefs) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let _ = db.exec_params(
+        "INSERT INTO session_prefs(session_id, provider, model, effort) VALUES(?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET provider = excluded.provider, model = excluded.model, effort = excluded.effort",
+        [text_val(session_id), text_val(prefs.provider), text_val(prefs.model), text_val(prefs.effort)],
+    )?
+}
+
+/// Load per-session preferences; `None` when the session has no saved row.
+pub fn load_session_prefs(path: str, session_id: str) -> Option<StoredPrefs> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let rows = db.query_params("SELECT provider, model, effort FROM session_prefs WHERE session_id = ?", [text_val(session_id)])?
+    if rows.len() == 0u64 { return Option.None }
+    let provider: str = match rows.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+    let model: str = match rows.cell(0u64, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+    let effort: str = match rows.cell(0u64, 2u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+    Option.Some(StoredPrefs { provider, model, effort })
+}
+
+/// SQLite-backed metadata layer for writ.core.SessionMetadata and writ.core.ModelCatalogCache.
+/// Every operation is best-effort: when SQLite cannot be opened/read/written the layer returns
+/// the inert fallback (empty/false/None), letting callers use their legacy JSON files.
+pub layer SqliteMetadataStore(move db_path: str): writ.core.SessionMetadata, writ.core.ModelCatalogCache needs { std.sys.Fs } {
+    fn list() -> Vec<writ.core.SessionIndexEntry> {
+        let loaded: Result<Vec<StoredSession>, bsqlite.Error> = try {
+            Result.Ok(list_sessions(db_path)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let out: Vec<writ.core.SessionIndexEntry> = []
+        match loaded {
+            .Ok(rows) => {
+                for r in rows {
+                    out.push(writ.core.SessionIndexEntry {
+                        id: r.id.clone(),
+                        path: r.path.clone(),
+                        messages: r.messages,
+                        tokens: r.tokens,
+                        updated_at_ns: r.updated_at_ns,
+                    })
+                }
+            },
+            .Err(err) => { let _ = err },
+        }
+        out
+    }
+
+    fn upsert(entry: writ.core.SessionIndexEntry) {
+        let saved: Result<(), bsqlite.Error> = try {
+            upsert_session(db_path, StoredSession {
+                id: entry.id.clone(),
+                path: entry.path.clone(),
+                messages: entry.messages,
+                tokens: entry.tokens,
+                updated_at_ns: entry.updated_at_ns,
+            })?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match saved {
+            .Ok(_) => (),
+            .Err(err) => { let _ = err },
+        }
+    }
+
+    fn remove(id: str) -> bool {
+        let removed: Result<bool, bsqlite.Error> = try {
+            Result.Ok(remove_session(db_path, id)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match removed {
+            .Ok(v) => v,
+            .Err(err) => { let _ = err; false },
+        }
+    }
+
+    fn load_prefs(session_id: str) -> Option<writ.core.ModelPrefs> {
+        let loaded: Result<Option<StoredPrefs>, bsqlite.Error> = try {
+            Result.Ok(load_session_prefs(db_path, session_id)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match loaded {
+            .Ok(opt) => match opt {
+                .Some(p) => Option.Some(writ.core.ModelPrefs { provider: p.provider.clone(), model: p.model.clone(), effort: p.effort.clone() }),
+                .None => Option.None,
+            },
+            .Err(err) => { let _ = err; Option.None },
+        }
+    }
+
+    fn save_prefs(session_id: str, prefs: writ.core.ModelPrefs) -> bool {
+        let saved: Result<(), bsqlite.Error> = try {
+            save_session_prefs(db_path, session_id, StoredPrefs {
+                provider: prefs.provider.clone(),
+                model: prefs.model.clone(),
+                effort: prefs.effort.clone(),
+            })?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match saved {
+            .Ok(_) => true,
+            .Err(err) => { let _ = err; false },
+        }
+    }
+
+    fn load(provider: str) -> Option<writ.core.CachedModelCatalog> {
+        let loaded: Result<Option<StoredCatalog>, bsqlite.Error> = try {
+            Result.Ok(load_model_catalog(db_path, provider)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match loaded {
+            .Ok(opt) => match opt {
+                .Some(c) => {
+                    let models: Vec<writ.core.ModelChoice> = []
+                    for m in c.models {
+                        models.push(writ.core.ModelChoice {
+                            provider: provider.clone(),
+                            model: m.model.clone(),
+                            label: m.label.clone(),
+                            context_window: m.context_window,
+                            input_modalities: m.input_modalities.clone(),
+                        })
+                    }
+                    Option.Some(writ.core.CachedModelCatalog { fetched_at_ns: c.fetched_at_ns, models })
+                },
+                .None => Option.None,
+            },
+            .Err(err) => { let _ = err; Option.None },
+        }
+    }
+
+    fn save(provider: str, fetched_at_ns: u64, models: Vec<writ.core.ModelChoice>) -> bool {
+        let stored: Vec<StoredModel> = []
+        for m in models {
+            stored.push(StoredModel {
+                model: m.model.clone(),
+                label: m.label.clone(),
+                context_window: m.context_window,
+                input_modalities: m.input_modalities.clone(),
+            })
+        }
+        let saved: Result<(), bsqlite.Error> = try {
+            save_model_catalog(db_path, provider, fetched_at_ns, stored)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match saved {
+            .Ok(_) => true,
+            .Err(err) => { let _ = err; false },
+        }
+    }
+}

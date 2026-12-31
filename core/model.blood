@@ -10,6 +10,7 @@ pub enum ModelErrorKind {
     Network,
     Server,
     Cancelled,
+    ContextOverflow,
 }
 
 @derive(std.Show, std.Eq)
@@ -80,6 +81,8 @@ pub struct ModelChoice {
     pub model: str,
     pub effort: str = "",
     pub label: str = "",
+    /// Model context window in tokens declared by the provider catalog (0 = unknown).
+    pub context_window: u64 = 0u64,
     /// Input modalities the provider catalog declares for this model (for example `["text",
     /// "image"]`). Empty means the provider does not say.
     pub input_modalities: Vec<str> = [],

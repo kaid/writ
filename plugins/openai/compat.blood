@@ -42,6 +42,61 @@ pub fn rules_from_map(map: std.Map<str, Vec<str>>) -> Vec<EffortRule> {
     out
 }
 
+/// A model-scoped context-window rule. `pattern` is an exact model id or a `*`/`?` glob.
+pub struct ContextRule {
+    pub pattern: str = "*",
+    pub context_window: u64 = 0u64,
+}
+
+/// Convert the JSON-friendly `{ "model-or-glob": tokens }` map into context-window rules.
+pub fn context_rules_from_map(map: std.Map<str, u64>) -> Vec<ContextRule> {
+    let out: Vec<ContextRule> = []
+    for pair in std.Map.entries(map) {
+        let pattern: str = pair.0.trim().clone()
+        if pattern.len() == 0u64 { continue }
+        if pair.1 < 4096u64 || pair.1 > 16_000_000u64 { continue }
+        out.push(ContextRule { pattern, context_window: pair.1 })
+    }
+    out
+}
+
+/// Resolve an explicit config context-window rule: exact id, then the most specific glob.
+/// Case-insensitive like effort rules, because model ids vary by case.
+pub fn configured_context_window(model: str, rules: Vec<ContextRule>) -> Option<u64> {
+    let lower_model: str = std.text.lower(model.trim())
+    let best: u64 = 0u64
+    let best_score: u64 = 0u64
+    let matched: bool = false
+    for rule in rules {
+        if rule.context_window < 4096u64 || rule.context_window > 16_000_000u64 { continue }
+        let pattern: str = std.text.lower(rule.pattern.trim())
+        if pattern.len() == 0u64 { continue }
+        if pattern == lower_model {
+            return Option.Some(rule.context_window)
+        }
+        if pattern.contains("*") || pattern.contains("?") {
+            if glob_match(pattern, lower_model) {
+                let score: u64 = pattern_specificity(pattern)
+                if !matched || score > best_score {
+                    matched = true
+                    best_score = score
+                    best = rule.context_window
+                }
+            }
+        }
+    }
+    if matched { return Option.Some(best) }
+    Option.None
+}
+
+/// Resolve a model's context window from explicit config rules, then the provider fallback.
+pub fn context_window_for_model(model: str, fallback: u64, rules: Vec<ContextRule>) -> u64 {
+    match configured_context_window(model, rules) {
+        .Some(w) => w,
+        .None => fallback,
+    }
+}
+
 /// Canonical effort levels, from no reasoning to the largest budget.
 pub fn canonical_efforts() -> Vec<str> {
     ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -363,6 +418,10 @@ pub struct ApiModel {
     pub tags: Vec<str> = [],
     /// Input/output modalities (Vercel AI Gateway publishes `modalities.input`).
     pub modalities: Option<ApiModalities> = .None,
+    /// Vercel AI Gateway publishes the model context window directly.
+    @std.Json(rename: "context_window") pub context_window: Option<u64> = .None,
+    /// Some OpenAI-compatible catalogs use `context_length`.
+    @std.Json(rename: "context_length") pub context_length: Option<u64> = .None,
 }
 
 @derive(std.Json)
@@ -374,6 +433,7 @@ pub struct ApiModelsResponse {
 struct CachedModelChoice {
     pub model: str = "",
     pub label: str = "",
+    @std.Json(rename: "contextWindow") pub context_window: u64 = 0u64,
     @std.Json(omit_empty: true, rename: "inputModalities") pub input_modalities: Vec<str> = [],
 }
 
@@ -431,6 +491,8 @@ pub struct OpenAiConfig {
     pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
     /// Model context window in tokens (0 uses the core default).
     pub context_window: u64 = 0u64,
+    /// Optional per-model context-window overrides (`model-or-glob` -> tokens).
+    pub context_rules: Vec<ContextRule> = [],
     /// Extra model ids merged into `/model`.
     pub models: Vec<str> = [],
     /// Persistent disk cache path for the model catalog (empty disables).
@@ -714,9 +776,23 @@ priv fn is_quota_text(detail: str) -> bool {
         || lower.contains("gousagelimiterror")
 }
 
+priv fn is_context_overflow_text(detail: str) -> bool {
+    let lower: str = std.text.lower(detail)
+    lower.contains("context_length_exceeded")
+        || lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("reduce the length of the messages")
+        || lower.contains("exceeds the context limit")
+}
+
 /// Maps an HTTP error status/body to writ.core's structured error class.
 priv fn classify_http(status: u16, detail: str) -> (writ.core.ModelErrorKind, bool) {
     let quota: bool = is_quota_text(detail)
+    if is_context_overflow_text(detail) { return (writ.core.ModelErrorKind.ContextOverflow, false) }
     if status == 402u16 { return (writ.core.ModelErrorKind.Quota, false) }
     if status == 401u16 { return (writ.core.ModelErrorKind.Auth, false) }
     if status == 403u16 {
@@ -736,6 +812,7 @@ priv fn classify_http(status: u16, detail: str) -> (writ.core.ModelErrorKind, bo
 /// Maps a provider error payload / SSE error frame (no HTTP status) to a structured class.
 priv fn classify_error_text(message: str) -> (writ.core.ModelErrorKind, bool) {
     if is_quota_text(message) { return (writ.core.ModelErrorKind.Quota, false) }
+    if is_context_overflow_text(message) { return (writ.core.ModelErrorKind.ContextOverflow, false) }
     let lower: str = std.text.lower(message)
     if lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("too many requests")
         || lower.contains("overloaded") {
@@ -868,6 +945,13 @@ priv fn build_models_request(cfg: OpenAiConfig) -> http.ClientRequest fails { wr
     })
 }
 
+priv fn valid_window(raw: Option<u64>) -> u64 {
+    if raw is .Some(v) {
+        if v >= 4096u64 && v <= 16_000_000u64 { return v }
+    }
+    0u64
+}
+
 priv fn fetch_remote_models(cfg: OpenAiConfig) -> Vec<writ.core.ModelChoice> needs { http.Client } {
     let request_opt: Option<http.ClientRequest> = try {
         Option.Some(build_models_request(cfg)?)
@@ -909,12 +993,15 @@ priv fn fetch_remote_models(cfg: OpenAiConfig) -> Vec<writ.core.ModelChoice> nee
         if m.modalities is .Some(mods) {
             for input in mods.input { modalities.push(input.clone()) }
         }
-        out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: id, label, input_modalities: modalities })
+        let window: u64 = valid_window(m.context_window)
+        let window_alt: u64 = valid_window(m.context_length)
+        let context_window: u64 = if window > 0u64 { window } else { window_alt }
+        out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: id, label, context_window, input_modalities: modalities })
     }
     out
 }
 
-priv fn read_disk_models(cfg: OpenAiConfig) -> (Vec<writ.core.ModelChoice>, u64) needs { std.sys.Fs } {
+priv fn read_json_models(cfg: OpenAiConfig) -> (Vec<writ.core.ModelChoice>, u64) needs { std.sys.Fs } {
     if cfg.cache_path.len() == 0u64 { return ([], 0u64) }
     let text: str = try {
         std.sys.Fs.read_text(cfg.cache_path)?
@@ -931,13 +1018,29 @@ priv fn read_disk_models(cfg: OpenAiConfig) -> (Vec<writ.core.ModelChoice>, u64)
     for m in file.models {
         if m.model.len() > 0u64 {
             let label: str = if m.label.len() > 0u64 { m.label.clone() } else { m.model.clone() }
-            out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: m.model.clone(), label, input_modalities: m.input_modalities.clone() })
+            out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: m.model.clone(), label, context_window: valid_window(Option.Some(m.context_window)), input_modalities: m.input_modalities.clone() })
         }
     }
     (out, file.fetched_at_ns)
 }
 
-priv fn write_disk_models(cfg: OpenAiConfig, choices: Vec<writ.core.ModelChoice>, fetched_at_ns: u64) needs { std.sys.Fs } {
+/// Load the provider catalog from the metadata seam; only when no metadata layer is provided
+/// does the legacy JSON cache act as the fallback backend.
+priv fn read_disk_models(cfg: OpenAiConfig) -> (Vec<writ.core.ModelChoice>, u64) needs { std.sys.Fs, writ.core.ModelCatalogCache } {
+    if cfg.provider_id.len() > 0u64 {
+        match writ.core.ModelCatalogCache.load(cfg.provider_id) {
+            .Some(catalog) => return (catalog.models, catalog.fetched_at_ns),
+            .None => (),
+        }
+    }
+    read_json_models(cfg)
+}
+
+priv fn write_disk_models(cfg: OpenAiConfig, choices: Vec<writ.core.ModelChoice>, fetched_at_ns: u64) needs { std.sys.Fs, writ.core.ModelCatalogCache } {
+    if cfg.provider_id.len() > 0u64 {
+        let saved: bool = writ.core.ModelCatalogCache.save(cfg.provider_id, fetched_at_ns, choices)
+        if saved { return }
+    }
     if cfg.cache_path.len() == 0u64 { return }
     let parent: str = std.path.parent(cfg.cache_path) ?? ""
     if parent.len() > 0u64 {
@@ -951,7 +1054,7 @@ priv fn write_disk_models(cfg: OpenAiConfig, choices: Vec<writ.core.ModelChoice>
     }
     let cached: Vec<CachedModelChoice> = []
     for c in choices {
-        cached.push(CachedModelChoice { model: c.model.clone(), label: c.label.clone(), input_modalities: c.input_modalities.clone() })
+        cached.push(CachedModelChoice { model: c.model.clone(), label: c.label.clone(), context_window: c.context_window, input_modalities: c.input_modalities.clone() })
     }
     let body: str = std.json.encode<ModelCacheFile>(ModelCacheFile { fetched_at_ns, models: cached })
     let written: bool = try {
@@ -974,6 +1077,7 @@ priv fn merge_model_choices(cfg: OpenAiConfig, base: Vec<writ.core.ModelChoice>)
                 model: c.model.clone(),
                 effort: c.effort.clone(),
                 label: c.label.clone(),
+                context_window: c.context_window,
                 input_modalities: c.input_modalities.clone(),
             })
         }
@@ -1119,7 +1223,7 @@ pub fn normalize_usage(raw: ApiUsage) -> Option<writ.core.TokenUsage> {
     })
 }
 
-pub fn complete(engine: Engine, req: writ.core.ModelRequest) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments } fails { writ.core.ModelError } {
+pub fn complete(engine: Engine, req: writ.core.ModelRequest) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache } fails { writ.core.ModelError } {
         let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
         if cfg.api_key.len() == 0 {
             fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
@@ -1184,7 +1288,7 @@ pub fn stream(
     req: writ.core.ModelRequest,
     on_event: |writ.core.ModelStreamEvent| -> (),
     cancelled: || -> bool,
-) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments } fails { writ.core.ModelError } {
+) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache } fails { writ.core.ModelError } {
         if cancelled() {
             fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
         }
@@ -1355,14 +1459,14 @@ pub fn stream(
 /// Resolves one request's image values for the engine's active model: data URLs when the model
 /// accepts images (or its modalities are unknown), placeholders when it declares text-only input
 /// or the store cannot produce the bytes.
-pub fn resolve_for_engine(engine: Engine, model: str, messages: Vec<writ.core.Message>) -> Vec<Vec<str>> needs { writ.core.Attachments, std.sys.Fs } {
+pub fn resolve_for_engine(engine: Engine, model: str, messages: Vec<writ.core.Message>) -> Vec<Vec<str>> needs { writ.core.Attachments, std.sys.Fs, writ.core.ModelCatalogCache } {
     let allow: bool = !writ.core.modalities_refuse_images(current_input_modalities(engine))
     resolve_request_images(messages, model, allow)
 }
 
 /// Input modalities the active model declares, looked up in the in-memory catalog, then the disk
 /// cache, then the fallback choices. Empty when the provider never declares modalities (unknown).
-pub fn current_input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs } {
+pub fn current_input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache } {
     let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
     let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
     let found: Option<Vec<str>> = find_input_modalities(cached, cfg.model.clone())
@@ -1386,14 +1490,38 @@ priv fn find_input_modalities(choices: Vec<writ.core.ModelChoice>, model: str) -
 }
 
 /// `ModelSwitch.input_modalities` for engine-backed provider layers.
-pub fn input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs } {
+pub fn input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache } {
     current_input_modalities(engine)
 }
 
-pub fn context_window(engine: Engine) -> u64 {
-    std.sync.Shared.with_mutex(engine.state, { c =>
-        if c.context_window == 0u64 { writ.core.DEFAULT_CONTEXT_WINDOW } else { c.context_window }
-    })
+priv fn find_context_window(choices: Vec<writ.core.ModelChoice>, model: str) -> Option<u64> {
+    for c in choices {
+        if c.model == model && c.context_window > 0u64 {
+            return Option.Some(c.context_window)
+        }
+    }
+    Option.None
+}
+
+/// Resolve the active model's context window: explicit config rule, then the in-memory catalog,
+/// then the disk catalog cache, then the provider fallback (default 128k).
+pub fn context_window(engine: Engine) -> u64 needs { std.sys.Fs, writ.core.ModelCatalogCache } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    match configured_context_window(cfg.model.clone(), cfg.context_rules.clone()) {
+        .Some(w) => return w,
+        .None => (),
+    }
+    let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
+    match find_context_window(cached, cfg.model.clone()) {
+        .Some(w) => return w,
+        .None => (),
+    }
+    let (disk, _stamp) = read_disk_models(cfg.clone())
+    match find_context_window(disk, cfg.model.clone()) {
+        .Some(w) => return w,
+        .None => (),
+    }
+    if cfg.context_window == 0u64 { writ.core.DEFAULT_CONTEXT_WINDOW } else { cfg.context_window }
 }
 
 pub fn output_reserve(engine: Engine) -> u64 {
@@ -1448,7 +1576,7 @@ pub fn select(engine: Engine, spec: str) -> bool {
         true
     }
 
-pub fn choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs } {
+pub fn choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
         let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
         let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
         if cached.len() > 0u64 { return merge_model_choices(cfg, cached) }
@@ -1475,7 +1603,7 @@ pub fn choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client
         merge_model_choices(cfg, [])
     }
 
-pub fn refresh_choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs } {
+pub fn refresh_choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
         let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
         let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
         let cached_stamp: u64 = std.sync.Shared.with_mutex(engine.models_fetched_ns, { v => v })

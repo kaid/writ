@@ -15,6 +15,7 @@ avoid using it; consider yourself warned (and honestly, so are we).
 
 ```
 core/                 writ.core     seams + minimal defaults + manifest host + profile contract
+plugins/store/        writ.store    SQLite metadata/cache backend (model catalogs, session index, prefs)
 plugins/openai/       writ.openai   shared OpenAI-compatible provider engine (requests, SSE, errors, model cache)
 plugins/opencode/     writ.opencode OpenAI-compatible model provider (OpenCode Go/Zen)
 plugins/vercel/       writ.vercel   Vercel AI Gateway model provider (AI_GATEWAY_API_KEY)
@@ -41,6 +42,7 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 | `writ.core.Attachments` | `NoAttachments`, `writ.attachment.LocalAttachments` | content-addressed image store referenced by messages and tool results |
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
 | `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
+| `writ.core.SessionMetadata` / `ModelCatalogCache` | `writ.core.NoMetadataStore` (JSON fallback), `writ.store.SqliteMetadataStore` | rebuildable metadata/cache seams: session index/prefs and provider model catalogs (JSONL remains canonical) |
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
 | `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
 

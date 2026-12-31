@@ -1,0 +1,55 @@
+/// Narrow metadata/cache seams. The append-only JSONL session log stays canonical; these
+/// services hold rebuildable indexes/caches and can be backed by memory, JSON files or SQLite
+/// (`writ.store`) without changing session, provider or frontend code.
+namespace writ.core
+
+/// Cached provider model catalog snapshot.
+pub struct CachedModelCatalog {
+    pub fetched_at_ns: u64 = 0u64,
+    pub models: Vec<ModelChoice> = [],
+}
+
+/// Derived session index entry (path, message count, rough token estimate, update time).
+pub struct SessionIndexEntry {
+    pub id: str = "",
+    pub path: str = "",
+    pub messages: u64 = 0u64,
+    pub tokens: u64 = 0u64,
+    pub updated_at_ns: u64 = 0u64,
+}
+
+/// Session list/index and per-session preferences metadata.
+pub service SessionMetadata {
+    fn list() -> Vec<SessionIndexEntry>
+    fn upsert(entry: SessionIndexEntry)
+    fn remove(id: str) -> bool
+    fn load_prefs(session_id: str) -> Option<ModelPrefs>
+    fn save_prefs(session_id: str, prefs: ModelPrefs) -> bool
+}
+
+/// Provider model catalog cache.
+pub service ModelCatalogCache {
+    fn load(provider: str) -> Option<CachedModelCatalog>
+    fn save(provider: str, fetched_at_ns: u64, models: Vec<ModelChoice>) -> bool
+}
+
+/// Default inert metadata layer: session code falls back to JSONL scans/state files and
+/// providers fall back to their JSON catalog files. Replace with a real layer in composition.
+pub layer NoMetadataStore: SessionMetadata, ModelCatalogCache {
+    fn list() -> Vec<SessionIndexEntry> { [] }
+    fn upsert(entry: SessionIndexEntry) { let _ = entry }
+    fn remove(id: str) -> bool { let _ = id; false }
+    fn load_prefs(session_id: str) -> Option<ModelPrefs> { let _ = session_id; Option.None }
+    fn save_prefs(session_id: str, prefs: ModelPrefs) -> bool {
+        let _ = session_id
+        let _ = prefs
+        false
+    }
+    fn load(provider: str) -> Option<CachedModelCatalog> { let _ = provider; Option.None }
+    fn save(provider: str, fetched_at_ns: u64, models: Vec<ModelChoice>) -> bool {
+        let _ = provider
+        let _ = fetched_at_ns
+        let _ = models
+        false
+    }
+}

@@ -99,7 +99,7 @@ priv fn release_multi(move entries: Vec<ProviderEntry>, move active: std.sync.Sh
 }
 
 /// Composite `Model` + `ModelSwitch`: one live engine per configured provider route.
-pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments } {
+pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache } {
     let entries: Vec<ProviderEntry> = build_multi(move routes)
     let active: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64);
     defer release_multi(move entries, move active);
@@ -208,6 +208,7 @@ pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, wr
                     model: c.model.clone(),
                     effort: c.effort.clone(),
                     label: c.label.clone(),
+                    context_window: c.context_window,
                     input_modalities: c.input_modalities.clone(),
                 })
                 j += 1u64
@@ -230,6 +231,7 @@ pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, wr
                     model: c.model.clone(),
                     effort: c.effort.clone(),
                     label: c.label.clone(),
+                    context_window: c.context_window,
                     input_modalities: c.input_modalities.clone(),
                 })
                 j += 1u64

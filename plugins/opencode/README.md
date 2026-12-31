@@ -39,18 +39,20 @@ Configuration (environment, read once at startup by `writ.opencode.load_config`)
 | `WRIT_SESSION_ID` | `writ-opencode-session` | `x-opencode-session` header |
 | `WRIT_MODELS` | empty | comma-separated extra model ids merged into the live `/model` catalog (also config `models`) |
 | `WRIT_MODELS_CACHE` | `~/.cache/writ/models.json` | on-disk cache of the provider model list (TTL 5 minutes) |
-| `WRIT_CONFIG` | `~/.writ/config.json` | JSON config file for model/effort/efforts/base_url/session_id/max_tokens/context_window |
+| `WRIT_CONFIG` | `~/.writ/config.json` | JSON config file for model/effort/efforts/base_url/session_id/max_tokens/context_window/model_context_windows |
 | `WRIT_MAX_STEPS` | `0` (unlimited) | optional per-turn tool-step safety cap; `0` = unlimited like pi/DSH, `N` stops after N model steps |
 | `WRIT_MAX_TOKENS` | `16384` | max output tokens per model reply (also config file `max_tokens`); 4096 was too low for reasoning models and could return reasoning-only/empty replies |
 | `WRIT_COMPACT_TOKENS` | unset (model-window policy) | explicit auto-compaction threshold override in tokens; `0` disables auto-compaction; unset computes `window - reserve` from the active provider context window |
-| `WRIT_CONTEXT_WINDOW` / `WRIT_VERCEL_CONTEXT_WINDOW` | `128000` | model context window used for compaction budgeting (also config file `context_window`) |
+| `WRIT_CONTEXT_WINDOW` / `WRIT_VERCEL_CONTEXT_WINDOW` | `128000` | fallback model context window used for compaction budgeting when neither `model_context_windows` nor the catalog's declared `context_window` applies to the selected model (also config file `context_window`) |
 | `WRIT_COMPACT_SUMMARIZER` | `pi` | summarization execution mode: `pi` (independent summary request) or `replay`/`prefix`/`dsh` (replay the main request prefix + append instruction for KV-cache reuse) |
 | `WRIT_CODEMODE_ALLOW` | empty (allow all) | comma-separated inner-call allowlist for `codemode` (`echo,mcp__server__*`); unlisted calls return a script error |
 | `WRIT_PROGRAM_STATUS` | `1` | terminal activity integration: OSC 7501 program status + OSC 9;4 progress + title (`0` disables) |
 | `WRIT_LANG` | `en` | UI language: `en` (default) or `zh` (Simplified Chinese); overrides profile `lang` |
 
 Config file fields: `model`, `effort`, `base_url`, `session_id`, `max_tokens`, `context_window`,
-`models`, `efforts` (all optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
+`models`, `efforts`, `model_context_windows` (`{ "model-or-glob": tokens }` per-model compaction
+window overrides; exact id wins, then the most specific glob, then `context_window`) (all
+optional). Precedence is environment > config file > built-in defaults. `/model <id> [effort]`
 switches the active model at runtime (provider layer holds the config in a shared mutex;
 `ModelSwitch.current()` drives the header and `/model` output). `ModelSwitch` also exposes
 `choices()` (unique models, each tagged with its provider), `current_provider()`, `providers()`,
@@ -115,3 +117,8 @@ WRIT_MODEL=deepseek-v4.1-flash WRIT_EFFORT=high ./writ    # DeepSeek V4.1 Flash 
 The TUI composes `http.Client.Reactor` with `allow_http` + `allow_private_ips` enabled because a
 personal machine may use Clash fake-IP DNS (`198.18.0.0/15`), local proxies or loopback model
 servers; keep that in mind if you later expose writ to untrusted prompts.
+
+Model catalog snapshots are stored through `writ.core.ModelCatalogCache` when the composition
+provides one (`writ.store.SqliteMetadataStore` in the TUI); otherwise the provider keeps its
+legacy JSON cache file (`~/.cache/writ/...-models.json`). The provider never calls SQLite
+directly.

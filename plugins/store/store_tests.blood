@@ -1,0 +1,147 @@
+namespace writ.store
+
+test "sqlite model catalog round-trips and replaces per provider" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-store-models")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+        let models: Vec<StoredModel> = [
+            StoredModel { model: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", context_window: 1_048_576u64, input_modalities: ["text", "image"] },
+            StoredModel { model: "zai/glm-5.3", label: "GLM-5.3", context_window: 1_000_000u64, input_modalities: ["text"] },
+        ]
+        save_model_catalog(db_path, "vercel", 123u64, models)?
+        save_model_catalog(db_path, "opencode", 456u64, [
+            StoredModel { model: "deepseek-v4.1-flash", label: "DeepSeek", context_window: 256_000u64, input_modalities: ["text", "image"] },
+        ])?
+        let loaded = match load_model_catalog(db_path, "vercel")? {
+            .Some(c) => c,
+            .None => StoredCatalog {},
+        }
+        assert loaded.fetched_at_ns == 123u64
+        assert loaded.models.len() == 2u64
+        assert loaded.models[0].model == "deepseek/deepseek-v4.1-flash"
+        assert loaded.models[0].context_window == 1_048_576u64
+        assert loaded.models[0].input_modalities == ["text", "image"]
+        let oc = match load_model_catalog(db_path, "opencode")? {
+            .Some(c) => c,
+            .None => StoredCatalog {},
+        }
+        assert oc.fetched_at_ns == 456u64
+        assert oc.models[0].context_window == 256_000u64
+
+        // Replacing one provider keeps the other provider intact.
+        save_model_catalog(db_path, "vercel", 789u64, [
+            StoredModel { model: "deepseek/deepseek-v4.1-flash", label: "Flash", context_window: 1_048_576u64, input_modalities: ["text"] },
+        ])?
+        let replaced = match load_model_catalog(db_path, "vercel")? {
+            .Some(c) => c,
+            .None => StoredCatalog {},
+        }
+        assert replaced.fetched_at_ns == 789u64
+        assert replaced.models.len() == 1u64
+        let oc_again = match load_model_catalog(db_path, "opencode")? {
+            .Some(c) => c,
+            .None => StoredCatalog {},
+        }
+        assert oc_again.fetched_at_ns == 456u64
+        assert load_model_catalog(db_path, "missing")? is .None
+    }
+}
+
+test "sqlite session index and per-session preferences round-trip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-store-sessions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+        upsert_session(db_path, StoredSession { id: "sess-1", path: "/tmp/sess-1.jsonl", messages: 3u64, tokens: 120u64, updated_at_ns: 10u64 })?
+        upsert_session(db_path, StoredSession { id: "sess-2", path: "/tmp/sess-2.jsonl", messages: 8u64, tokens: 400u64, updated_at_ns: 20u64 })?
+        upsert_session(db_path, StoredSession { id: "sess-1", path: "/tmp/sess-1.jsonl", messages: 4u64, tokens: 180u64, updated_at_ns: 30u64 })?
+        let sessions = list_sessions(db_path)?
+        assert sessions.len() == 2u64
+        assert sessions[0].id == "sess-2"
+        assert sessions[1].id == "sess-1"
+        assert sessions[1].messages == 4u64
+        assert sessions[1].tokens == 180u64
+        assert sessions[1].updated_at_ns == 30u64
+
+        save_session_prefs(db_path, "sess-1", StoredPrefs { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", effort: "medium" })?
+        save_session_prefs(db_path, "sess-1", StoredPrefs { provider: "opencode", model: "deepseek-v4.1-flash", effort: "high" })?
+        let prefs = match load_session_prefs(db_path, "sess-1")? {
+            .Some(p) => p,
+            .None => StoredPrefs {},
+        }
+        assert prefs.provider == "opencode"
+        assert prefs.model == "deepseek-v4.1-flash"
+        assert prefs.effort == "high"
+        assert load_session_prefs(db_path, "missing")? is .None
+
+        assert remove_session(db_path, "sess-1")?
+        let after = list_sessions(db_path)?
+        assert after.len() == 1u64
+        assert after[0].id == "sess-2"
+        assert load_session_prefs(db_path, "sess-1")? is .None
+
+        upsert_session(db_path, StoredSession { id: "sess-3", path: "/tmp/sess-3.jsonl", messages: 1u64, tokens: 10u64, updated_at_ns: 40u64 })?
+        assert list_sessions(db_path)?.len() == 2u64
+    }
+}
+
+test "sqlite metadata backend works on the in-memory test filesystem" {
+    provide { std.sys.MemFs } {
+        let path: str = "/mem/store.db"
+        save_model_catalog(path, "p", 1u64, [
+            StoredModel { model: "m", label: "M", context_window: 1000u64, input_modalities: ["text"] },
+        ])?
+        let loaded = match load_model_catalog(path, "p")? {
+            .Some(c) => c,
+            .None => StoredCatalog {},
+        }
+        assert loaded.models.len() == 1u64
+        assert loaded.models[0].model == "m"
+    }
+}
+
+test "sqlite metadata layer implements the core metadata services" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-store-layer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+        provide { SqliteMetadataStore(db_path) } {
+            assert writ.core.ModelCatalogCache.save("vercel", 123u64, [
+                writ.core.ModelChoice { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", label: "Flash", context_window: 1_048_576u64, input_modalities: ["text", "image"] },
+            ])
+            let catalog = match writ.core.ModelCatalogCache.load("vercel") {
+                .Some(c) => c,
+                .None => writ.core.CachedModelCatalog {},
+            }
+            assert catalog.fetched_at_ns == 123u64
+            assert catalog.models.len() == 1u64
+            assert catalog.models[0].context_window == 1_048_576u64
+            assert catalog.models[0].provider == "vercel"
+            assert writ.core.ModelCatalogCache.load("missing") is .None
+
+            writ.core.SessionMetadata.upsert(writ.core.SessionIndexEntry {
+                id: "sess-1",
+                path: "/tmp/sess-1.jsonl",
+                messages: 3u64,
+                tokens: 120u64,
+                updated_at_ns: 9u64,
+            })
+            let entries = writ.core.SessionMetadata.list()
+            assert entries.len() == 1u64
+            assert entries[0].id == "sess-1"
+            assert entries[0].tokens == 120u64
+            assert writ.core.SessionMetadata.save_prefs("sess-1", writ.core.ModelPrefs { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", effort: "medium" })
+            let prefs = match writ.core.SessionMetadata.load_prefs("sess-1") {
+                .Some(p) => p,
+                .None => writ.core.ModelPrefs {},
+            }
+            assert prefs.provider == "vercel"
+            assert prefs.model == "deepseek/deepseek-v4.1-flash"
+            assert prefs.effort == "medium"
+            assert writ.core.SessionMetadata.remove("sess-1")
+            assert writ.core.SessionMetadata.list().len() == 0u64
+            assert writ.core.SessionMetadata.load_prefs("sess-1") is .None
+        }
+    }
+}

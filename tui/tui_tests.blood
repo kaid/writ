@@ -1852,6 +1852,26 @@ test "Chinese undo confirmation renders localized buttons and question" {
 }
 
 
+test "status row shows context window occupancy and updates on model switch" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline(), context_window: 1_048_576u64 }
+    let _ = on_ui(mut state, UiMsg.Usage { tokens: 51_618u64, messages: 72u64 })
+    let app = tui.TestApp.new<UiMsg>(100u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("~51.6k/1M tok (5%) · 72 msg")
+    // Switching to a smaller model window recalculates the occupancy percentage.
+    assert on_ui(mut state, UiMsg.ModelChanged { model: "m", message: "model set", context_window: 128_000u64 }) is .Redraw
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("~51.6k/128k tok (40%) · 72 msg")
+    // Chinese localization.
+    state.lang = "zh"
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("~51.6k/128k tok（40%）· 72 条")
+    // Without a resolved window the legacy text remains.
+    state.context_window = 0u64
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("~51618 tok · 72 msg")
+}
+
 test "model usage shows cache hit rate in the status row" {
     let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
     let usage = writ.core.TokenUsage {

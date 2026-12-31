@@ -52,6 +52,8 @@ pub struct OpenCodeConfig {
     pub cache_path: str = "",
     /// Optional per-model effort capability overrides from the config file `efforts` map.
     pub effort_rules: Vec<writ.openai.EffortRule> = [],
+    /// Optional per-model context-window overrides from the config file `model_context_windows` map.
+    pub context_rules: Vec<writ.openai.ContextRule> = [],
 }
 
 @derive(std.Json)
@@ -64,6 +66,7 @@ struct FileConfig {
     pub context_window: Option<u64> = .None,
     pub models: Option<Vec<str>> = .None,
     pub efforts: Option<std.Map<str, Vec<str>>> = .None,
+    @std.Json(rename: "model_context_windows") pub model_context_windows: Option<std.Map<str, u64>> = .None,
 }
 
 priv fn load_file_config() -> FileConfig needs { std.sys.Env, std.sys.Fs } {
@@ -179,6 +182,7 @@ pub fn load_config() -> OpenCodeConfig needs { std.sys.Env, std.sys.Fs } {
         models: configured_models(file),
         cache_path: default_models_cache_path(),
         effort_rules: if file.efforts is .Some(map) { writ.openai.rules_from_map(map) } else { [] },
+        context_rules: if file.model_context_windows is .Some(map) { writ.openai.context_rules_from_map(map) } else { [] },
     }
 }
 
@@ -301,6 +305,7 @@ pub fn engine_config(cfg: OpenCodeConfig) -> writ.openai.OpenAiConfig {
         context_window: cfg.context_window,
         models: cfg.models.clone(),
         cache_path: cfg.cache_path.clone(),
+        context_rules: cfg.context_rules.clone(),
         org_header: "x-opencode-org-id",
         session_header: "x-opencode-session",
         client_header: "x-opencode-client",
@@ -319,7 +324,7 @@ priv fn engine_from_config(cfg: OpenCodeConfig) -> writ.openai.Engine {
     writ.openai.engine_new(move ready)
 }
 
-pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments } {
+pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache } {
     let engine: writ.openai.Engine = engine_from_config(cfg);
     defer writ.openai.release_engine(move engine);
 

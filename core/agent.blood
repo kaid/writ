@@ -219,36 +219,59 @@ priv fn compact_loop_with(
         older,
     )
     let strategy_name: str = CompactionStrategy.name()
-    let summary: SummaryResult = try {
-        Summarizer.summarize(SummaryRequest {
-            older_messages: older,
-            prefix_messages,
-            system: view.system.clone(),
-            tools: view.tools.clone(),
-            previous_summary: plan.previous_summary.clone(),
-            read_files: ops.read_files.clone(),
-            modified_files: ops.modified_files.clone(),
-            prefer_prefix_replay,
-            strategy: strategy_name.clone(),
-        })?
-    } catch {
-        CompactionError { message, kind, retryable } => fail LoopError {
-            message: "compact model: ${message}",
-            kind,
-            retryable,
-        },
+    // Validate the model summary before it can become a checkpoint. A retry gives the model one
+    // chance to recover from transcript/role-play output; anything still invalid fails without
+    // committing so the session log and projection stay untouched.
+    let summary_clean: str = ""
+    let accepted: bool = false
+    let attempt: u64 = 0u64
+    while attempt < 2u64 {
+        let summary: SummaryResult = try {
+            Summarizer.summarize(SummaryRequest {
+                older_messages: older.clone(),
+                prefix_messages: prefix_messages.clone(),
+                system: view.system.clone(),
+                tools: view.tools.clone(),
+                previous_summary: plan.previous_summary.clone(),
+                read_files: ops.read_files.clone(),
+                modified_files: ops.modified_files.clone(),
+                prefer_prefix_replay,
+                strategy: strategy_name.clone(),
+                retry: attempt > 0u64,
+            })?
+        } catch {
+            CompactionError { message, kind, retryable } => fail LoopError {
+                message: "compact model: ${message}",
+                kind,
+                retryable,
+            },
+        }
+        let trimmed: str = summary.text.trim().clone()
+        if trimmed.len() == 0u64 {
+            // Report it as an error instead of "nothing to compact": the summarizer model was
+            // already called and returned nothing usable, and the executor must not retry the
+            // summary request on every remaining step of the turn.
+            fail LoopError { message: "compact model returned an empty summary", kind: .Server, retryable: false }
+        }
+        if valid_compaction_summary(trimmed) {
+            summary_clean = trimmed
+            accepted = true
+            break
+        }
+        attempt += 1u64
     }
-    if summary.text.trim().len() == 0u64 {
-        // Report it as an error instead of "nothing to compact": the summarizer model was
-        // already called and returned nothing usable, and the executor must not retry the
-        // summary request on every remaining step of the turn.
-        fail LoopError { message: "compact model returned an empty summary", kind: .Server, retryable: false }
+    if !accepted {
+        fail LoopError {
+            message: "compact model returned an invalid summary (transcript-like or oversized)",
+            kind: .Server,
+            retryable: false,
+        }
     }
     let ops_text: str = format_file_operations(ops)
     let summary_text: str = if ops_text.len() > 0u64 {
-        "${summary.text.trim_end()}${ops_text}"
+        "${summary_clean}${ops_text}"
     } else {
-        summary.text.clone()
+        summary_clean.clone()
     }
     let events: Vec<SessionEvent> = SessionStore.events()
     let candidate_seq: u64 = next_event_seq(events)
@@ -362,6 +385,7 @@ priv fn run_loop_inner(
     // remaining step would issue a fresh summary request each step (the budget stays over the
     // threshold). The next user turn retries.
     let auto_compact_blocked = false
+    let overflow_retried = false
     while !finished && (max_steps == 0u64 || steps < max_steps) {
         if cancelled() {
             fail LoopError { message: "cancelled", cancelled: true }
@@ -405,15 +429,15 @@ priv fn run_loop_inner(
         }
         let specs: Vec<ToolSpec> = view.tools.clone()
         let system: str = view.system.clone()
-        let request_cut_seq: u64 = match max_event_seq(SessionStore.events()) {
-            .Some(m) => m,
-            .None => 0u64,
-        }
         let retries = 0u64
         let reply: ModelReply = ModelReply {}
         let got_reply = false
         while !got_reply {
             if cancelled() { fail LoopError { message: "cancelled", cancelled: true, kind: .Cancelled } }
+            let request_cut_seq: u64 = match max_event_seq(SessionStore.events()) {
+                .Some(m) => m,
+                .None => 0u64,
+            }
             let result: Result<ModelReply, ModelError> = try {
                 Result.Ok(Model.stream(
                     ModelRequest {
@@ -445,6 +469,42 @@ priv fn run_loop_inner(
                 .Err(err) => {
                     if cancelled() || err.kind is .Cancelled {
                         fail LoopError { message: "cancelled", cancelled: true, kind: .Cancelled }
+                    }
+                    if err.kind is .ContextOverflow && !overflow_retried {
+                        // Provider-confirmed context overflow: compact once below the threshold
+                        // and resend the same request (one overflow retry per turn, like dsh).
+                        overflow_retried = true
+                        let ov_view: CompactionView = build_compaction_view(cwd)
+                        let ov_budget: CompactionBudget = build_budget_for_view(config, ov_view, Option.None, 0u64)
+                        let ov_res: Result<CompactionReport, LoopError> = try {
+                            Result.Ok(compact_loop_with(CompactionTrigger.Overflow, ov_view, ov_budget, config.prefer_prefix_replay)?)
+                        } catch {
+                            LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
+                                message,
+                                cancelled: was_cancelled,
+                                kind,
+                                retryable,
+                            }),
+                        }
+                        let compacted = false
+                        match ov_res {
+                            .Ok(rep) => {
+                                if rep.compacted && rep.after_tokens < rep.before_tokens {
+                                    compacted = true
+                                    on_event(LoopEvent.Compacted {
+                                        before_tokens: rep.before_tokens,
+                                        after_tokens: rep.after_tokens,
+                                        before_messages: rep.before_messages,
+                                        after_messages: rep.after_messages,
+                                    })
+                                    on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+                                    actual_prompt = Option.None
+                                    actual_cut_seq = 0u64
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                        if compacted { continue }
                     }
                     let can_retry: bool = policy.enabled && err.retryable && retries < policy.max_retries
                     if can_retry {

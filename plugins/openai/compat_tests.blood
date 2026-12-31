@@ -491,7 +491,7 @@ priv layer FixedAttachments: writ.core.Attachments {
 }
 
 test "stored images resolve to data URLs, or placeholders for text-only models and failures" {
-    provide { FixedAttachments } {
+    provide { writ.core.NoMetadataStore,  FixedAttachments } {
         let msgs: Vec<writ.core.Message> = [writ.core.Message {
             role: .User,
             content: "look",
@@ -556,7 +556,7 @@ test "images become content parts and tool-result images ride the next user mess
 
 test "the model catalog records declared input modalities and the engine exposes the active model's" {
     let cfg = OpenAiConfig { api_key: "k", base_url: "https://gw.test/v1", model: "vision/m", provider_id: "vercel" }
-    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+    provide { writ.core.NoMetadataStore,  std.sys.MemFs, http.Client.Stub(.empty()) } {
         let payload = r#"{"data":[{"id":"vision/m","type":"language","tags":["tool-use"],"modalities":{"input":["text","image"],"output":["text"]}},{"id":"text/m","type":"language","tags":["tool-use"],"modalities":{"input":["text"],"output":["text"]}},{"id":"plain/m","type":"language","tags":["tool-use"]}]}"#
         http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
         let got: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg)
@@ -582,16 +582,82 @@ test "the model catalog records declared input modalities and the engine exposes
 
 test "the cached catalog preserves declared modalities across disk round-trips" {
     let cfg = OpenAiConfig { api_key: "k", base_url: "https://gw.test/v1", model: "vision/m", provider_id: "vercel", cache_path: "/cache/models.json" }
-    provide { std.sys.MemFs } {
+    provide { writ.core.NoMetadataStore,  std.sys.MemFs } {
         let choices: Vec<writ.core.ModelChoice> = [
-            writ.core.ModelChoice { provider: "vercel", model: "vision/m", label: "Vision", input_modalities: ["text", "image"] },
-            writ.core.ModelChoice { provider: "vercel", model: "text/m", label: "Text", input_modalities: ["text"] },
+            writ.core.ModelChoice { provider: "vercel", model: "vision/m", label: "Vision", context_window: 1_048_576u64, input_modalities: ["text", "image"] },
+            writ.core.ModelChoice { provider: "vercel", model: "text/m", label: "Text", context_window: 256_000u64, input_modalities: ["text"] },
         ]
         write_disk_models(cfg, choices, 123u64)
         let (back, stamp) = read_disk_models(cfg)
         assert stamp == 123u64
         assert back.len() == 2u64
+        assert back[0].context_window == 1_048_576u64
+        assert back[1].context_window == 256_000u64
         assert back[0].input_modalities == ["text", "image"].to_vec()
         assert back[1].input_modalities == ["text"].to_vec()
+    }
+}
+
+test "the model catalog records declared context windows and resolves the active model" {
+    let cfg = OpenAiConfig { api_key: "k", base_url: "https://gw.test/v1", model: "big/m", provider_id: "vercel" }
+    provide { writ.core.NoMetadataStore,  std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let payload = r#"{"data":[{"id":"big/m","type":"language","tags":["tool-use"],"context_window":1048576},{"id":"alt/m","type":"language","tags":["tool-use"],"context_length":256000},{"id":"plain/m","type":"language","tags":["tool-use"]}]}"#
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
+        let got: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg)
+        assert got.len() == 3u64
+        assert got[0].context_window == 1_048_576u64
+        assert got[1].context_window == 256_000u64
+        assert got[2].context_window == 0u64
+
+        let engine: Engine = engine_new(cfg.clone())
+        // No catalog entry yet: the core default window applies.
+        assert context_window(engine) == writ.core.DEFAULT_CONTEXT_WINDOW
+        let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
+            for c in got { list.push(c.clone()) }
+        })
+        assert context_window(engine) == 1_048_576u64
+        let _ = select_model(engine, "alt/m")
+        assert context_window(engine) == 256_000u64
+        let _ = select_model(engine, "plain/m")
+        assert context_window(engine) == writ.core.DEFAULT_CONTEXT_WINDOW
+        release_engine(move engine)
+    }
+}
+
+test "sqlite metadata layer stores the model catalog used by the engine" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-openai-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let db_path: str = std.path.join(dir, "writ.db")
+        let cache_path: str = std.path.join(dir, "vercel-models.json")
+        let cfg = OpenAiConfig { api_key: "k", base_url: "https://gw.test/v1", model: "big/m", provider_id: "vercel", cache_path: cache_path.clone() }
+        let choices: Vec<writ.core.ModelChoice> = [
+            writ.core.ModelChoice { provider: "vercel", model: "big/m", label: "Big", context_window: 1_048_576u64, input_modalities: ["text", "image"] },
+        ]
+        provide { writ.store.SqliteMetadataStore(db_path) } {
+            write_disk_models(cfg, choices, 123u64)
+            // Metadata saved successfully: no legacy JSON mirror is written.
+            assert !(std.sys.Fs.exists(cache_path)?)
+            let (back, stamp) = read_disk_models(cfg)
+            assert stamp == 123u64
+            assert back.len() == 1u64
+            assert back[0].model == "big/m"
+            assert back[0].context_window == 1_048_576u64
+            assert back[0].input_modalities == ["text", "image"]
+            // An old JSON cache file is ignored once the metadata backend has the catalog.
+            let stale: str = std.json.encode<ModelCacheFile>(ModelCacheFile {
+                fetched_at_ns: 999u64,
+                models: [CachedModelChoice { model: "stale/m", label: "Stale", context_window: 128_000u64, input_modalities: [] }],
+            })
+            std.sys.Fs.write(cache_path, std.bytes.of_str(stale))?
+            let (again, stamp2) = read_disk_models(cfg)
+            assert stamp2 == 123u64
+            assert again.len() == 1u64
+            assert again[0].model == "big/m"
+            let engine = engine_new(cfg)
+            assert context_window(engine) == 1_048_576u64
+            release_engine(move engine)
+        }
     }
 }

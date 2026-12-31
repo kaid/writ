@@ -1,0 +1,13 @@
+/// `writ.store`: SQLite-backed metadata and cache persistence for writ. The append-only JSONL
+/// session event log stays the canonical conversation truth; this package owns the derived
+/// metadata/cache layer (model catalogs, session index, per-session preferences).
+Package {
+    name: "writ.store"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Clock, .Random, .Stdio]
+    test_caps: [.Env, .Fs, .Clock, .Random, .Stdio, .Process]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

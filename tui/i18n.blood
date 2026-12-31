@@ -40,6 +40,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "status.no_history" { return pick(zh, "no history", "没有历史记录") }
     if key == "status.running" { return pick(zh, "running {1}...", "正在运行 {1}...") }
     if key == "status.retry" { return pick(zh, "retry {1}/{2} in {3} — {4}", "重试 {1}/{2}，{3} 后 — {4}") }
+    if key == "status.context" { return pick(zh, "~{1}/{2} tok ({3}%) · {4} msg", "~{1}/{2} tok（{3}%）· {4} 条") }
     if key == "status.cache_hit" { return pick(zh, "cache {1}%", "缓存 {1}%") }
     if key == "status.copied" { return pick(zh, "copied {1} chars", "已复制 {1} 字符") }
     if key == "status.copy_failed" { return pick(zh, "copy failed", "复制失败") }
@@ -136,6 +137,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "failure.quota" { return pick(zh, "quota/balance exhausted", "额度/余额耗尽") }
     if key == "failure.network" { return pick(zh, "network/service unreachable", "网络/服务不可达") }
     if key == "failure.server" { return pick(zh, "provider server error", "服务商内部错误") }
+    if key == "failure.context" { return pick(zh, "context window exceeded", "超出模型上下文窗口") }
     if key == "failure.cancelled" { return pick(zh, "cancelled", "已取消") }
     if key == "failure.prompt_restored" { return pick(zh, "prompt restored", "已恢复输入") }
     if key == "failure.see_history" { return pick(zh, "see input history", "可在输入历史中查看") }

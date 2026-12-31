@@ -54,3 +54,13 @@ A resumed session restores its projected messages into the transcript on startup
 clears the transcript view and appends a `clear` shadow marker to the session log (the original
 JSONL events remain). A profile with `"session": "memory"` passes an empty path and keeps the
 append-only log in memory only.
+
+## Metadata service integration
+
+`FileSession` keeps the append-only JSONL event log as the canonical session truth and uses
+`writ.core.SessionMetadata` (today `writ.store.SqliteMetadataStore`) for derived session index
+entries (`messages`, rough `tokens`, path, file mtime) and per-session provider/model/effort
+preferences. `SessionControl.list()` reads the index and revalidates it against the JSONL file
+mtime, rescanning stale entries. Preferences live only in the metadata service; the old
+`<session>.jsonl.state.json` sidecars are no longer read or written. `writ.core.NoMetadataStore`
+keeps memory-only/no-persistence compositions inert.

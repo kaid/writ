@@ -5,12 +5,13 @@ Package {
     name: "writ.openai"
     version: "0.1.0"
     caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
-    test_caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Fs, .Clock, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
+        Dep { name: "writ.store", caps: [.Env, .Fs, .Clock, .Random, .Stdio] }
     ]
 }

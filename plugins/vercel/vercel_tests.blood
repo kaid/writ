@@ -1,7 +1,7 @@
 namespace writ.vercel
 
 test "vercel config loads defaults and pi auth credential" {
-    provide { std.sys.Env.Test, std.sys.MemFs } {
+    provide { writ.core.NoMetadataStore,  std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Fs.make_dir_all("/home/tester/.pi/agent")?
         std.sys.Fs.write("/home/tester/.pi/agent/auth.json", std.bytes.of_str(r#"{"vercel-ai-gateway":{"type":"api_key","key":"vck-test"}}"#))?
@@ -17,7 +17,7 @@ test "vercel config loads defaults and pi auth credential" {
 }
 
 test "vercel config reads env and vercel.json with env precedence" {
-    provide { std.sys.Env.Test, std.sys.MemFs } {
+    provide { writ.core.NoMetadataStore,  std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/t")
         std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gateway-key")
         std.sys.Fs.make_dir_all("/home/t/.writ")?
@@ -38,14 +38,14 @@ test "vercel config reads env and vercel.json with env precedence" {
 }
 
 test "vercel config efforts map overrides model effort profiles" {
-    provide { std.sys.Env.Test, std.sys.MemFs } {
+    provide { writ.core.NoMetadataStore,  std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/t")
         std.sys.Fs.make_dir_all("/home/t/.writ")?
         std.sys.Fs.write("/home/t/.writ/vercel.json", std.bytes.of_str(r#"{"model":"deepseek/deepseek-v4.1-flash","effort":"xhigh","efforts":{"deepseek/*":["off","low","high"],"gpt-5*":["low","xhigh"]}}"#))?
         let cfg = load_config()
         assert cfg.effort == "xhigh"
         assert cfg.effort_rules.len() == 2u64
-        provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+        provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
             assert writ.core.ModelSwitch.current_provider() == "vercel"
             assert writ.core.ModelSwitch.providers() == ["vercel"]
             assert writ.core.ModelSwitch.select_provider("vercel-ai-gateway")
@@ -72,7 +72,7 @@ test "vercel config without efforts map uses built-in model effort profiles" {
         model: "claude-sonnet-4",
         effort: "minimal",
     }
-    provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+    provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
         assert writ.core.ModelSwitch.efforts() == ["off", "low", "medium", "high", "max"]
         assert writ.core.ModelSwitch.current_effort() == "low"
         assert !writ.core.ModelSwitch.select_effort("minimal")
@@ -82,7 +82,7 @@ test "vercel config without efforts map uses built-in model effort profiles" {
 
 test "vercel complete request maps headers, model, reasoning and response" {
     let cfg = VercelConfig { api_key: "vck-test", base_url: "https://ai-gateway.vercel.sh/v1", model: "deepseek/deepseek-v4.1-flash", effort: "high" }
-    provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+    provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"role":"assistant","content":"ok","reasoning":"because"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":8,"total_tokens":128,"prompt_tokens_details":{"cached_tokens":90}}}"#)
         let reply = writ.core.Model.complete(writ.core.ModelRequest {
             system: "You are writ.",
@@ -119,7 +119,7 @@ test "vercel complete request maps headers, model, reasoning and response" {
 test "vercel stream parses reasoning and content deltas" {
     let cfg = VercelConfig { api_key: "vck-test", base_url: "https://ai-gateway.vercel.sh/v1", model: "deepseek/deepseek-v4.1-flash", effort: "high" }
     let stub_cfg = http.ClientStubConfig.empty().with_chunk_size(9u64)
-    provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(stub_cfg), VercelModel(move cfg) } {
+    provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(stub_cfg), VercelModel(move cfg) } {
         let sse = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"think \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"o\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"k\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"total_tokens\":105,\"prompt_cache_hit_tokens\":80}}\n\ndata: [DONE]\n\n"
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, sse)
         let reasoning: Vec<str> = []
@@ -150,7 +150,7 @@ test "vercel stream parses reasoning and content deltas" {
 }
 
 test "vercel fetches tool-use language models and caches them on disk" {
-    provide { std.sys.MemFs } {
+    provide { writ.core.NoMetadataStore,  std.sys.MemFs } {
         let cfg = VercelConfig {
             api_key: "vck-test",
             base_url: "https://ai-gateway.vercel.sh/v1",
@@ -158,7 +158,7 @@ test "vercel fetches tool-use language models and caches them on disk" {
             effort: "high",
             cache_path: "/cache/vercel-models.json",
         }
-        provide { writ.core.NoAttachments, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+        provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, http.Client.Stub(.empty()), VercelModel(move cfg) } {
             let payload = r#"{"object":"list","data":[{"id":"deepseek/deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","type":"language","tags":["tool-use","reasoning"]},{"id":"zai/glm-5.3","name":"GLM-5.3","type":"language","tags":["tool-use"]},{"id":"alibaba/happywan","name":"HappyWan","type":"video","tags":[]},{"id":"x/no-tool","name":"NoTool","type":"language","tags":["reasoning"]},{"id":"embed-1","name":"Embed","type":"embedding","tags":[]}]}"#
             http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
             let choices = writ.core.ModelSwitch.choices()
@@ -184,7 +184,7 @@ test "vercel fetches tool-use language models and caches them on disk" {
             effort: "high",
             cache_path: "/cache/vercel-models.json",
         }
-        provide { writ.core.NoAttachments, http.Client.Stub(.empty()), VercelModel(move cfg2) } {
+        provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, http.Client.Stub(.empty()), VercelModel(move cfg2) } {
             let cached = writ.core.ModelSwitch.choices()
             assert cached.len() == 2u64
             assert http.ClientStubCtrl.request_count() == 0u64
@@ -200,7 +200,7 @@ test "vercel model list falls back to built-in choices on failure" {
         effort: "high",
         cache_path: "",
     }
-    provide { writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+    provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
         http.ClientStubCtrl.on_get("/v1/models", 500u16, "down")
         let choices = writ.core.ModelSwitch.choices()
         let has_ds = false
@@ -253,7 +253,7 @@ test "shared engine normalizes provider usage aliases" {
 
 
 test "vercel config exposes context window and output reserve to the core budget" {
-    provide { std.sys.Env.Test, std.sys.MemFs } {
+    provide { writ.core.NoMetadataStore,  std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/t")
         std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gateway-key")
         std.sys.Env.Test.set("WRIT_VERCEL_CONTEXT_WINDOW", "64000")
@@ -261,9 +261,58 @@ test "vercel config exposes context window and output reserve to the core budget
         let cfg = load_config()
         assert cfg.context_window == 64_000u64
         assert cfg.max_tokens == 8_192u64
-        provide { writ.core.NoAttachments, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+        provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, http.Client.Stub(.empty()), VercelModel(move cfg) } {
             assert writ.core.ModelSwitch.context_window() == 64_000u64
             assert writ.core.ModelSwitch.output_reserve() == 8_192u64
         }
+    }
+}
+
+test "vercel model_context_windows adapts compaction to the selected model" {
+    provide { writ.core.NoMetadataStore,  std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Env.Test.set("AI_GATEWAY_API_KEY", "gateway-key")
+        std.sys.Fs.make_dir_all("/home/t/.writ")?
+        std.sys.Fs.write("/home/t/.writ/vercel.json", std.bytes.of_str(r#"{"model":"deepseek/deepseek-v4.1-flash","model_context_windows":{"deepseek/*":200000,"deepseek/deepseek-v4-pro":600000}}"#))?
+        let cfg = load_config()
+        assert cfg.context_rules.len() == 2u64
+        provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+            assert writ.core.ModelSwitch.current() == "deepseek/deepseek-v4.1-flash · high"
+            assert writ.core.ModelSwitch.context_window() == 200_000u64
+            assert writ.core.ModelSwitch.select_model("deepseek/deepseek-v4-pro")
+            assert writ.core.ModelSwitch.context_window() == 600_000u64
+            assert writ.core.ModelSwitch.select_model("zai/glm-5.3")
+            assert writ.core.ModelSwitch.context_window() == 128_000u64
+        }
+    }
+}
+
+test "vercel classifies context-overflow provider errors" {
+    let cfg = VercelConfig { api_key: "vck-test", base_url: "https://ai-gateway.vercel.sh/v1", model: "deepseek/deepseek-v4.1-flash", effort: "high" }
+    provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 400u16, r#"{"error":{"message":"This model's maximum context length is 131072 tokens. Please reduce the length of the messages."}}"#)
+        let kind = try {
+            let _ = writ.core.Model.complete(writ.core.ModelRequest {
+                system: "You are writ.",
+                messages: [writ.core.Message { role: .User, content: "hello" }],
+                tools: [],
+            })?
+            writ.core.ModelErrorKind.Unknown
+        } catch {
+            writ.core.ModelError { kind, .. } => kind,
+        }
+        assert kind is writ.core.ModelErrorKind.ContextOverflow
+    }
+}
+
+test "vercel catalog context_window reaches the active model window" {
+    let cfg = VercelConfig { api_key: "vck-test", base_url: "https://ai-gateway.vercel.sh/v1", model: "deepseek/deepseek-v4.1-flash", effort: "high" }
+    provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, std.sys.MemFs, http.Client.Stub(.empty()), VercelModel(move cfg) } {
+        let payload = r#"{"data":[{"id":"deepseek/deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","type":"language","tags":["tool-use"],"context_window":1048576,"modalities":{"input":["text","image"],"output":["text"]}}]}"#
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
+        let choices = writ.core.ModelSwitch.choices()
+        assert choices.len() == 1u64
+        assert choices[0].context_window == 1_048_576u64
+        assert writ.core.ModelSwitch.context_window() == 1_048_576u64
     }
 }

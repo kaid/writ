@@ -3,19 +3,31 @@ namespace writ.core
 test "compaction budget scales keep recent, reserve and threshold with the model window" {
     let b128 = build_compaction_budget(128_000u64, 0u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
     assert b128.context_window == 128_000u64
-    assert b128.reserve_tokens == 16_384u64
-    assert b128.keep_recent_tokens == 20_000u64
-    assert b128.threshold_tokens == 111_616u64
+    assert b128.reserve_tokens == 32_768u64
+    assert b128.keep_recent_tokens == 20_480u64
+    assert b128.threshold_tokens == 95_232u64
 
     let b32 = build_compaction_budget(32_000u64, 0u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
     assert b32.keep_recent_tokens == 5_120u64
-    assert b32.reserve_tokens == 8_000u64
-    assert b32.threshold_tokens == 24_000u64
+    assert b32.reserve_tokens == 16_000u64
+    assert b32.threshold_tokens == 16_000u64
 
-    // Output reserve wins when larger, but never exceeds window/4.
+    // Large windows keep the 10% headroom, and the recent-tail cap rises to 32k tokens.
+    let b1m = build_compaction_budget(1_000_000u64, 0u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
+    assert b1m.reserve_tokens == 100_000u64
+    assert b1m.keep_recent_tokens == 32_768u64
+    assert b1m.threshold_tokens == 900_000u64
+
+    // Output reserve wins when larger, but never exceeds window/4; the default 32k headroom
+    // still applies.
     let b_out = build_compaction_budget(128_000u64, 50_000u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
-    assert b_out.reserve_tokens == 32_000u64
-    assert b_out.threshold_tokens == 96_000u64
+    assert b_out.reserve_tokens == 32_768u64
+    assert b_out.threshold_tokens == 95_232u64
+
+    // An explicit output reserve above the 32k floor raises the reserve.
+    let b_out_big = build_compaction_budget(200_000u64, 40_000u64, 0u64, Option.None, 0u64, 0u64, 0u64, Option.None, 0u64)
+    assert b_out_big.reserve_tokens == 40_000u64
+    assert b_out_big.threshold_tokens == 160_000u64
 
     let b_override = build_compaction_budget(128_000u64, 0u64, 500u64, Option.Some(40_000u64), 10u64, 20u64, 30u64, Option.Some(700u64), 50u64)
     assert b_override.keep_recent_tokens == 500u64
@@ -550,5 +562,282 @@ test "empty summary is reported as a compaction error, not silently retried" {
         assert failed
         // Nothing was committed.
         assert SessionStore.len() == 6u64
+    }
+}
+
+test "compaction transcript clips fields, keeps tool names and caps total size" {
+    let big: str = ""
+    let i = 0u64
+    while i < 600u64 {
+        big.push("0123456789")
+        i += 1u64
+    }
+    let msgs: Vec<Message> = [
+        Message { role: .User, content: "goal message" },
+        Message {
+            role: .Assistant,
+            content: "checking",
+            reasoning: big.clone(),
+            tool_calls: [ToolCall { id: "call-1", name: "bash", arguments: big.clone() }],
+        },
+        Message { role: .Tool, content: big.clone(), tool_call_id: "call-1", name: "bash" },
+        Message { role: .Assistant, content: "done" },
+    ]
+    let transcript = compaction_transcript(msgs)
+    assert transcript.contains("[Tool result bash call-1]:")
+    assert transcript.contains("[Assistant tool calls]: bash(call-1)")
+    assert transcript.contains("[Assistant reasoning]:")
+    assert transcript.contains("bytes omitted for summary")
+    assert transcript.len() < big.len() + 4_000u64
+
+    // A long conversation keeps its goal and newest messages, omitting the middle.
+    let many: Vec<Message> = []
+    let j = 0u64
+    while j < 80u64 {
+        many.push(Message { role: .User, content: "user goal ${j} ${big}" })
+        many.push(Message { role: .Assistant, content: "assistant reply ${j} ${big}" })
+        j += 1u64
+    }
+    let capped = compaction_transcript(many)
+    assert capped.len() <= COMPACT_TRANSCRIPT_MAX_CHARS + 200u64
+    assert capped.contains("user goal 0")
+    assert capped.contains("assistant reply 79")
+    assert capped.contains("middle messages omitted")
+}
+
+test "valid_compaction_summary rejects transcript role-play and oversized output" {
+    assert valid_compaction_summary("## Goal\n- summarize work\n\n## Open tasks\n- none")
+    assert !valid_compaction_summary("")
+    assert !valid_compaction_summary("tool: pub fn nonsense()\nassistant: [reasoning: x]")
+    assert !valid_compaction_summary("User:\n[Context] fabricated")
+    assert !valid_compaction_summary("summary [tool calls: bash {...}]")
+    let oversized: str = ""
+    let k = 0u64
+    while k < COMPACT_SUMMARY_MAX_CHARS + 1u64 {
+        oversized.push("x")
+        k += 1u64
+    }
+    assert !valid_compaction_summary(oversized)
+}
+
+/// First summary attempt looks like a transcript; the retry returns a clean structured summary.
+layer RetrySummaryModel: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            return ModelReply { text: "tool: fake output\nassistant: [reasoning: continuing]" }
+        }
+        if !req.messages[0].content.contains("previous reply was rejected") {
+            fail ModelError { message: "retry request did not carry the corrective note" }
+        }
+        ModelReply { text: "## Goal\n- retry ok" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "answer" })
+        ModelReply { text: "answer" }
+    }
+}
+
+/// Every summary attempt looks like a transcript role-play.
+layer BadSummaryModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "User:\n[Context] fabricated\ntool: raw dump" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "answer" })
+        ModelReply { text: "answer" }
+    }
+}
+
+/// Summary completion stops at the output cap and must not become a checkpoint.
+layer LengthSummaryModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "partial summary", finish_reason: "length" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "answer" })
+        ModelReply { text: "answer" }
+    }
+}
+
+test "invalid summary is retried once and accepted when the retry is clean" {
+    provide { MemorySession, NoTools, MinimalPrompt, RetrySummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "turn 1 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 1 with enough words" })
+        SessionStore.append(Message { role: Role.User, content: "turn 2 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 2 with enough words" })
+        SessionStore.append(Message { role: Role.User, content: "turn 3 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 3 with enough words" })
+        let report = AgentLoop.compact()?
+        assert report.compacted
+        assert SessionStore.messages()[0].content.contains("retry ok")
+    }
+}
+
+test "invalid summary fails without committing a checkpoint" {
+    provide { MemorySession, NoTools, MinimalPrompt, BadSummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "turn 1 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 1 with enough words" })
+        SessionStore.append(Message { role: Role.User, content: "turn 2 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 2 with enough words" })
+        SessionStore.append(Message { role: Role.User, content: "turn 3 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 3 with enough words" })
+        let before_events = SessionStore.events().len()
+        let failed: bool = try {
+            let _ = AgentLoop.compact()?
+            false
+        } catch {
+            LoopError { message, .. } => message.contains("invalid summary"),
+        }
+        assert failed
+        assert SessionStore.events().len() == before_events
+        assert SessionStore.len() == 6u64
+    }
+}
+
+test "truncated summary response is rejected without committing" {
+    provide { MemorySession, NoTools, MinimalPrompt, LengthSummaryModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "turn 1 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 1 with enough words" })
+        SessionStore.append(Message { role: Role.User, content: "turn 2 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 2 with enough words" })
+        SessionStore.append(Message { role: Role.User, content: "turn 3 with enough words" })
+        SessionStore.append(Message { role: Role.Assistant, content: "answer 3 with enough words" })
+        let before_events = SessionStore.events().len()
+        let failed: bool = try {
+            let _ = AgentLoop.compact()?
+            false
+        } catch {
+            LoopError { message, .. } => message.contains("output token cap"),
+        }
+        assert failed
+        assert SessionStore.events().len() == before_events
+        assert SessionStore.len() == 6u64
+    }
+}
+
+
+/// Fires one provider-confirmed context overflow, then answers normally after compaction.
+layer OverflowOnceModel: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let _ = req
+        ModelReply { text: "## Goal\n- recover from overflow" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        let n: u64 = std.sync.Shared.with_mutex(calls, { mut c =>
+            let current = c
+            c += 1u64
+            current
+        })
+        if n == 0u64 {
+            fail ModelError { message: "context length exceeded", kind: .ContextOverflow }
+        }
+        on_event(ModelStreamEvent.Text { delta: "recovered after overflow" })
+        ModelReply { text: "recovered after overflow" }
+    }
+}
+
+test "provider context overflow compacts once and retries the request" {
+    provide { MemorySession, NoTools, MinimalPrompt, OverflowOnceModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, std.sys.Clock = std.sys.Clock.Live } {
+        SessionStore.append(Message { role: Role.User, content: "prior question one with a long description so the projection is larger than the summary plus kept messages" })
+        SessionStore.append(Message { role: Role.Assistant, content: "prior answer one with a long description so the projection is larger than the summary plus kept messages" })
+        SessionStore.append(Message { role: Role.User, content: "prior question two with a long description so the projection is larger than the summary plus kept messages" })
+        SessionStore.append(Message { role: Role.Assistant, content: "prior answer two with a long description so the projection is larger than the summary plus kept messages" })
+        SessionStore.append(Message { role: Role.User, content: "prior question three with a long description so the projection is larger than the summary plus kept messages" })
+        SessionStore.append(Message { role: Role.Assistant, content: "prior answer three with a long description so the projection is larger than the summary plus kept messages" })
+        let compacted: Vec<str> = []
+        let report = AgentLoop.run_turn_stream(
+            "new question after overflow",
+            "/work",
+            { ev => match ev {
+                .Compacted { before_tokens, after_tokens, .. } => compacted.push("${before_tokens}->${after_tokens}"),
+                _ => (),
+            } },
+            { => false },
+            { _req => true },
+        )?
+        assert report.text == "recovered after overflow"
+        assert report.model_calls == 1u64
+        assert compacted.len() == 1u64
+        let msgs = SessionStore.messages()
+        assert msgs[0].role is Role.System
+        assert msgs[0].content.contains("recover from overflow")
+        assert msgs[msgs.len() - 1u64].content == "recovered after overflow"
+    }
+}
+
+/// Checks the independent summary request's wrappers, instruction and field clipping.
+layer SummaryRequestCheckModel: Model {
+    fn complete(req: ModelRequest) -> ModelReply fails { ModelError } {
+        let body: str = req.messages[0].content.clone()
+        if !req.system.contains("Do not continue the conversation") {
+            fail ModelError { message: "summary system prompt does not forbid continuation" }
+        }
+        if !body.contains("<conversation>") || !body.contains("</conversation>") {
+            fail ModelError { message: "transcript not wrapped in conversation tags" }
+        }
+        if !body.contains("<previous-summary>") || !body.contains("OLD SUMMARY") {
+            fail ModelError { message: "previous summary not wrapped" }
+        }
+        if !body.contains("Output only the compact structured summary") {
+            fail ModelError { message: "missing explicit summary instruction" }
+        }
+        if !body.contains("[Tool result bash call-1]:") {
+            fail ModelError { message: "tool name/id missing from transcript" }
+        }
+        if body.contains("LONG_TOOL_OUTPUT_MARKER_END") {
+            fail ModelError { message: "long tool result was not clipped" }
+        }
+        ModelReply { text: "## Goal\n- inspected summary request" }
+    }
+    fn stream(req: ModelRequest, on_event: |ModelStreamEvent| -> (), cancelled: || -> bool) -> ModelReply fails { ModelError } {
+        let _ = req
+        if cancelled() { fail ModelError { message: "cancelled", kind: .Cancelled } }
+        on_event(ModelStreamEvent.Text { delta: "ok" })
+        ModelReply { text: "ok" }
+    }
+}
+
+test "pi summarizer wraps transcript with explicit instruction and clips long tool output" {
+    provide { SummaryRequestCheckModel, PiSummarizer } {
+        let long: str = ""
+        let i = 0u64
+        while i < 400u64 {
+            long.push("0123456789")
+            i += 1u64
+        }
+        long.push("LONG_TOOL_OUTPUT_MARKER_END")
+        let res = Summarizer.summarize(SummaryRequest {
+            older_messages: [
+                Message { role: .User, content: "old user goal" },
+                Message {
+                    role: .Assistant,
+                    tool_calls: [ToolCall { id: "call-1", name: "bash", arguments: "{\"command\":\"cat huge\"}" }],
+                },
+                Message { role: .Tool, content: long, tool_call_id: "call-1", name: "bash" },
+                Message { role: .Assistant, content: "old answer" },
+            ],
+            previous_summary: "OLD SUMMARY",
+            read_files: [],
+            modified_files: [],
+            strategy: "pi-default",
+        })?
+        assert res.text.contains("inspected summary request")
     }
 }

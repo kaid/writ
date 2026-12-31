@@ -3,7 +3,7 @@ namespace writ.session
 test "file session persists JSONL messages and reloads them" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "/data/sess-1.jsonl", id: "sess-1" }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             assert writ.core.SessionStore.len() == 0u64
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "hi" })
             writ.core.SessionStore.append(writ.core.Message {
@@ -21,7 +21,7 @@ test "file session persists JSONL messages and reloads them" {
         assert file_text.contains("\"role\":\"User\"")
         assert file_text.contains("\"reasoning\":\"thought\"")
         let cfg2 = SessionConfig { path: "/data/sess-1.jsonl", id: "sess-1" }
-        provide { FileSession(cfg2) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg2) } {
             assert writ.core.SessionStore.len() == 3u64
             let ms = writ.core.SessionStore.messages()
             assert ms[0].role is .User
@@ -47,7 +47,7 @@ test "file session persists JSONL messages and reloads them" {
 test "a new session file is created lazily on the first conversation message" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "/data/lazy.jsonl", id: "lazy" }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             let fresh: bool = std.sys.Fs.exists("/data/lazy.jsonl")?
             assert !fresh
             // Setup and clear entries stay in memory while there is no conversation.
@@ -78,7 +78,7 @@ test "new_session and empty session files stay lazy until the first message" {
         std.sys.Fs.make_dir_all("/data")?
         std.sys.Fs.write("/data/empty.jsonl", std.bytes.of_str(""))?
         let cfg = SessionConfig { path: "/data/empty.jsonl", id: "empty", dir: "/data" }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             let untouched: str = std.sys.Fs.read_text("/data/empty.jsonl")?
             assert untouched == ""
             let new_id: str = writ.core.SessionControl.new_session()
@@ -95,7 +95,7 @@ test "new_session and empty session files stay lazy until the first message" {
         }
         // Reopening an existing empty file also writes the header with the first message.
         let cfg2 = SessionConfig { path: "/data/empty.jsonl", id: "empty", dir: "/data" }
-        provide { FileSession(cfg2) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg2) } {
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "kept" })
         }
         let filled: str = std.sys.Fs.read_text("/data/empty.jsonl")?
@@ -108,7 +108,7 @@ test "new_session and empty session files stay lazy until the first message" {
 test "an empty path keeps the session in memory only" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "", id: "memory" }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "hi" })
             assert writ.core.SessionStore.len() == 1u64
         }
@@ -143,7 +143,7 @@ test "session control lists, resumes and creates sessions" {
         std.sys.Env.Test.set("HOME", "/home/t")
         std.sys.Fs.make_dir_all("/data")?
         let cfg = SessionConfig { path: "/data/a.jsonl", id: "a", dir: "/data" }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "a1" })
             writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "a2" })
             assert writ.core.SessionControl.current_id() == "a"
@@ -181,7 +181,7 @@ test "branch_to copies a prefix into a new session and keeps the old session fil
         std.sys.Env.Test.set("HOME", "/home/t")
         std.sys.Fs.make_dir_all("/data")?
         let cfg = SessionConfig { path: "/data/main.jsonl", id: "main", dir: "/data" }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "u1" })
             writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "a1" })
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "u2" })
@@ -215,25 +215,37 @@ test "branch_to copies a prefix into a new session and keeps the old session fil
     }
 }
 
-test "file session persists per-session model and effort prefs" {
+test "file session persists per-session model and effort prefs through metadata" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "/data/pref.jsonl", id: "pref" }
-        provide { FileSession(cfg) } {
-            let empty = writ.core.SessionPrefs.load()
-            assert empty.provider == "" && empty.model == "" && empty.effort == ""
-            writ.core.SessionPrefs.save("vercel", "deepseek-v4.1-flash", "high")
-            let got = writ.core.SessionPrefs.load()
-            assert got.provider == "vercel"
-            assert got.model == "deepseek-v4.1-flash"
-            assert got.effort == "high"
-        }
-        let raw = std.sys.Fs.read_text("/data/pref.jsonl.state.json")?
-        assert raw.contains("deepseek-v4.1-flash")
-        assert raw.contains("\"provider\":\"vercel\"")
-        let cfg2 = SessionConfig { path: "", id: "memory" }
-        provide { FileSession(cfg2) } {
-            writ.core.SessionPrefs.save("opencode", "ignored", "low")
-            assert writ.core.SessionPrefs.load().provider == "" && writ.core.SessionPrefs.load().model == ""
+        provide { writ.store.SqliteMetadataStore("/data/meta.db") } {
+            provide { FileSession(cfg) } {
+                let empty = writ.core.SessionPrefs.load()
+                assert empty.provider == "" && empty.model == "" && empty.effort == ""
+                writ.core.SessionPrefs.save("vercel", "deepseek-v4.1-flash", "high")
+                let got = writ.core.SessionPrefs.load()
+                assert got.provider == "vercel"
+                assert got.model == "deepseek-v4.1-flash"
+                assert got.effort == "high"
+                let stored = match writ.core.SessionMetadata.load_prefs("pref") {
+                    .Some(p) => p,
+                    .None => writ.core.ModelPrefs {},
+                }
+                assert stored.effort == "high"
+            }
+            let cfg2 = SessionConfig { path: "/data/pref.jsonl", id: "pref" }
+            provide { FileSession(cfg2) } {
+                let got = writ.core.SessionPrefs.load()
+                assert got.provider == "vercel"
+                assert got.model == "deepseek-v4.1-flash"
+                assert got.effort == "high"
+            }
+            let memcfg = SessionConfig { path: "", id: "memory" }
+            provide { FileSession(memcfg) } {
+                writ.core.SessionPrefs.save("opencode", "ignored", "low")
+                assert writ.core.SessionPrefs.load().provider == "" && writ.core.SessionPrefs.load().model == ""
+                assert writ.core.SessionMetadata.load_prefs("memory") is .None
+            }
         }
     }
 }
@@ -245,7 +257,7 @@ test "malformed log lines are skipped while valid events load" {
         let bad = "not json\n{\"v\":2,\"seq\":1,\"kind\":\"message\",\"message\":{\"role\":\"User\",\"content\":\"old question\"}}\n{\"v\":2,\"seq\":2,\"kind\":\"message\",\"message\":{\"role\":\"Assistant\",\"content\":\"old answer\"}}\n"
         std.sys.Fs.write("/data/mixed.jsonl", std.bytes.of_str(bad))?
         let cfg = SessionConfig { path: "/data/mixed.jsonl", id: "mixed" }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             assert writ.core.SessionStore.len() == 2u64
             let events = writ.core.SessionStore.events()
             assert events.len() == 2u64
@@ -258,7 +270,7 @@ test "malformed log lines are skipped while valid events load" {
         assert text.starts_with(bad)
         assert text.contains("new question")
         let cfg2 = SessionConfig { path: "/data/mixed.jsonl", id: "mixed" }
-        provide { FileSession(cfg2) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg2) } {
             assert writ.core.SessionStore.len() == 3u64
             let ms = writ.core.SessionStore.messages()
             assert ms[0].content == "old question"
@@ -269,7 +281,7 @@ test "malformed log lines are skipped while valid events load" {
 test "file session compaction appends a checkpoint without rewriting raw messages" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "/data/compact.jsonl", id: "compact" }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "u1" })
             writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "a1" })
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "u2" })
@@ -299,7 +311,7 @@ test "file session compaction appends a checkpoint without rewriting raw message
             assert after_text.contains("\"kind\":\"compaction\"")
         }
         let reload_cfg = SessionConfig { path: "/data/compact.jsonl", id: "compact" }
-        provide { FileSession(reload_cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(reload_cfg) } {
             assert writ.core.SessionStore.len() == 3u64
             let ms = writ.core.SessionStore.messages()
             assert ms[0].role is .System
@@ -332,7 +344,7 @@ test "message image references persist as metadata and reload intact" {
             height: 600u64,
             name: "shot.png",
         }
-        provide { FileSession(cfg) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
             writ.core.SessionStore.append(writ.core.Message { role: .User, content: "look" })
             writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "", tool_calls: [writ.core.ToolCall { id: "c1", name: "read_image", arguments: "{}" }] })
             writ.core.SessionStore.append(writ.core.Message {
@@ -350,7 +362,7 @@ test "message image references persist as metadata and reload intact" {
         assert log.contains("\"name\":\"shot.png\"")
         assert log.len() < 2000u64
         let cfg2 = SessionConfig { path: "/data/img.jsonl", id: "img" }
-        provide { FileSession(cfg2) } {
+        provide { writ.core.NoMetadataStore, FileSession(cfg2) } {
             let ms = writ.core.SessionStore.messages()
             assert ms.len() == 3u64
             assert ms[0].images.len() == 0u64
@@ -358,6 +370,58 @@ test "message image references persist as metadata and reload intact" {
             assert ms[2].images[0].id == ref.id
             assert ms[2].images[0].width == 800u64
             assert ms[2].images[0].height == 600u64
+        }
+    }
+}
+
+test "sqlite metadata layer indexes sessions and supplies preferences" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-session-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let db_path: str = std.path.join(dir, "writ.db")
+        let cfg = SessionConfig { path: std.path.join(dir, "sess-sql.jsonl"), id: "sess-sql", dir: dir.clone() }
+        provide { writ.store.SqliteMetadataStore(db_path) } {
+            assert writ.core.SessionMetadata.save_prefs("sess-sql", writ.core.ModelPrefs { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", effort: "medium" })
+            provide { FileSession(cfg) } {
+                writ.core.SessionStore.append(writ.core.Message { role: .User, content: "hello sqlite metadata" })
+                writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "answer with enough words" })
+                let entries = writ.core.SessionMetadata.list()
+                assert entries.len() == 1u64
+                assert entries[0].id == "sess-sql"
+                assert entries[0].messages == 2u64
+                assert entries[0].tokens > 0u64
+
+                let listed = writ.core.SessionControl.list()
+                assert listed.len() == 1u64
+                assert listed[0].id == "sess-sql"
+                assert listed[0].messages == 2u64
+
+                // A stale index row (wrong count/mtime) is refreshed from the JSONL file.
+                writ.core.SessionMetadata.upsert(writ.core.SessionIndexEntry {
+                    id: "sess-sql",
+                    path: std.path.join(dir, "sess-sql.jsonl"),
+                    messages: 99u64,
+                    tokens: 0u64,
+                    updated_at_ns: 1u64,
+                })
+                let refreshed = writ.core.SessionControl.list()
+                assert refreshed.len() == 1u64
+                assert refreshed[0].messages == 2u64
+
+                let prefs = writ.core.SessionPrefs.load()
+                assert prefs.provider == "vercel"
+                assert prefs.model == "deepseek/deepseek-v4.1-flash"
+                assert prefs.effort == "medium"
+
+                writ.core.SessionPrefs.save("opencode", "deepseek-v4.1-flash", "high")
+                let stored = match writ.core.SessionMetadata.load_prefs("sess-sql") {
+                    .Some(p) => p,
+                    .None => writ.core.ModelPrefs {},
+                }
+                assert stored.provider == "opencode"
+                assert stored.effort == "high"
+            }
         }
     }
 }

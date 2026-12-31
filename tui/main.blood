@@ -40,8 +40,8 @@ pub enum UiMsg {
     UndoConfirm,
     UndoCancel,
     ToggleToolCard { index: u64 },
-    ModelChanged { model: str, message: str },
-    ModelRestored { model: str, effort: str },
+    ModelChanged { model: str, message: str, context_window: u64 = 0u64 },
+    ModelRestored { model: str, effort: str, context_window: u64 = 0u64 },
     ApprovalRequest { id: str, name: str, arguments: str },
     Notice { text: str },
     Compacted { before_tokens: u64, after_tokens: u64, before_messages: u64, after_messages: u64 },
@@ -137,6 +137,8 @@ pub struct State {
     /// Rough context token estimate and message count, refreshed by the worker.
     pub tokens: u64 = 0u64,
     pub messages: u64 = 0u64,
+    /// Resolved context window of the active model (0 when unknown).
+    pub context_window: u64 = 0u64,
     /// Latest model call provider usage, used for the status-row cache hit rate.
     pub prompt_tokens: u64 = 0u64,
     pub cached_tokens: u64 = 0u64,
@@ -1603,6 +1605,27 @@ fn draw_jump_indicator(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
     }
 }
 
+fn compact_token_count(n: u64) -> str {
+    if n >= 1_000_000u64 {
+        let whole: u64 = n / 1_000_000u64
+        let dec: u64 = (n % 1_000_000u64) / 100_000u64
+        if dec == 0u64 { "${whole}M" } else { "${whole}.${dec}M" }
+    } else if n >= 1_000u64 {
+        let whole: u64 = n / 1_000u64
+        let dec: u64 = (n % 1_000u64) / 100u64
+        if dec == 0u64 { "${whole}k" } else { "${whole}.${dec}k" }
+    } else {
+        "${n}"
+    }
+}
+
+fn context_percent(tokens: u64, window: u64) -> u64 {
+    if window == 0u64 { return 0u64 }
+    let used: u64 = std.num.min<u64>(tokens, window)
+    let pct: u64 = (used * 100u64 + window / 2u64) / window
+    if pct > 100u64 { 100u64 } else { pct }
+}
+
 pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     let base_th = v.theme()
     let th = effort_theme(base_th, s.current_effort)
@@ -1708,7 +1731,18 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 v.text_untrusted(s.status, .{ foreground: th.quiet.foreground, attributes: th.quiet.attributes })
             }
             v.spacer(.Fill, .fixed(1))
-            v.text_untrusted("~${s.tokens} tok · ${s.messages} msg", .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
+            if s.context_window > 0u64 {
+                let pct: u64 = context_percent(s.tokens, s.context_window)
+                let used_txt: str = compact_token_count(s.tokens)
+                let win_txt: str = compact_token_count(s.context_window)
+                let pct_txt: str = "${pct}"
+                let msg_txt: str = "${s.messages}"
+                let usage_txt: str = tf(s.lang, "status.context", [used_txt, win_txt, pct_txt, msg_txt])
+                let usage_fg: ui.tokens.PackedColor = if pct >= 90u64 { th.warn.foreground } else { th.faint.foreground }
+                v.text_untrusted(usage_txt, .{ foreground: usage_fg, attributes: th.faint.attributes })
+            } else {
+                v.text_untrusted("~${s.tokens} tok · ${s.messages} msg", .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
+            }
             if s.cache_hit_percent is .Some(pct) {
                 let pct_txt: str = "${pct}"
                 v.text_untrusted(tf1(s.lang, "status.cache_hit", pct_txt), .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
@@ -2362,6 +2396,7 @@ fn failure_kind(lang: str, kind: writ.core.ModelErrorKind) -> str {
         .Network => tr(lang, "failure.network"),
         .Server => tr(lang, "failure.server"),
         .Cancelled => tr(lang, "failure.cancelled"),
+        .ContextOverflow => tr(lang, "failure.context"),
         .Unknown => "",
     }
 }
@@ -3258,18 +3293,20 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             s.busy = false
             .Redraw
         },
-        .ModelChanged { model, message } => {
+        .ModelChanged { model, message, context_window } => {
             let parsed_effort: str = effort_from_label(model)
             if parsed_effort.len() > 0u64 { s.current_effort = parsed_effort }
             s.model = model
+            if context_window > 0u64 { s.context_window = context_window }
             s.entries.push(Entry { who: "info", text: message })
             s.status = tr(s.lang, "status.ready")
             s.busy = false
             .Redraw
         },
-        .ModelRestored { model, effort } => {
+        .ModelRestored { model, effort, context_window } => {
             s.model = model
             s.current_effort = effort
+            if context_window > 0u64 { s.context_window = context_window }
             .Redraw
         },
         .ApprovalRequest { id, name, arguments } => {
@@ -3531,6 +3568,7 @@ pub struct Startup {
     pub mcp_path: str,
     pub codemode_allow: str = "",
     pub attachments_root: str = "",
+    pub store_path: str = "",
 }
 
 fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
@@ -3671,6 +3709,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     state.entries = entries_from_messages(writ.core.SessionStore.messages())
     state.tokens = writ.core.AgentLoop.usage_tokens()
     state.messages = writ.core.SessionStore.len()
+    state.context_window = writ.core.ModelSwitch.context_window()
     state.current_effort = writ.core.ModelSwitch.current_effort()
     let initial_approval: u64 = approval_mode_to_num(profile.approval)
     let status = 0i32
@@ -3753,7 +3792,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
                             writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                             let label: str = writ.core.ModelSwitch.current()
-                            let _ = ui_sink.send(UiMsg.ModelChanged { model: label.clone(), message: tf1(lang, "notice.provider_set", label) })
+                            let _ = ui_sink.send(UiMsg.ModelChanged { model: label.clone(), message: tf1(lang, "notice.provider_set", label), context_window: writ.core.ModelSwitch.context_window() })
                         } else {
                             let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.provider_unknown", provider) })
                         }
@@ -3804,7 +3843,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
                             let msgs = writ.core.SessionStore.messages()
                             let _ = ui_sink.send(UiMsg.SessionLoaded { id: current, messages: msgs })
-                            let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort() })
+                            let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort(), context_window: writ.core.ModelSwitch.context_window() })
                             let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
                         } else {
                             let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.session_not_found", id) })
@@ -3817,7 +3856,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                         let _ = ui_sink.send(UiMsg.SessionLoaded { id, messages: [] })
                         let _ = ui_sink.send(UiMsg.Usage { tokens: 0u64, messages: 0u64 })
-                        let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort() })
+                        let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort(), context_window: writ.core.ModelSwitch.context_window() })
                         let _ = waker.wake()
                     },
                     .Compact => {
@@ -3857,7 +3896,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         } else {
                             tf1(lang, "notice.model_unknown", spec)
                         }
-                        let _ = ui_sink.send(UiMsg.ModelChanged { model: label, message: msg })
+                        let _ = ui_sink.send(UiMsg.ModelChanged { model: label, message: msg, context_window: writ.core.ModelSwitch.context_window() })
                         let _ = waker.wake()
                     },
                     .Ask { text, cwd: job_cwd } => {
@@ -4132,7 +4171,10 @@ pub fn main() -> u8 {
         let cli_args: Vec<str> = std.os.args()
         let cli: str = if cli_args.len() > 0u64 { cli_args[0].clone() } else { "" }
         if cli == "sessions" {
-            let out: str = writ.session.cli_list_sessions()
+            let store_path: str = writ.store.default_db_path()
+            let out: str = provide { writ.store.SqliteMetadataStore(store_path) } {
+                writ.session.cli_list_sessions()
+            }
             let ok: bool = try {
                 std.sys.Stdio.write_out(out)?
                 true
@@ -4225,7 +4267,7 @@ pub fn main() -> u8 {
         } else {
             Option.None
         }
-        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root() }
+        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path() }
     }
     let profile = startup.profile
     let cwd = startup.cwd
@@ -4243,6 +4285,7 @@ pub fn main() -> u8 {
     let use_builtin: bool = profile.tools != "none"
     let session_path: str = if profile.session == "memory" { "" } else { startup.session.path.clone() }
     let session_cfg = writ.session.SessionConfig { path: session_path, id: startup.session.id.clone(), dir: startup.session.dir.clone() }
+    let store_path: str = startup.store_path.clone()
     let jobs_dir: str = startup.jobs_dir.clone()
     let mcp_path: str = startup.mcp_path.clone()
     let enable_bg: bool = profile.has_plugin("writ.background")
@@ -4280,6 +4323,7 @@ pub fn main() -> u8 {
             writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
+            writ.store.SqliteMetadataStore(store_path),
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }
@@ -4307,6 +4351,7 @@ pub fn main() -> u8 {
             writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
+            writ.store.SqliteMetadataStore(store_path),
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }
@@ -4333,6 +4378,7 @@ pub fn main() -> u8 {
             writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
+            writ.store.SqliteMetadataStore(store_path),
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }
@@ -4355,6 +4401,7 @@ pub fn main() -> u8 {
             writ.core.PiSummarizer,
             writ.core.DefaultLoop,
             writ.core.DefaultSessionHistory,
+            writ.store.SqliteMetadataStore(store_path),
         } {
             run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit)
         }

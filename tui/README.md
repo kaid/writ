@@ -174,7 +174,10 @@ before releasing channels and shared flags.
   scrolls while extending the selection, and selections are anchored to content across scrolls.
   Copy uses `pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux, `clip` on Windows, with an
   OSC 52 fallback for terminals that support it.
-- **Context usage & compaction**: the status row shows `~N tok · M msg`. `/compact` summarizes
+- **Context usage & compaction**: the status row shows `~used/window tok (percent%) · M msg`
+  (for example `~51.6k/1M tok (5%) · 72 msg`) using the active model's resolved context window,
+  turning warning-colored at 90%+, and refreshes the window on model/provider/session switches.
+  `/compact` summarizes
   older turns into one structured system summary (Goal/Decisions/Files/Errors/Open tasks) and
   keeps a token-budgeted recent tail (at least the last 4 projected messages, safe user/assistant
   boundaries, complete `assistant(tool_calls) -> tool` groups, and the original user goal
@@ -182,13 +185,17 @@ before releasing channels and shared flags.
   `Summarizer` seams (defaults: `pi-default` + independent summary request with previous-summary
   chaining) select and summarize; the executor validates that the projected view is strictly
   smaller before appending a `CompactionCheckpoint` (raw events stay in the log, projection
-  hides the shadowed range). The default auto threshold is model-window aware
-  (`window - reserve`, with `reserve`/`keepRecent` computed from the window; system prompt,
-  tool schemas and output reserve all count, and provider-reported prompt usage is preferred
-  with only the appended tail estimated), or an explicit `WRIT_COMPACT_TOKENS` override
-  (`0` disables). Auto-compaction runs **between model steps inside the current turn** and after
-  a turn; the TUI shows an `auto-compacted context: ~before -> ~after tok` notice. Failure or a
-  non-shrinking result leaves the projection unchanged.
+  hides the shadowed range). Summaries are validated (shape, size and length-stop checks;
+  transcript-like output is retried once and rejected without committing). The default auto
+  threshold is model-window aware (`window - reserve`, with a 10%/32k headroom and
+  `keepRecent = min(32768, 16% of window)`; per-model `model_context_windows` rules override the
+  provider fallback; system prompt, tool schemas and output reserve all count, and
+  provider-reported prompt usage is preferred with only the appended tail estimated), or an
+  explicit `WRIT_COMPACT_TOKENS` override (`0` disables). Auto-compaction runs **between model
+  steps inside the current turn** and after a turn; a provider-confirmed context-overflow error
+  compacts once and retries the same request. The TUI shows an
+  `auto-compacted context: ~before -> ~after tok` notice. Failure or a non-shrinking result
+  leaves the projection unchanged.
 - **Collapsible tool output**: cards longer than 8 lines show the first 8 plus a
   `[... N more lines — Ctrl+E or click to expand]` hint. Clicking that hint toggles that card
   individually (and shows `[click or Ctrl+E to collapse]` when open); `Ctrl+E` remains the

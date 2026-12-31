@@ -14,6 +14,7 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 | `writ.core.Attachments` | `NoAttachments`, `writ.attachment.LocalAttachments` | content-addressed image store: `save_image(bytes, name) -> ImageRef`, `image_bytes(ref)` |
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
 | `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
+| `writ.core.SessionMetadata` / `ModelCatalogCache` | `NoMetadataStore` (inert/JSON fallback), `writ.store.SqliteMetadataStore` | rebuildable session index/prefs and provider model catalog caches; the JSONL log remains canonical |
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction |
 | `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
 
@@ -128,9 +129,16 @@ The session architecture is intentionally split into three layers:
      token-budget recent tail with a 4-message protection floor, verbatim goal anchor for
      single-turn splits, and previous-summary chaining on repeated compactions.
    - Default `PiSummarizer`: independent summary request (Pi-style), carrying the previous
-     summary and cumulative file operation list forward when recompacting; the executor also
-     appends deterministic `<read-files>` / `<modified-files>` path lists to the checkpoint
-     summary and stores them on the checkpoint.
+     summary and cumulative file operation list forward when recompacting; the transcript uses
+     explicit `[User]`/`[Assistant]`/`[Assistant tool calls]`/`[Tool result name id]` labels,
+     clips per-field content (reasoning 1k, tool results 2k, tool args 1k, message text 8k
+     bytes), caps the whole transcript (120k bytes, keeping the first goal and newest messages),
+     wraps it in `<conversation>` with an explicit "summarize, do not continue" instruction.
+     Complete summaries that stop at the output cap are rejected; the executor also validates
+     the summary shape/size (24k bytes max, no transcript/role-play markers), retries once on a
+     malformed result, and refuses to commit if still invalid. The executor appends deterministic
+     `<read-files>` / `<modified-files>` path lists to the checkpoint summary and stores them on
+     the checkpoint.
    - Optional prefix replay mode (`WRIT_COMPACT_SUMMARIZER=replay` or the drop-in
      `ReplayPrefixSummarizer` layer): replays the exact main request prefix (same system prompt,
      tool schemas and projected messages up to the cut) and appends only a short summary
@@ -139,12 +147,18 @@ The session architecture is intentionally split into three layers:
      summarizer layers can replace either behavior while keeping the immutable log and executor
      invariants.
    - Budgets are model-window aware: providers expose `ModelSwitch.context_window()` /
-     `output_reserve()` (config/env, default 128000/16384). `reserve = max(output reserve,
-     min(16384, window/4))`, `keepRecent = min(20000, floor(window * 16%))`, and auto threshold =
-     `window - reserve` unless `WRIT_COMPACT_TOKENS` is set (0 disables). Usage counts the system
-     prompt, tool schemas and messages; when the provider reports real `usage.prompt_tokens`,
-     that is preferred and only messages appended after the request are estimated as tail.
-     Auto/manual/overflow triggers are explicit.
+     `output_reserve()`. The selected model's window resolves from explicit
+     `model_context_windows` rules (`model-or-glob` → tokens), then the provider catalog's
+     declared `context_window` (in-memory or disk-cached), then the provider fallback
+     (`context_window`/env, default 128000). The default formulas are
+     `reserve = max(min(output reserve, window/4), min(max(floor(window * 10%), 32768), window/2))`,
+     `keepRecent = min(32768, floor(window * 16%))`, and auto threshold = `window - reserve`
+     (for 128k: reserve 32,768, threshold 95,232, keepRecent 20,480) unless `WRIT_COMPACT_TOKENS`
+     is set (0 disables). Usage counts the system prompt, tool schemas and messages; when the
+     provider reports real `usage.prompt_tokens`, that is preferred and only messages appended
+     after the request are estimated as tail. Auto/manual/overflow triggers are explicit:
+     provider-confirmed context-overflow errors (`ContextOverflow`) compact once with the
+     overflow trigger (bypassing the pressure threshold) and retry the request once per turn.
 
 `writ.core.MinimalPrompt` follows OPPI's classic, minimal prompt almost verbatim: one identity
 line ("no one will answer questions: work until the task is fully done, verify, then summarize"),
