@@ -65,7 +65,7 @@ pub enum UiMsg {
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum PanelKind { None, Jobs, Sessions, Models, Providers, Efforts }
+pub enum PanelKind { None, Jobs, Sessions, Models, Providers, Efforts, Info }
 
 pub struct PanelItem {
     pub label: str,
@@ -1414,6 +1414,7 @@ fn panel_title(kind: PanelKind, lang: str) -> str {
         .Models => tr(lang, "panel.title.models"),
         .Providers => tr(lang, "panel.title.providers"),
         .Efforts => tr(lang, "panel.title.efforts"),
+        .Info => tr(lang, "panel.title.info"),
         .None => "",
     }
 }
@@ -1425,6 +1426,7 @@ fn panel_hint(kind: PanelKind, lang: str) -> str {
         .Models => tr(lang, "panel.hint.models"),
         .Providers => tr(lang, "panel.hint.providers"),
         .Efforts => tr(lang, "panel.hint.efforts"),
+        .Info => tr(lang, "panel.hint.info"),
         .None => "",
     }
 }
@@ -1626,6 +1628,39 @@ fn context_percent(tokens: u64, window: u64) -> u64 {
     if pct > 100u64 { 100u64 } else { pct }
 }
 
+fn info_context_text(s: State) -> str {
+    if s.context_window > 0u64 {
+        let pct: u64 = context_percent(s.tokens, s.context_window)
+        let used_txt: str = compact_token_count(s.tokens)
+        let win_txt: str = compact_token_count(s.context_window)
+        "~${used_txt}/${win_txt} tok (${pct}%)"
+    } else {
+        "~${s.tokens} tok"
+    }
+}
+
+fn build_info_items(s: State) -> Vec<PanelItem> {
+    let items: Vec<PanelItem> = []
+    items.push(PanelItem { label: "${tr(s.lang, "info.session")}: ${s.session}", value: s.session.clone() })
+    items.push(PanelItem { label: "${tr(s.lang, "info.model")}: ${s.model}", value: s.model.clone() })
+    items.push(PanelItem { label: "${tr(s.lang, "info.context")}: ${info_context_text(s)}", value: "" })
+    let msg_txt: str = "${s.messages}"
+    items.push(PanelItem { label: "${tr(s.lang, "info.messages")}: ${msg_txt}", value: "" })
+    for part in s.plugins.split(",") {
+        let name: str = part.trim()
+        if name.len() > 0u64 {
+            items.push(PanelItem { label: "${tr(s.lang, "info.plugin")}: ${name}", value: name.clone() })
+        }
+    }
+    items.push(PanelItem { label: "${tr(s.lang, "info.cwd")}: ${s.cwd}", value: s.cwd.clone() })
+    items.push(PanelItem { label: "${tr(s.lang, "info.approval")}: ${s.approval_mode}", value: "" })
+    items
+}
+
+fn resume_hint(session_id: str) -> str {
+    "resume: writ -r ${session_id}  (or writ --resume ${session_id})"
+}
+
 pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     let base_th = v.theme()
     let th = effort_theme(base_th, s.current_effort)
@@ -1688,15 +1723,10 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     }
 
     v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
-        // Header: brand, active model, and the loaded plugin ids.
+        // Header: brand and active model (session id and plugins live in /info).
         v.row_keyed("header", width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: th.raised) { v =>
             v.text("writ", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
             v.text_untrusted(s.model, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
-            if s.session.len() > 0u64 {
-                v.text_untrusted(s.session, foreground: th.faint.foreground, attributes: th.faint.attributes)
-            }
-            v.spacer(.Fill, .fixed(1))
-            v.text_untrusted(s.plugins, foreground: th.faint.foreground, attributes: th.faint.attributes)
         }
 
         // Transcript: user blocks, assistant/error markers, tool cards, and info lines.
@@ -2211,6 +2241,7 @@ priv fn rl_hist_search_cancel(mut s: State) {
 fn slash_command_table(lang: str) -> Vec<PanelItem> {
     [
         PanelItem { label: tr(lang, "slash.help"), value: "/help" },
+        PanelItem { label: tr(lang, "slash.info"), value: "/info" },
         PanelItem { label: tr(lang, "slash.model"), value: "/model" },
         PanelItem { label: tr(lang, "slash.provider"), value: "/provider" },
         PanelItem { label: tr(lang, "slash.effort"), value: "/effort" },
@@ -2242,7 +2273,7 @@ fn refresh_suggestions(mut s: State) {
 /// Only registered slash commands are intercepted; any other input (for example an absolute path
 /// like `/tmp/hello.txt里是什么？`) is a normal prompt sent to the model.
 fn is_known_command(text: str) -> bool {
-    if text == "/help" || text == "/quit" || text == "/clear" || text == "/model" || text == "/provider" {
+    if text == "/help" || text == "/info" || text == "/quit" || text == "/clear" || text == "/model" || text == "/provider" {
         return true
     }
     if text == "/sessions" || text == "/new" || text == "/compact" || text == "/resume" || text == "/jobs" || text == "/effort" || text == "/approve" {
@@ -2254,6 +2285,15 @@ fn is_known_command(text: str) -> bool {
 fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Action {
     if text == "/quit" {
         return .Quit
+    }
+    if text == "/info" {
+        s.panel = .Info
+        s.panel_items = build_info_items(s)
+        s.panel_all_items = []
+        s.panel_cursor = 0u64
+        s.panel_loading = false
+        s.status = tr(s.lang, "status.info")
+        return .Redraw
     }
     if text == "/clear" {
         s.entries.clear()
@@ -2665,6 +2705,7 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
                         let _ = sink.send(Job.SetEffort { effort })
                         return .Redraw
                     },
+                    .Info => (),
                     .None => (),
                 }
             }
@@ -4122,6 +4163,19 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.sync.Channel.release(inbox)
     std.sync.Channel.release(jobs)
     std.sync.Channel.release(approval_ch)
+    if profile.session != "memory" {
+        let resume_id: str = writ.core.SessionControl.current_id()
+        if resume_id.len() > 0u64 && writ.core.SessionStore.len() > 0u64 {
+            let line: str = "${resume_hint(resume_id)}\n"
+            let printed: bool = try {
+                std.sys.Stdio.write_out(line)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = printed
+        }
+    }
     if status == 0 { 0 } else { 1 }
 }
 
@@ -4230,7 +4284,7 @@ pub fn main() -> u8 {
             return if ok { 0 } else { 1 }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  --resume [id]    resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  resume the latest or named session\n  --session <id>   use a named session id\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true

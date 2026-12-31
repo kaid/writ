@@ -1983,3 +1983,53 @@ test "auto profile builds every provider route with credentials" {
     let none = build_provider_routes(false, false, oc, vx)
     assert none.len() == 0u64
 }
+
+test "header keeps only brand and model; /info shows session id and plugins" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State {
+        cwd: "/work",
+        model: "vercel/deepseek/deepseek-v4.1-flash · medium",
+        session: "sess-info-123",
+        plugins: "writ.core, writ.tools, writ.tui",
+        approval_mode: "dangerous",
+        context_window: 1_048_576u64,
+        input: tui.TextInputState.multiline(),
+    }
+    let _ = on_ui(mut state, UiMsg.Usage { tokens: 51_618u64, messages: 72u64 })
+    let app = tui.TestApp.new<UiMsg>(100u16, 24u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("writ")
+    assert app.contains("vercel/deepseek/deepseek-v4.1-flash · medium")
+    assert !app.contains("sess-info-123")
+    assert !app.contains("writ.core, writ.tools, writ.tui")
+
+    state.input.set_text("/info")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert state.panel is .Info
+    assert state.status == "info"
+    assert state.panel_items.len() >= 8u64
+    let has_session = false
+    let has_plugins = false
+    let has_context = false
+    for item in state.panel_items {
+        if item.label.contains("sess-info-123") { has_session = true }
+        if item.label.contains("writ.core") || item.label.contains("writ.tui") { has_plugins = true }
+        if item.label.contains("~51.6k/1M tok (5%)") { has_context = true }
+    }
+    assert has_session && has_plugins && has_context
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("session info")
+    assert app.contains("sess-info-123")
+    assert app.contains("writ.core")
+    assert on_event(mut state, key(terminal.KEY_ESCAPE), b"", sink) is .Redraw
+    assert state.panel is .None
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(jobs)
+}
+
+test "resume hint names both -r and --resume" {
+    let hint: str = resume_hint("sess-abc")
+    assert hint.contains("writ -r sess-abc")
+    assert hint.contains("writ --resume sess-abc")
+}

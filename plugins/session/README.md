@@ -40,8 +40,9 @@ overrides the directory.
 
 ```sh
 ./writ                        # new session (file appears on first message: sess-<timestamp>.jsonl)
-./writ --resume               # resume the latest session file
+./writ --resume               # resume the latest session file (-r is an alias)
 ./writ --resume <id>          # resume a named session
+./writ -r <id>                # short alias for resume
 ./writ --session <id>         # use a specific session id
 ./writ sessions               # list saved sessions with message counts (CLI)
 ```

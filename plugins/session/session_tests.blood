@@ -136,6 +136,29 @@ test "resolve_session honours --session and --resume" {
         assert cfg.id == "sess-2"
         assert cfg.path == "/home/t/.writ/sessions/sess-2.jsonl"
     }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Fs.make_dir_all("/home/t/.writ/sessions")?
+        std.sys.Fs.write("/home/t/.writ/sessions/sess-1.jsonl", std.bytes.of_str(""))?
+        std.sys.Fs.write("/home/t/.writ/sessions/sess-2.jsonl", std.bytes.of_str(""))?
+        std.sys.Env.Test.push_arg("writ")
+        std.sys.Env.Test.push_arg("-r")
+        let cfg = resolve_session()
+        assert cfg.id == "sess-2"
+        assert cfg.path == "/home/t/.writ/sessions/sess-2.jsonl"
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        std.sys.Fs.make_dir_all("/home/t/.writ/sessions")?
+        std.sys.Fs.write("/home/t/.writ/sessions/sess-1.jsonl", std.bytes.of_str(""))?
+        std.sys.Fs.write("/home/t/.writ/sessions/sess-2.jsonl", std.bytes.of_str(""))?
+        std.sys.Env.Test.push_arg("writ")
+        std.sys.Env.Test.push_arg("-r")
+        std.sys.Env.Test.push_arg("sess-1")
+        let cfg = resolve_session()
+        assert cfg.id == "sess-1"
+        assert cfg.path == "/home/t/.writ/sessions/sess-1.jsonl"
+    }
 }
 
 test "session control lists, resumes and creates sessions" {

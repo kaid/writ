@@ -24,7 +24,7 @@ pub fn resolve_session() -> SessionConfig needs { std.sys.Env, std.sys.Fs, std.s
     let i = 0u64
     while i < args.len() {
         let a: str = args[i]
-        if a == "--resume" {
+        if a == "--resume" || a == "-r" {
             resume = true
             if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
                 requested = args[i + 1u64].clone()

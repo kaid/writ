@@ -133,7 +133,7 @@ blood build writ.tui.main -o ./writ
 writ sessions     # list saved sessions with message counts
 writ plugins      # table of compiled-in manifests (id/kind/version/provides/requires)
 writ profile      # print the active profile JSON
-writ --resume     # resume the latest session
+writ -r           # resume the latest session (alias: --resume)
 writ --help
 ```
 

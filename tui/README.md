@@ -32,7 +32,7 @@ before releasing channels and shared flags.
   it in the same input burst, and on Kitty-capable terminals an Enter/newline event without a
   physical `us_key` identity is treated as a line break rather than submit, so voice input
   methods that emit a newline/Enter between phrases no longer submit the previous phrase.
-- **Multi-provider selection**: the header shows `provider/model · effort`; `/provider` opens the
+- **Multi-provider selection**: the header shows `writ` and `provider/model · effort`; `/provider` opens the
   active-route picker (current route marked), while `/model` lists provider-qualified choices and
   `/model <provider>/<id> [effort]` switches directly. Session state records provider + model +
   effort and restores it on resume/restart.
@@ -132,8 +132,12 @@ before releasing channels and shared flags.
   in-place truncation (`DefaultSessionHistory` layer, boundary validation), while the TUI only
   renders the button/modal and queues `Job.Rewind`.
 - **Slash commands** (whitelist only; any other `/...` text, such as an absolute path, is sent
-  as a normal prompt): `/help`, `/model`, `/model <id> [effort]`, `/effort`, `/approve`,
-  `/sessions`, `/jobs`, `/resume <id>`, `/new`, `/compact`, `/clear`, `/quit`.
+  as a normal prompt): `/help`, `/info`, `/model`, `/model <id> [effort]`, `/effort`, `/approve`,
+  `/sessions`, `/jobs`, `/resume <id>`, `/new`, `/compact`, `/clear`, `/quit`. `/info` opens a
+  scrollable session-info panel with the session id, model, context occupancy, message count,
+  cwd, approval mode and loaded plugins (the handler no longer prints the session id or plugin
+  list in the header). On exit, writ prints a resume hint using the current session id:
+  `resume: writ -r <id>  (or writ --resume <id>)`; `-r` and `--resume` are both accepted.
 - **Slash completion**: typing `/...` (a command name without arguments) shows a suggestion
   list below the prompt; `↑↓` moves the selection, `Tab` completes it, and `Enter` applies and
   runs the highlighted match (the first match by default) when the command name is unfinished.
@@ -215,7 +219,7 @@ before releasing channels and shared flags.
   only y/n/Esc and empty-input Enter are reserved for the decision. A denied call returns
   `tool call denied by user` to the model as an error result.
 
-Pi-style layout: raised header with brand/model/plugin ids, tinted user blocks (`› ...`),
+Pi-style layout: raised header with brand/model, tinted user blocks (`› ...`),
 accent assistant markers (`● writ`), red error blocks, a status row with spinner + cwd, a visible
 prompt row, and a key-hint footer. UI text is localized (English default, Chinese via
 `WRIT_LANG=zh` or profile `"lang": "zh"`): placeholders, statuses, panels, slash-command labels
