@@ -361,3 +361,13 @@ prompt stays pending, the client decides what to do with it). Approval-gated too
 turn until `approval.respond` arrives (or the turn is cancelled); the profile's `approval` is
 the gate, same as `run`'s `--approval`. EOF on stdin is a shutdown. `writ serve --help` prints
 the method list.
+
+A background **pump task** (80 ms, the same duty the TUI poller and `writ run`'s pump do) runs
+next to the loop worker: it drains `JobRunner` tasks (`codemode`/`subagent` background tools),
+calls `Jobs.poll(owner)` — under the single-delivery-point rule that is where a settlement's
+`job/settled` record and completion notice are emitted — and streams every `JobEvent` as a
+`{"type":"job","jobEvent":"registered|progress|stopping|detached|settled|removed","job":{…}}`
+notification. When the owner is idle and a job-origin notice is pending, the pump promotes it to
+a queued prompt (`source: "job"`) and wakes the loop, so a finished background job gets its
+wakeup turn without the client asking (the `writ run` rule, unbounded wakes). Background jobs
+need `writ.background` in the profile (and a job-capable `bash` tool).

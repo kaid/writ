@@ -158,3 +158,45 @@ test "writ serve help lists the methods" {
     assert help.contains("inbox.state")
     assert help.contains("shutdown")
 }
+
+test "serve maps job registry events onto the ndjson job event shape" {
+    let info = writ.core.JobInfo {
+        id: "bash-3",
+        kind: "bash",
+        label: "make",
+        owner: "sess-1",
+        status: .Completed,
+        detail: "exit code: 0",
+        exit_code: Option.Some(0i64),
+        started_at: 10u64,
+        finished_at: 20u64,
+        durability: "durable",
+        spill_path: "/tmp/x.log",
+    }
+    let ev: RunEvent = job_event_into_run_event(writ.core.JobEvent.Settled { job: info.clone(), cause: "producer", awaited: false })
+    assert ev.kind == "job"
+    assert ev.job_event == "settled"
+    match ev.job {
+        .Some(job) => {
+            assert job.id == "bash-3" && job.kind == "bash" && job.label == "make"
+            assert job.status == "completed" && job.detail == "exit code: 0"
+            assert job.exit_code == Option.Some(0i64)
+            assert job.started_at == 10u64 && job.finished_at == 20u64
+        },
+        .None => assert false,
+    }
+    let encoded: str = std.json.encode<RunEvent>(ev)
+    assert encoded.contains("\"type\":\"job\"")
+    assert encoded.contains("\"jobEvent\":\"settled\"")
+    assert encoded.contains("\"status\":\"completed\"")
+    assert encoded.contains("\"exitCode\":0")
+
+    let reg: RunEvent = job_event_into_run_event(writ.core.JobEvent.Registered { job: writ.core.JobInfo { id: "bash-4", kind: "bash", owner: "sess-1", status: .Running } })
+    assert reg.job_event == "registered"
+    match reg.job {
+        .Some(j) => assert j.status == "running" && j.id == "bash-4",
+        .None => assert false,
+    }
+    let stop: RunEvent = job_event_into_run_event(writ.core.JobEvent.Stopping { job: writ.core.JobInfo { id: "bash-4", owner: "sess-1", status: .Stopping } })
+    assert stop.job_event == "stopping"
+}

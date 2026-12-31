@@ -329,6 +329,7 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
     writ.core.SessionControl,
     writ.core.Inbox,
     writ.core.Jobs,
+    writ.core.JobRunner,
     writ.core.ModelSwitch,
     writ.core.Tools,
 } {
@@ -423,6 +424,54 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
             }
         }
 
+        // Background pump, the same duty the TUI poller and `writ run`'s pump do:
+        //  - drain `JobRunner` tasks (codemode / subagent background tools);
+        //  - `Jobs.poll(owner)` so producer logs are pulled, dead jobs settle, and — under the
+        //    single-delivery-point rule — the `job/settled` record and completion notice are
+        //    emitted when `poll` drains the `Settled` event;
+        //  - wake the loop when an idle owner has a job-origin notice pending (the wakeup turn).
+        let pump = fork {
+            let pulse: bool = true
+            while pulse && !serve_cancel_requested(stop) {
+                match writ.core.JobRunner.next() {
+                    .Some(task) => {
+                        let pre_cancel: bool = writ.core.Jobs.cancel_requested(task.id.clone())
+                        if pre_cancel {
+                            writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Killed, detail: "killed before start", exit_code: Option.None, result: Option.None })
+                        } else {
+                            let res: writ.core.ToolResult = writ.core.Tools.call(writ.core.ToolCall { id: task.id.clone(), name: task.tool.clone(), arguments: task.arguments.clone() })
+                            let killed: bool = writ.core.Jobs.cancel_requested(task.id.clone())
+                            if killed {
+                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                            } else if res.is_error {
+                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Failed, detail: "tool error", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                            } else {
+                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                            }
+                        }
+                        writ.core.JobRunner.finish(task.id.clone())
+                    },
+                    .None => (),
+                }
+                let evs: Vec<writ.core.JobEvent> = writ.core.Jobs.poll(owner.clone())
+                for e in evs {
+                    serve_emit(out, job_event_into_run_event(e))
+                }
+                // An idle owner with a pending job notice gets a wakeup turn (source: "job"),
+                // exactly like the TUI poller / `writ run`'s promote_job_notice.
+                if !serve_busy(busy) && promote_job_notice(0u64, 0u64) {
+                    let _ = worker.send(.Wake)
+                }
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.Duration { ns: 80_000_000i64 })?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept { pulse = false }
+            }
+        }
+
         // Request reader: blocks on stdin lines; EOF ends the server.
         let reader = std.io.StdinLineReader.new(std.io.Options.default())
         let running: bool = true
@@ -456,6 +505,9 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
         serve_request_cancel(cancel)
         std.sync.Channel.close(worker_ch)
         std.tasks.Task.join_ok(move loop_task)
+        // The pump loop checks `stop` on every 80 ms beat; joining it before the writer closes
+        // keeps a last job event from racing the shutdown.
+        std.tasks.Task.join_ok(move pump)
         std.sync.Channel.close(out_ch)
         std.tasks.Task.join_ok(move writer)
         std.sync.Channel.close(decisions_ch)
