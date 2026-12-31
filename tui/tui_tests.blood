@@ -199,7 +199,7 @@ test "worker task runs the core loop from the inbox and reports through the ui c
         writ.core.EchoModel,
         writ.core.PiCompactionStrategy,
         writ.core.PiSummarizer,
-        writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping,
+        writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.NoToolPruner,
     } {
         let jobs = std.sync.Channel.new<Job>(4)
         let inbox = std.sync.Channel.new<UiMsg>(4)
@@ -257,6 +257,7 @@ test "worker task runs the core loop from the inbox and reports through the ui c
             .ApprovalRequest { .. } => false,
             .Notice { .. } => false,
             .Compacted { .. } => false,
+            .Pruned { .. } => false,
             .SessionLoaded { .. } => false,
             .Usage { .. } => false,
             .ModelUsage { .. } => false,

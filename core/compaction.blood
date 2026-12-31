@@ -80,6 +80,93 @@ pub service CompactionStrategy {
     fn plan(view: CompactionView, budget: CompactionBudget) -> Option<CompactionPlan>
 }
 
+/// Minimum estimated tokens a tool result must carry before the default pruner replaces it
+/// with a placeholder (small results are not worth losing).
+pub const PRUNE_MIN_TOKENS: u64 = 128u64;
+/// The newest tool results always stay verbatim regardless of the token budget.
+pub const PRUNE_KEEP_RECENT_RESULTS: u64 = 2u64;
+
+/// Placeholder text that replaces a pruned tool result in the projection.
+pub fn prune_placeholder(m: Message) -> str {
+    let tok: u64 = estimate_message_tokens(m)
+    if m.images.len() > 0u64 {
+        "[pruned tool result ${m.name}: ~${tok} tokens and ${m.images.len()} image(s) omitted from an earlier step; rerun the tool if the output is needed]"
+    } else {
+        "[pruned tool result ${m.name}: ~${tok} tokens omitted from an earlier step; rerun the tool if the output is needed]"
+    }
+}
+
+pub fn is_pruned_placeholder(text: str) -> bool {
+    text.starts_with("[pruned tool result ")
+}
+
+/// Tool-result pruner seam: replaces old tool outputs in the projection with short placeholders
+/// (no model call) before an LLM compaction is attempted. Returns the replacement records to
+/// append as a log-only `EVENT_PRUNE`; an empty list means nothing was pruned.
+pub service ToolResultPruner {
+    fn name() -> str
+    fn prune(view: CompactionView, budget: CompactionBudget) -> Vec<PruneReplacement>
+}
+
+/// Inert default: no pruning.
+pub layer NoToolPruner: ToolResultPruner {
+    fn name() -> str { "none" }
+    fn prune(view: CompactionView, budget: CompactionBudget) -> Vec<PruneReplacement> {
+        let _ = view
+        let _ = budget
+        []
+    }
+}
+
+/// Default pruner: keep the recent tail within `budget.keep_recent_tokens` (and always the
+/// newest `PRUNE_KEEP_RECENT_RESULTS` tool results) verbatim; replace older tool results whose
+/// estimated size exceeds `PRUNE_MIN_TOKENS` (or that carry images) with a placeholder.
+pub layer RecentToolPruner: ToolResultPruner {
+    fn name() -> str { "recent-tools" }
+
+    fn prune(view: CompactionView, budget: CompactionBudget) -> Vec<PruneReplacement> {
+        let entries = view.entries
+        let n: u64 = entries.len()
+        if n == 0u64 { return [] }
+        let keep_budget: u64 = if budget.keep_recent_tokens == 0u64 { PI_KEEP_RECENT_TOKENS } else { budget.keep_recent_tokens }
+        // Find the start index of the protected recent tail by token budget.
+        let tail_from: u64 = 0u64
+        let acc = 0u64
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            acc += estimate_message_tokens(entries[i].message)
+            if acc >= keep_budget { tail_from = i; break }
+        }
+        // Always protect the newest PRUNE_KEEP_RECENT_RESULTS tool results as well.
+        let tool_seen = 0u64
+        let j = n
+        while j > 0u64 {
+            j -= 1u64
+            let m = entries[j].message
+            if m.role is .Tool {
+                tool_seen += 1u64
+                if tool_seen <= PRUNE_KEEP_RECENT_RESULTS && j < tail_from {
+                    tail_from = j
+                }
+            }
+        }
+        let out: Vec<PruneReplacement> = []
+        for k in 0..n {
+            let e = entries[k]
+            if e.synthetic || k >= tail_from { continue }
+            if !(e.message.role is .Tool) { continue }
+            if is_pruned_placeholder(e.message.content) { continue }
+            let tok: u64 = estimate_message_tokens(e.message)
+            if tok < PRUNE_MIN_TOKENS && e.message.images.len() == 0u64 { continue }
+            let text: str = prune_placeholder(e.message)
+            if estimate_text_tokens(text) >= tok { continue }
+            out.push(PruneReplacement { seq: e.seq, text })
+        }
+        out
+    }
+}
+
 @derive(std.Show, std.Eq)
 pub struct CompactionError {
     pub message: str = "",

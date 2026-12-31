@@ -140,6 +140,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "notice.nothing_to_compact" { return pick(zh, "nothing to compact (~{1} tok)", "没有可压缩的内容（~{1} tok）") }
     if key == "notice.compact_failed" { return pick(zh, "compact failed: {1}", "压缩失败：{1}") }
     if key == "notice.auto_compacted" { return pick(zh, "auto-compacted context: ~{1} -> ~{2} tok ({3} -> {4} messages)", "自动压缩上下文：~{1} -> ~{2} tok（{3} -> {4} 条消息）") }
+    if key == "notice.pruned_context" { return pick(zh, "pruned {1} old tool result(s): ~{2} -> ~{3} tok", "已裁剪 {1} 条旧工具结果：~{2} -> ~{3} tok") }
     if key == "notice.auto_compact_failed" { return pick(zh, "auto-compact failed: {1}", "自动压缩失败：{1}") }
     if key == "notice.kill_requested" { return pick(zh, "kill requested for {1}", "已请求终止 {1}") }
     if key == "notice.kill_failed" { return pick(zh, "could not kill {1} (unknown or already stopped)", "无法终止 {1}（未知或已停止）") }

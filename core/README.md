@@ -21,6 +21,7 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 | `writ.core.AgentLoop` | `DefaultLoop` | prompt -> model -> tools -> model until done (unlimited steps by default, optional `WRIT_MAX_STEPS` cap), with retries, events/cancellation, token estimate and compaction; claims pending inbox input (`writ.core.Inbox`) at step boundaries (`run_next` claims one `next-turn` prompt plus all `next-step` items), runs claimed batches through `InputPolicy`, and calls `TurnStopping` before closing a turn |
 | `writ.core.Inbox` | `NoInbox` (inert), `DefaultInbox` over the session log | durable pending input (`next-step` steering / injected context, `next-turn` queued prompts) folded from log-only `EVENT_INBOX` splices: `deliver`/`state`/`claim`/`return_claim`/`replace`/`remove`/`take_all`/`clear`/`repair`; see [INBOX.md](INBOX.md) |
 | `writ.core.InputPolicy` / `TurnStopping` | `AllowAllInput` / `NoTurnStopping` | pre-step admission gate (reject or rewrite a claimed batch) and the turn-closing boundary (a listener may deliver a `next-step` item to keep the turn open) |
+| `writ.core.ToolResultPruner` | `NoToolPruner` (inert), `RecentToolPruner` (TUI default) | no-model pre-compaction: replaces old tool results in the projection with short placeholders (`EVENT_PRUNE` log record) before an LLM summary is attempted |
 | `writ.core.SessionControl` | `writ.session.FileSession` | list/resume/new sessions for `/sessions`, `/resume`, `/new` and CLI |
 
 TUI startup activates **every** provider whose credential is reachable: OpenCode when its
@@ -137,6 +138,17 @@ The session architecture is intentionally split into three layers:
    selection-only) and `Summarizer` (`summarize(SummaryRequest)`) seams. The executor validates
    that the candidate projection is strictly smaller and only then appends the checkpoint;
    failure or a non-shrinking result leaves the log/projection untouched.
+   - `ToolResultPruner` seam (`NoToolPruner` inert; `RecentToolPruner` is composed by the TUI):
+     before an LLM compaction is attempted on `Auto` pressure or on a provider `ContextOverflow`,
+     the executor asks the pruner for old tool results to replace with short placeholders.
+     Replacements are committed as a log-only `EVENT_PRUNE` record (raw events stay intact and a
+     shadow/rollback hides the prune); `project_log` applies them (content replaced, images
+     dropped), `raw_messages` keeps the original bytes. `RecentToolPruner` keeps the recent tail
+     within `keep_recent_tokens` plus the newest two tool results verbatim and prunes older tool
+     results above 128 estimated tokens (or carrying images). If pruning alone brings the request
+     under the budget, the LLM summary is skipped (`LoopEvent.Pruned` / `UiMsg.Pruned` notice);
+     otherwise compaction proceeds with the pruned view. Checkpoints also record the summarizer
+     mode (`summarizer: "pi" | "replay"`).
    - Default `PiCompactionStrategy` (`pi-default`): safe user/assistant cuts (tool groups intact),
      token-budget recent tail with a 4-message protection floor, verbatim goal anchor for
      single-turn splits, and previous-summary chaining on repeated compactions.

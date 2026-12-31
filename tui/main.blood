@@ -50,6 +50,7 @@ pub enum UiMsg {
     ApprovalRequest { id: str, name: str, arguments: str },
     Notice { text: str },
     Compacted { before_tokens: u64, after_tokens: u64, before_messages: u64, after_messages: u64 },
+    Pruned { before_tokens: u64, after_tokens: u64, pruned: u64 },
     SessionLoaded { id: str, messages: Vec<writ.core.Message> },
     Usage { tokens: u64, messages: u64 },
     /// Provider-reported token usage for a finished model call (cache hit rate display).
@@ -3801,6 +3802,16 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             })
             .Redraw
         },
+        .Pruned { before_tokens, after_tokens, pruned } => {
+            let n: str = "${pruned}"
+            let bt: str = compact_token_count(before_tokens)
+            let at: str = compact_token_count(after_tokens)
+            s.entries.push(Entry {
+                who: "info",
+                text: tf(s.lang, "notice.pruned_context", [n, bt, at]),
+            })
+            .Redraw
+        },
         .SessionLoaded { id, messages } => {
             s.entries = entries_from_messages(messages)
             s.session = id
@@ -4489,6 +4500,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                                 before_messages,
                                                 after_messages,
                                             },
+                                            .Pruned { before_tokens, after_tokens, pruned } => UiMsg.Pruned { before_tokens, after_tokens, pruned },
                                             .Retrying { attempt, max_retries, delay_ms, message } => UiMsg.Retrying {
                                                 attempt,
                                                 max_retries,
@@ -5025,7 +5037,7 @@ pub fn main() -> u8 {
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping,
+            writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -5054,7 +5066,7 @@ pub fn main() -> u8 {
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping,
+            writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -5084,7 +5096,7 @@ pub fn main() -> u8 {
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping,
+            writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -5108,7 +5120,7 @@ pub fn main() -> u8 {
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping,
+            writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {

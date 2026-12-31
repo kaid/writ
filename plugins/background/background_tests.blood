@@ -555,7 +555,7 @@ test "the agent loop drains a pending completion notice into the conversation at
         std.sys.SystemProcess,
         std.sys.Clock = std.sys.Clock.Live,
         writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }),
-        writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping,
+        writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.NoToolPruner,
     } {
         let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
             .Some(v) => v,
