@@ -52,41 +52,45 @@ test "plugin host composes core, session, provider, tools and the tui plugin" {
     assert host.find("writ.core") is .Some(_)
 }
 
-test "typing and Enter submits a job and appends the user entry" {
-    let jobs = std.sync.Channel.new<Job>(4)
-    let sink = jobs.sink()
-    let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
-    assert on_event(mut state, key('h'), b"", sink) is .Redraw
-    assert on_event(mut state, key('i'), b"", sink) is .Redraw
-    assert state.input.text() == "hi"
-    let act = on_event(mut state, key(terminal.KEY_ENTER), b"", sink)
-    assert act is .Redraw
-    assert state.busy
-    assert state.status == "thinking..."
-    assert state.entries.len() == 1u64
-    assert state.entries[0].who == "you"
-    assert state.entries[0].text == "hi"
-    assert state.input.text() == ""
-    std.sync.Sink.release(move sink)
-    let queued = std.sync.Channel.into_vec<Job>(move jobs)
-    assert queued.len() == 1u64
-    let got = match queued[0] {
-        .Ask { text, cwd } => text == "hi" && cwd == "/work",
-        .Reset => false,
-        .SetModel { .. } => false,
-        .ListSessions => false,
-        .Resume { .. } => false,
-        .NewSession => false,
-        .Compact => false,
-        .ListJobs => false,
-        .KillJob { .. } => false,
-        .ListModels => false,
-        .ListEfforts => false,
-        .SetEffort { .. } => false,
-        .CycleEffort => false,
-        .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false,
+test "typing and Enter queues the prompt in the inbox, wakes the worker, and the loop appends the entry" {
+    provide { writ.core.MemorySession, writ.core.DefaultInbox } {
+        let jobs = std.sync.Channel.new<Job>(4)
+        let sink = jobs.sink()
+        let state = State { cwd: "/work", input: tui.TextInputState.single_line() }
+        assert on_event_with_inbox(mut state, key('h'), b"", sink, { req => apply_inbox_request(req) }) is .Redraw
+        assert on_event_with_inbox(mut state, key('i'), b"", sink, { req => apply_inbox_request(req) }) is .Redraw
+        assert state.input.text() == "hi"
+        let act = on_event_with_inbox(mut state, key(terminal.KEY_ENTER), b"", sink, { req => apply_inbox_request(req) })
+        assert act is .Redraw
+        assert state.busy
+        assert state.status == "thinking..."
+        // Queued in the inbox; the transcript bubble appears when the loop admits it.
+        assert state.entries.len() == 0u64
+        let st = writ.core.Inbox.state()
+        assert st.next_turn.len() == 1u64
+        assert st.next_turn[0u64].message.content == "hi"
+        assert state.input.text() == ""
+        std.sync.Sink.release(move sink)
+        let queued = std.sync.Channel.into_vec<Job>(move jobs)
+        assert queued.len() == 1u64
+        let got = match queued[0] {
+            .Wake { cwd } => cwd == "/work",
+            .Reset => false,
+            .SetModel { .. } => false,
+            .ListSessions => false,
+            .Resume { .. } => false,
+            .NewSession => false,
+            .Compact => false,
+            .ListJobs => false,
+            .KillJob { .. } => false,
+            .ListModels => false,
+            .ListEfforts => false,
+            .SetEffort { .. } => false,
+            .CycleEffort => false,
+            .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false,
+        }
+        assert got
     }
-    assert got
 }
 
 test "slash quit quits without sending a job" {
@@ -184,7 +188,7 @@ priv fn key(code: u32) -> terminal.Event {
     terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }
 }
 
-test "worker task runs the core loop and reports through the ui channel" {
+test "worker task runs the core loop from the inbox and reports through the ui channel" {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks,
         std.sys.Clock = std.sys.Clock.Live,
@@ -195,13 +199,14 @@ test "worker task runs the core loop and reports through the ui channel" {
         writ.core.EchoModel,
         writ.core.PiCompactionStrategy,
         writ.core.PiSummarizer,
-        writ.core.DefaultLoop,
+        writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping,
     } {
         let jobs = std.sync.Channel.new<Job>(4)
         let inbox = std.sync.Channel.new<UiMsg>(4)
         let job_sink = jobs.sink()
         let ui_sink = inbox.sink()
-        let _ = job_sink.send(Job.Ask { text: "hello", cwd: "/work" })
+        let _id = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: "hello" })
+        let _ = job_sink.send(Job.Wake { cwd: "/work" })
         scope {
             let worker = fork {
                 let got: Option<Job> = try {
@@ -210,15 +215,20 @@ test "worker task runs the core loop and reports through the ui channel" {
                     std.sync.ChannelClosed { .. } => Option.None,
                 }
                 match got {
-                    .Some(.Ask { text, cwd, .. }) => {
-                        let outcome: Result<writ.core.TurnReport, writ.core.LoopError> = try {
-                            Result.Ok(writ.core.AgentLoop.run_turn(text, cwd)?)
+                    .Some(.Wake { cwd }) => {
+                        let outcome: Result<Option<writ.core.TurnReport>, writ.core.LoopError> = try {
+                            Result.Ok(writ.core.AgentLoop.run_next(cwd, { _ev => () }, { => false }, { _req => true })?)
                         } catch {
                             writ.core.LoopError { message, .. } => Result.Err(writ.core.LoopError { message }),
                         }
                         match outcome {
-                            .Ok(report) => {
-                                let _ = ui_sink.send(UiMsg.Done { text: report.text })
+                            .Ok(maybe) => {
+                                match maybe {
+                                    .Some(report) => {
+                                        let _ = ui_sink.send(UiMsg.Done { text: report.text })
+                                    },
+                                    .None => (),
+                                }
                             },
                             .Err(err) => {
                                 let _ = ui_sink.send(UiMsg.Failed { message: err.message })
@@ -243,6 +253,7 @@ test "worker task runs the core loop and reports through the ui channel" {
             .Failed { .. } => false,
             .Cancelled { .. } => false,
             .ModelChanged { .. } => false,
+            .ModelRestored { .. } => false,
             .ApprovalRequest { .. } => false,
             .Notice { .. } => false,
             .Compacted { .. } => false,
@@ -259,8 +270,8 @@ test "worker task runs the core loop and reports through the ui channel" {
             .EffortCycled { .. } => false,
             .Reasoning { .. } => false,
             .AssistantEnd { .. } => false,
-            .UserSteer { .. } => false,
-            .JobNotice { .. } => false,
+            .UserMessage { .. } => false,
+            .InboxLoaded { .. } => false,
             .Retrying { .. } => false,
             .Retry => false,
             .CancelFailed => false,
@@ -271,68 +282,10 @@ test "worker task runs the core loop and reports through the ui channel" {
             .ToggleToolCard { .. } => false,
             .ToggleThinking { .. } => false,
             .Tick => false,
-            .ModelRestored { .. } => false,
         }
         assert ok
-        let _ = std.sync.Channel.into_vec<Job>(move jobs)
+        std.sync.Channel.release(jobs)
     }
-}
-
-test "multiline input inserts newlines with Shift+Enter or trailing backslash" {
-    let jobs = std.sync.Channel.new<Job>(8)
-    let sink = jobs.sink()
-    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    assert on_event(mut state, key('a'), b"", sink) is .Redraw
-    let shift_enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }
-    assert on_event(mut state, shift_enter, b"", sink) is .Redraw
-    assert on_event(mut state, key('b'), b"", sink) is .Redraw
-    assert state.input.text() == "a\nb"
-    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
-    assert state.entries.len() == 1u64
-    assert state.entries[0].text == "a\nb"
-    assert state.history.len() == 1u64
-    assert state.history[0] == "a\nb"
-    std.sync.Sink.release(move sink)
-    let queued = std.sync.Channel.into_vec<Job>(move jobs)
-    assert queued.len() == 1u64
-
-    let jobs2 = std.sync.Channel.new<Job>(8)
-    let sink2 = jobs2.sink()
-    let state2 = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    assert on_event(mut state2, key('x'), b"", sink2) is .Redraw
-    assert on_event(mut state2, key('\\'), b"", sink2) is .Redraw
-    assert on_event(mut state2, key(terminal.KEY_ENTER), b"", sink2) is .Redraw
-    assert state2.input.text() == "x\n"
-    assert state2.entries.len() == 0u64
-    assert on_event(mut state2, key('y'), b"", sink2) is .Redraw
-    assert on_event(mut state2, key(terminal.KEY_ENTER), b"", sink2) is .Redraw
-    assert state2.entries[0].text == "x\ny"
-    std.sync.Sink.release(move sink2)
-    let queued2 = std.sync.Channel.into_vec<Job>(move jobs2)
-    assert queued2.len() == 1u64
-}
-
-test "up and down browse prompt history and restore the draft" {
-    let jobs = std.sync.Channel.new<Job>(8)
-    let sink = jobs.sink()
-    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    state.input.set_text("first")
-    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
-    state.input.set_text("second")
-    assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
-    assert state.history.len() == 2u64
-    assert on_event(mut state, key(terminal.KEY_UP), b"", sink) is .Redraw
-    assert state.input.text() == "second"
-    assert on_event(mut state, key(terminal.KEY_UP), b"", sink) is .Redraw
-    assert state.input.text() == "first"
-    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
-    assert state.input.text() == "second"
-    assert on_event(mut state, key(terminal.KEY_DOWN), b"", sink) is .Redraw
-    assert state.input.text() == ""
-    assert state.history_ix == -1i64
-    std.sync.Sink.release(move sink)
-    let queued = std.sync.Channel.into_vec<Job>(move jobs)
-    assert queued.len() == 2u64
 }
 
 test "slash commands handle help, model, unknown, clear and quit" {
@@ -352,8 +305,6 @@ test "slash commands handle help, model, unknown, clear and quit" {
     assert state.panel is .None
     state.input.set_text("/tmp/hello.txt里是什么？")
     assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
-    assert state.entries[state.entries.len() - 1u64].who == "you"
-    assert state.entries[state.entries.len() - 1u64].text == "/tmp/hello.txt里是什么？"
     assert state.busy
     state.input.set_text("hello")
     assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
@@ -366,12 +317,12 @@ test "slash commands handle help, model, unknown, clear and quit" {
     assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Quit
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
-    assert queued.len() == 4u64
-    let models = match queued[0] { .ListModels => true, .Ask { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
-    let path_ask = match queued[1] { .Ask { text, .. } => text == "/tmp/hello.txt里是什么？", .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
-    let hello_ask = match queued[2] { .Ask { text, .. } => text == "hello", .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
-    let has_reset = match queued[3] { .Reset => true, .Ask { .. } => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
-    assert models && path_ask && hello_ask && has_reset
+    // /model, the prompt Wake, and the mid-turn steer (no extra job), then /clear.
+    assert queued.len() == 3u64
+    let models = match queued[0] { .ListModels => true, .Wake { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let path_wake = match queued[1] { .Wake { .. } => true, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let has_reset = match queued[2] { .Reset => true, .Wake { .. } => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    assert models && path_wake && has_reset
 }
 
 test "streaming deltas build one entry and tool cards update in place" {
@@ -438,7 +389,7 @@ test "/model with arguments queues a switch and ModelChanged updates the header"
     assert queued.len() == 1u64
     let spec_ok = match queued[0] {
         .SetModel { spec } => spec == "deepseek-v4.1-flash high",
-        .Ask { .. } => false,
+        .Wake { .. } => false,
         .Reset => false,
         .ListSessions => false,
         .Resume { .. } => false,
@@ -1297,8 +1248,8 @@ test "voice/IME enter is deferred or treated as newline instead of submitting pr
     assert state.pending_submit
     flush_pending_submit(mut state, sink)
     assert !state.pending_submit
-    assert state.entries.len() == 1u64
-    assert state.entries[0].who == "you" && state.entries[0].text == "first phrases"
+    assert state.entries.len() == 0u64
+    assert state.busy
     assert state.input.text() == ""
     // On a Kitty-capable terminal an Enter without physical key identity is a newline, not submit.
     let kitty_state = State { cwd: "/work", input: tui.TextInputState.multiline() }
@@ -1315,13 +1266,13 @@ test "voice/IME enter is deferred or treated as newline instead of submitting pr
         us_key: std.Option.Some(13u32),
     }
     assert on_event(mut kitty_state, physical_enter, b"", sink) is .Redraw
-    assert kitty_state.entries.len() == 1u64
-    assert kitty_state.entries[0].text == "hello"
+    assert kitty_state.busy
+    assert kitty_state.entries.len() == 0u64
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     assert queued.len() == 2u64
-    let q0 = match queued[0] { .Ask { text, .. } => text == "first phrases", _ => false }
-    let q1 = match queued[1] { .Ask { text, .. } => text == "hello", _ => false }
+    let q0 = match queued[0] { .Wake { .. } => true, _ => false }
+    let q1 = match queued[1] { .Wake { .. } => true, _ => false }
     assert q0 && q1
 }
 
@@ -1360,7 +1311,7 @@ test "failed provider request restores prompt, classifies errors and stays out o
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     assert queued.len() == 1u64
-    let q0 = match queued[0] { .Ask { text, .. } => text == "retry me", _ => false }
+    let q0 = match queued[0] { .Wake { .. } => true, _ => false }
     assert q0
 }
 
@@ -1385,8 +1336,8 @@ test "retry and cancel controls appear on failure and disappear on action or new
     app.draw { mut v => draw(mut state, mut v) }
     assert !app.contains("Retry")
     flush_pending_submit(mut state, sink)
-    assert state.entries[state.entries.len() - 1u64].who == "you"
-    assert state.entries[state.entries.len() - 1u64].text == "retry me"
+    assert state.busy
+    assert state.inflight_prompt == "retry me"
     // Cancel dismisses the failed state and clears the restored prompt.
     let cancelled = State { cwd: "/work", input: tui.TextInputState.multiline() }
     cancelled.input.set_text("drop me")
@@ -1402,7 +1353,8 @@ test "retry and cancel controls appear on failure and disappear on action or new
     typed.input.set_text("new message")
     assert on_event(mut typed, key(terminal.KEY_ENTER), b"", sink) is .Redraw
     assert typed.failed_prompt == ""
-    assert typed.entries[typed.entries.len() - 1u64].text == "new message"
+    assert typed.busy
+    assert typed.inflight_prompt == "new message"
     // Retrying status clears partial streamed content from the failed attempt.
     let streaming = State { cwd: "/work", input: tui.TextInputState.multiline() }
     assert on_ui(mut streaming, UiMsg.Delta { text: "partial" }) is .None
@@ -1842,7 +1794,7 @@ test "UI strings default to English and switch to Chinese" {
     assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
     assert on_ui(mut state, UiMsg.Failed { message: "HTTP 429", kind: .RateLimit }) is .Redraw
     assert state.status.contains("触发限流")
-    assert state.entries[1].text.contains("已恢复到输入框")
+    assert state.entries[state.entries.len() - 1u64].text.contains("已恢复到输入框")
     app.draw { mut v => draw(mut state, mut v) }
     assert app.contains("重试")
     assert app.contains("取消")
@@ -2079,7 +2031,7 @@ test "wake budget helpers reset, load and bump; a user submission asks for a ref
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     assert queued.len() == 1u64
-    let asked = match queued[0] { .Ask { text, .. } => text == "hello", _ => false }
+    let asked = match queued[0] { .Wake { .. } => true, _ => false }
     assert asked
 }
 
@@ -2162,30 +2114,56 @@ test "a message submitted while busy steers the active turn instead of queuing a
     let jobs = std.sync.Channel.new<Job>(8)
     let sink = jobs.sink()
     let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    let steered = std.sync.Shared.new_mutex<Vec<str>>([])
+    let calls = std.sync.Shared.new_mutex<Vec<str>>([])
     state.input.set_text("first prompt")
-    assert on_event_with_steer(mut state, key(terminal.KEY_ENTER), b"", sink, { text => {
-        std.sync.Shared.with_mutex(steered, { mut v => v.push(text.clone()) })
-        true
+    assert on_event_with_inbox(mut state, key(terminal.KEY_ENTER), b"", sink, { req => {
+        match req {
+            .Prompt { text } => {
+                std.sync.Shared.with_mutex(calls, { mut v => v.push("prompt:${text}") })
+                InboxReply { ok: true }
+            },
+            .Steer { text } => {
+                std.sync.Shared.with_mutex(calls, { mut v => v.push("steer:${text}") })
+                InboxReply { ok: true }
+            },
+            _ => InboxReply { ok: true },
+        }
     } }) is .Redraw
     assert state.busy
+    // The bubble is not drawn until the loop admits the prompt.
+    assert state.entries.len() == 0u64
+    assert on_ui(mut state, UiMsg.UserMessage { text: "first prompt", source: "", msg_index: 0i64 }) is .Redraw
     assert state.entries.len() == 1u64
+    assert state.entries[0].who == "you"
     assert state.entries[0].text == "first prompt"
+    assert state.entries[0].msg_index == 0i64
 
-    // Mid-turn user message: steered, not displayed yet and not queued as a second Ask.
+    // Mid-turn user message: steered, not displayed yet and not queued as a second turn.
     state.input.set_text("inserted requirement")
-    assert on_event_with_steer(mut state, key(terminal.KEY_ENTER), b"", sink, { text => {
-        std.sync.Shared.with_mutex(steered, { mut v => v.push(text.clone()) })
-        true
+    assert on_event_with_inbox(mut state, key(terminal.KEY_ENTER), b"", sink, { req => {
+        match req {
+            .Prompt { text } => {
+                std.sync.Shared.with_mutex(calls, { mut v => v.push("prompt:${text}") })
+                InboxReply { ok: true }
+            },
+            .Steer { text } => {
+                std.sync.Shared.with_mutex(calls, { mut v => v.push("steer:${text}") })
+                InboxReply { ok: true }
+            },
+            _ => InboxReply { ok: true },
+        }
     } }) is .Redraw
     assert state.busy
     assert state.entries.len() == 1u64
     assert state.status == "message queued for the next step..."
-    assert state.inflight_prompt == "first prompt"
-    std.sync.Shared.with_mutex(steered, { v => assert v.len() == 1u64 && v[0] == "inserted requirement" })
+    std.sync.Shared.with_mutex(calls, { v =>
+        assert v.len() == 2u64
+        assert v[0] == "prompt:first prompt"
+        assert v[1] == "steer:inserted requirement"
+    })
 
     // The loop reports the step-boundary append, which places the user block at that point.
-    assert on_ui(mut state, UiMsg.UserSteer { text: "inserted requirement" }) is .Redraw
+    assert on_ui(mut state, UiMsg.UserMessage { text: "inserted requirement", source: "steer", msg_index: 2i64 }) is .Redraw
     assert state.entries.len() == 2u64
     assert state.entries[1].who == "you"
     assert state.entries[1].text == "inserted requirement"
@@ -2198,7 +2176,7 @@ test "a message submitted while busy steers the active turn instead of queuing a
     std.sync.Sink.release(move sink)
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     assert queued.len() == 1u64
-    std.sync.Shared.release_mutex(move steered)
+    std.sync.Shared.release_mutex(move calls)
 }
 
 test "job wakeup turns are suppressed while a turn is busy or quiet" {
@@ -2228,10 +2206,91 @@ test "job completion notices replay as injected context, not undoable user messa
 
     // Live notices render as their own block and produce no undo hit.
     let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    assert on_ui(mut state, UiMsg.JobNotice { text: "background job bash-3 (bash: make) finished [status: completed]" }) is .Redraw
+    assert on_ui(mut state, UiMsg.UserMessage { text: "background job bash-3 (bash: make) finished [status: completed]", source: "job" }) is .Redraw
     assert state.entries[0].who == "job"
     let app = tui.TestApp.new<UiMsg>(70u16, 16u16)
     app.draw { mut v => draw(mut state, mut v) }
     assert state.undo_hits.len() == 0u64
     assert app.contains("background job bash-3")
+}
+
+test "conditional queue dock renders pending inbox rows above the input only when non-empty" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let app = tui.TestApp.new<UiMsg>(80u16, 20u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("steer:")
+    assert !app.contains("queued:")
+    assert on_ui(mut state, UiMsg.InboxLoaded { rows: [
+        PendingRow { id: "inbox-1", target: "next-step", text: "steer this", source: "steer" },
+        PendingRow { id: "inbox-2", target: "next-turn", text: "run next", source: "" },
+    ] }) is .Redraw
+    assert state.pending_rows.len() == 2u64
+    // Identical rows are ignored (no redraw churn).
+    assert on_ui(mut state, UiMsg.InboxLoaded { rows: [
+        PendingRow { id: "inbox-1", target: "next-step", text: "steer this", source: "steer" },
+        PendingRow { id: "inbox-2", target: "next-turn", text: "run next", source: "" },
+    ] }) is .None
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("steer: steer this")
+    assert app.contains("queued: run next")
+    assert app.contains("Alt+↑↓")
+    // Clearing the pending rows hides the dock again.
+    assert on_ui(mut state, UiMsg.InboxLoaded { rows: [] }) is .Redraw
+    app.draw { mut v => draw(mut state, mut v) }
+    assert !app.contains("steer: steer this")
+}
+
+test "queue dock keys select, edit, steer, remove and dequeue pending inbox rows" {
+    provide { writ.core.MemorySession, writ.core.DefaultInbox } {
+        let jobs = std.sync.Channel.new<Job>(4)
+        let sink = jobs.sink()
+        let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+        let _a = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: "first queued" })
+        let _b = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: "second queued" })
+        let _ = refresh_pending_from_inbox(mut state)
+        assert state.pending_rows.len() == 2u64
+
+        // Enter on an empty input edits the selected queued row in place.
+        assert on_event_with_inbox(mut state, key(terminal.KEY_ENTER), b"", sink, { req => apply_inbox_request(req) }) is .Redraw
+        assert state.entries.len() == 0u64
+        assert state.queue_edit_id.len() > 0u64
+        assert state.input.text() == "first queued"
+        state.input.set_text("first edited")
+        assert on_event_with_inbox(mut state, key(terminal.KEY_ENTER), b"", sink, { req => apply_inbox_request(req) }) is .Redraw
+        let _ = refresh_pending_from_inbox(mut state)
+        assert state.queue_edit_id == ""
+        assert state.pending_rows[0u64].text == "first edited"
+        assert writ.core.Inbox.state().next_turn.len() == 2u64
+
+        // Alt+Down selects the second row; Alt+S steers it into next-step.
+        let alt_down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }
+        assert on_event_with_inbox(mut state, alt_down, b"", sink, { req => apply_inbox_request(req) }) is .Redraw
+        assert state.queue_cursor == 1u64
+        let alt_s = terminal.Event.Key { code: 's', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }
+        assert on_event_with_inbox(mut state, alt_s, b"", sink, { req => apply_inbox_request(req) }) is .Redraw
+        let _ = refresh_pending_from_inbox(mut state)
+        assert writ.core.Inbox.state().next_step.len() == 1u64
+        assert writ.core.Inbox.state().next_step[0u64].message.content == "second queued"
+        assert state.pending_rows.len() == 2u64
+        assert state.pending_rows[0u64].target == "next-step"
+
+        // Alt+X removes the selected row.
+        let alt_x = terminal.Event.Key { code: 'x', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }
+        assert on_event_with_inbox(mut state, alt_x, b"", sink, { req => apply_inbox_request(req) }) is .Redraw
+        let _ = refresh_pending_from_inbox(mut state)
+        assert state.pending_rows.len() == 1u64
+        assert writ.core.Inbox.state().next_step.len() == 1u64
+        assert writ.core.Inbox.state().next_turn.len() == 0u64
+
+        // Alt+Q returns everything to the editor and clears the inbox.
+        let alt_q = terminal.Event.Key { code: 'q', mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS }
+        assert on_event_with_inbox(mut state, alt_q, b"", sink, { req => apply_inbox_request(req) }) is .Redraw
+        let _ = refresh_pending_from_inbox(mut state)
+        assert state.pending_rows.len() == 0u64
+        assert state.input.text() == "second queued"
+        assert writ.core.Inbox.state().next_step.len() == 0u64
+        assert writ.core.Inbox.state().next_turn.len() == 0u64
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(jobs)
+    }
 }

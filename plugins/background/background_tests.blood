@@ -84,7 +84,7 @@ priv fn release_capture(move s: std.sync.Shared<std.sync.Mutex<Vec<writ.core.Job
 }
 
 test "job tools wrap the inner tools and delegate others" {
-    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, InnerTools, TestSessionControl, writ.core.NoJobMetadata, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, InnerTools, TestSessionControl, writ.core.NoJobMetadata, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let specs = writ.core.Tools.specs()
         assert specs.len() == 4u64
         assert specs[0].name == "inner"
@@ -113,7 +113,7 @@ test "NoJobs and NoJobMetadata are inert" {
 }
 
 test "registry lifecycle: register, output ring, cursors, owner, kill, settle, poll" {
-    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, InnerTools, TestSessionControl, writ.core.NoJobMetadata, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, InnerTools, TestSessionControl, writ.core.NoJobMetadata, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let id_opt = writ.core.Jobs.register("bash", "sleep 5", "sess-1", false, "durable", "/tmp/writ-bg-test/bash-1.log")
         assert id_opt is .Some("bash-1")
         let id: str = "bash-1"
@@ -196,7 +196,7 @@ test "registry lifecycle: register, output ring, cursors, owner, kill, settle, p
 }
 
 test "result is delivered exactly once and retention marks lossy reads" {
-    provide { writ.core.MemorySession, std.sys.SystemProcess, std.sys.MemFs, writ.core.NoJobMetadata, std.sys.Clock = std.sys.Clock.Live, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.SystemProcess, std.sys.MemFs, writ.core.NoJobMetadata, std.sys.Clock = std.sys.Clock.Live, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let id: str = match writ.core.Jobs.register("codemode", "script", "sess-1", false, "process", "") {
             .Some(v) => v,
             .None => "",
@@ -225,7 +225,7 @@ test "result is delivered exactly once and retention marks lossy reads" {
 }
 
 test "attached foreground jobs stay hidden until detached" {
-    provide { writ.core.MemorySession, std.sys.SystemProcess, std.sys.MemFs, writ.core.NoJobMetadata, std.sys.Clock = std.sys.Clock.Live, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.SystemProcess, std.sys.MemFs, writ.core.NoJobMetadata, std.sys.Clock = std.sys.Clock.Live, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let id: str = match writ.core.Jobs.register("bash", "sleep 9", "sess-1", true, "durable", "") {
             .Some(v) => v,
             .None => "",
@@ -239,7 +239,7 @@ test "attached foreground jobs stay hidden until detached" {
 }
 
 test "capturing metadata store receives the register and settle records" {
-    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, CaptureStore, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, CaptureStore, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
             .Some(v) => v,
             .None => "",
@@ -286,6 +286,16 @@ priv fn wait_terminal(owner: str, id: str, tries: u64) -> writ.core.JobInfo need
     }
 }
 
+/// Pending model-facing completion notices currently sitting in the inbox (next-step lane).
+priv fn pending_notices() -> Vec<str> needs { writ.core.Inbox } {
+    let out: Vec<str> = []
+    let st = writ.core.Inbox.state()
+    for p in st.next_step {
+        if p.message.source == "job" { out.push(p.message.content.clone()) }
+    }
+    out
+}
+
 test "pump settlement persists the final job record and pid" {
     provide {
         writ.core.MemorySession,
@@ -295,7 +305,7 @@ test "pump settlement persists the final job record and pid" {
         std.sys.SystemProcess,
         std.sys.Clock = std.sys.Clock.Live,
         writ.tools.BuiltinTools("/tmp"),
-        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
         BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
     } {
         let started = writ.core.Tools.call(writ.core.ToolCall {
@@ -328,7 +338,7 @@ test "bash runs as a job: run_in_background returns an id, the pump settles it f
         std.sys.SystemProcess,
         std.sys.Clock = std.sys.Clock.Live,
         writ.tools.BuiltinTools("/tmp"),
-        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
         BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
     } {
         let started = writ.core.Tools.call(writ.core.ToolCall {
@@ -359,7 +369,7 @@ test "bash foreground timeout promotes the running command instead of killing it
         std.sys.SystemProcess,
         std.sys.Clock = std.sys.Clock.Live,
         writ.tools.BuiltinTools("/tmp"),
-        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
         BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
     } {
         let promoted = writ.core.Tools.call(writ.core.ToolCall {
@@ -391,7 +401,7 @@ test "job_kill reaches a detached bash job and settles it as killed" {
         std.sys.SystemProcess,
         std.sys.Clock = std.sys.Clock.Live,
         writ.tools.BuiltinTools("/tmp"),
-        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
         BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
     } {
         let started = writ.core.Tools.call(writ.core.ToolCall {
@@ -427,38 +437,35 @@ test "producer log pull is bounded per chunk and resumes at the exact byte offse
     }
 }
 
-test "completion notice carries unread output inline once and spends the read" {
-    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+test "completion notice is delivered into the inbox inline once and spends the read" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
             .Some(v) => v,
             .None => "",
         }
         writ.core.Jobs.append(id, "hello\n", "stdout")
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
-        let notices = writ.core.Jobs.take_notices("")
+        let notices = pending_notices()
         assert notices.len() == 1u64
         assert notices[0u64].contains("background job bash-1 (bash: make) finished")
         assert notices[0u64].contains("[status: completed · exit code: 0")
         assert notices[0u64].contains("Output:\nhello")
-        // taken exactly once
-        assert writ.core.Jobs.take_notices("").len() == 0u64
-        // the inline notice spent the consuming read: job_output has nothing left to add
+        // polling again does not deliver a second notice
+        let _ = writ.core.Jobs.poll("sess-1")
+        assert pending_notices().len() == 1u64
+        // consuming the notice (claiming next-step) spends the read: job_output has nothing left
+        let claimed = writ.core.Inbox.claim(.NextStep, 1u64)
+        assert claimed.len() == 1u64
+        assert claimed[0u64].message.source == "job"
         let read = writ.core.Jobs.read(id)
         assert read.chunks.len() == 0u64
         assert read.result is .None
-        // owner scoping: another session has no notices, an empty owner takes everybody's
-        let id2: str = match writ.core.Jobs.register("bash", "other", "sess-2", false, "durable", "") {
-            .Some(v) => v,
-            .None => "",
-        }
-        writ.core.Jobs.settle(id2, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
-        assert writ.core.Jobs.take_notices("sess-1").len() == 0u64
-        assert writ.core.Jobs.take_notices("sess-2").len() == 1u64
+        assert pending_notices().len() == 0u64
     }
 }
 
 test "oversized output notice points at job_output and leaves the read intact" {
-    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, TestSessionControl, InnerTools, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, TestSessionControl, InnerTools, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let id: str = match writ.core.Jobs.register("bash", "big", "sess-1", false, "durable", "") {
             .Some(v) => v,
             .None => "",
@@ -471,33 +478,35 @@ test "oversized output notice points at job_output and leaves the read intact" {
         }
         writ.core.Jobs.append(id, big, "stdout")
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
-        let notices = writ.core.Jobs.take_notices("")
+        let notices = pending_notices()
         assert notices.len() == 1u64
         assert notices[0u64].contains("Output exceeds the inline limit; collect it with job_output")
         assert !notices[0u64].contains("0123456789")
-        // the read was not consumed: job_output still delivers the output
+        // the read was not consumed: job_output withdraws the pending notice and delivers the output
         let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"bash-1\"}" })
         assert read.content.contains("0123456789")
         assert read.content.contains("[status: completed · exit code: 0")
+        assert pending_notices().len() == 0u64
     }
 }
 
 test "reading a terminal job through job_output suppresses its notice" {
-    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, TestSessionControl, InnerTools, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, TestSessionControl, InnerTools, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }), BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
             .Some(v) => v,
             .None => "",
         }
         writ.core.Jobs.append(id, "xyz\n", "stdout")
         writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+        assert pending_notices().len() == 1u64
         let read = writ.core.Tools.call(writ.core.ToolCall { id: "o", name: "job_output", arguments: "{\"job_id\":\"bash-1\"}" })
         assert read.content.contains("xyz")
-        assert writ.core.Jobs.take_notices("").len() == 0u64
+        assert pending_notices().len() == 0u64
     }
 }
 
 test "job lifecycle records go through SessionStore as non-message events" {
-    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, writ.core.NoJobMetadata, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
             .Some(v) => v,
             .None => "",
@@ -545,8 +554,8 @@ test "the agent loop drains a pending completion notice into the conversation at
         std.sys.MemFs,
         std.sys.SystemProcess,
         std.sys.Clock = std.sys.Clock.Live,
-        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }),
-        writ.core.DefaultLoop,
+        writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }),
+        writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping,
     } {
         let id: str = match writ.core.Jobs.register("bash", "make", "sess-1", false, "durable", "") {
             .Some(v) => v,
@@ -611,7 +620,7 @@ layer SeedJobStore: writ.core.JobMetadataStore {
 }
 
 test "recover adopts durable records: history rows, live orphans and sidecar-settled dead ones" {
-    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, SeedJobStore, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, SeedJobStore, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }) } {
         std.sys.Fs.make_dir_all("/recover")?
         std.sys.Fs.write("/recover/bash-3.log", std.bytes.of_str("orphan output\n"))?
         std.sys.Fs.write("/recover/bash-3.log.exit", std.bytes.of_str("0"))?
@@ -646,7 +655,7 @@ test "recover adopts durable records: history rows, live orphans and sidecar-set
         assert read.chunks[0u64].text == "orphan output\n"
         // recovered terminal history stays history (no stale notice); the freshly settled dead
         // orphan is the only pending completion notice.
-        let notices = writ.core.Jobs.take_notices("")
+        let notices = pending_notices()
         assert notices.len() == 1u64
         assert notices[0u64].contains("bash-3")
         assert !notices[0u64].contains("bash-1")
@@ -701,7 +710,7 @@ test "foreground bash settles awaited and emits no duplicate completion notice" 
         std.sys.SystemProcess,
         std.sys.Clock = std.sys.Clock.Live,
         writ.tools.BuiltinTools("/tmp"),
-        LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
+        writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
         BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-jobs" }),
     } {
         let fg = writ.core.Tools.call(writ.core.ToolCall {
@@ -712,7 +721,7 @@ test "foreground bash settles awaited and emits no duplicate completion notice" 
         assert !fg.is_error
         assert fg.content.contains("fg-out")
         // The foreground result was already returned inline as the tool result.
-        assert writ.core.Jobs.take_notices("").len() == 0u64
+        assert pending_notices().len() == 0u64
 
         let bg = writ.core.Tools.call(writ.core.ToolCall {
             id: "bg",
@@ -722,7 +731,7 @@ test "foreground bash settles awaited and emits no duplicate completion notice" 
         assert !bg.is_error
         assert bg.content.contains("started background job bash-2")
         let _settled = wait_terminal("sess-1", "bash-2", 120u64)
-        let notices = writ.core.Jobs.take_notices("")
+        let notices = pending_notices()
         assert notices.len() == 1u64
         assert notices[0u64].contains("background job bash-2")
         assert notices[0u64].contains("bg-out")

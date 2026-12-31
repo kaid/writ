@@ -47,7 +47,8 @@ path. The TUI poller drains `Jobs.poll(owner)` every ~640 ms: `Settled` events p
 from `Jobs.list(owner)` on the same pump (each row carries elapsed time and exit code/detail;
 the focused row shows a bounded output tail, and `Enter` kills in two presses within 4 s). The
 status row shows a running-jobs count. `WRIT_JOBS_WAKE=quiet` keeps completion notices pending
-for the next user turn instead of opening a wakeup turn; `WRIT_JOBS_MAX_WAKES=<n>` caps
+for the next user turn instead of opening a wakeup turn; `WRIT_MAX_WAKES=<n>` (alias
+`WRIT_JOBS_MAX_WAKES`) caps
 consecutive idle wakeup turns (0/unset = unlimited) — past the cap a notice stays pending until
 the next user-authored prompt, which refills the budget.
 
@@ -62,17 +63,20 @@ When a job settles the registry builds one model-facing notice (`background job 
 <label>) finished [status: …]. Output:` plus the unread output and result, capped at
 `INLINE_OUTPUT_BYTES`). If the unread output is larger than the cap the notice only points at
 `job_output` and the consuming read is left intact; otherwise the notice spends the read
-(cursor advanced, result delivered), so output is never delivered twice. A terminal `job_output`
-read suppresses the notice. `Jobs.take_notices(owner)` hands the pending notices out once:
+(cursor advanced, result delivered), so output is never delivered twice. The notice is delivered
+once into the session inbox (`writ.core.Inbox`, `next-step` lane, `Message.source = "job"`)
+when the slot becomes terminal (pump, `settle`, `recover`); `LocalJobs` remembers the inbox id:
 
-- **while a turn is running**, `DefaultLoop` drains them at a step boundary (after the previous
-  step's tool results, before the next model call) and appends each as a user-role message —
-  nothing else appends to the log mid-step;
-- **while idle**, the TUI poller wakes a follow-up turn with the notice text.
+- **while a turn is running**, the loop claims it at the next step boundary and appends it as a
+  user-role message — nothing else appends to the log mid-step;
+- **while idle**, the TUI poller wakes a `next-turn` turn for a job-origin pending row (subject
+  to `WRIT_MAX_WAKES`/`WRIT_JOBS_WAKE`); the loop then claims it as the turn's opening message.
 
-Notice messages carry `Message.source = "job"` (the loop emits `LoopEvent.Notice` when it appends
-one). The TUI renders them as injected context (`who: "job"`), never as a human `›` bubble and
-never as an undo/rewind anchor; legacy logs from before this field are recognized by the notice's
+A terminal `job_output` read withdraws the pending inbox notice by id; if the notice had not
+been claimed yet it hands back the held inline output/result, otherwise the read stays spent.
+Foreground (`awaited`) settlements never produce a notice. The TUI renders `source: "job"`
+messages as injected context (`who: "job"`), never as a human `›` bubble and never as an
+undo/rewind anchor; legacy logs from before this field are recognized by the notice's
 `background job … ) finished …` envelope. Human prompts keep an empty `source`.
 
 Settlement is also written to the append-only session log as a log-only `EVENT_JOB` record

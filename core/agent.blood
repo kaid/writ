@@ -55,10 +55,10 @@ pub enum LoopEvent {
     Reasoning { delta: str },
     /// One model reply finished (before any tool calls from that reply run); closes the streamed block.
     AssistantEnd { text: str },
-    /// A user-authored message submitted while the turn was busy was appended at a step boundary.
-    Steered { text: str },
-    /// A non-human user-role message (job completion notice) was appended for the model.
-    Notice { text: str },
+    /// A user-role message was admitted from the inbox (or as the turn's opening prompt) and
+    /// appended to the session. `source` distinguishes human input (`""`, `"steer"`) from
+    /// injected context (`"job"`, plugin kinds); `msg_index` is its projected index for rewind.
+    UserMessage { text: str, source: str, msg_index: i64 },
     /// Provider-reported token usage for the model reply that just finished.
     ModelUsage { usage: TokenUsage },
     /// A retryable model call failed and will be attempted again after `delay_ms`.
@@ -113,6 +113,16 @@ pub service AgentLoop {
     /// Tag the next turn's opening prompt as injected context (e.g. `job` for a wakeup notice)
     /// instead of a human prompt. Consumed by the next turn and reset to human afterwards.
     fn set_prompt_source(source: str)
+    /// True when the inbox holds at least one `next-turn` prompt awaiting a turn.
+    fn has_pending_turn() -> bool
+    /// Claim the next pending turn (all next-step items plus one next-turn prompt) and drive it.
+    /// Returns None when no next-turn prompt is pending. Used by frontends as their wake loop.
+    fn run_next(
+        cwd: str,
+        on_event: |LoopEvent| -> (),
+        cancelled: || -> bool,
+        approve: |ToolRequest| -> bool,
+    ) -> Option<TurnReport> fails { LoopError }
 }
 
 /// Minimal default loop: prompt + session -> model -> tools (if any) -> model until a reply
@@ -363,22 +373,46 @@ priv fn retry_sleep(delay_ms: u64, cancelled: || -> bool) needs { std.sys.Clock 
     }
 }
 
-@derive(std.Show)
+@derive(Copy, std.Show)
 struct SteerState {
     pub active: bool = false,
-    pub pending: Vec<str> = [],
 }
 
 priv fn set_steer_active(s: std.sync.Shared<std.sync.Mutex<SteerState>>, active: bool) {
     std.sync.Shared.with_mutex(s, { mut st => st.active = active })
 }
 
-priv fn steal_steer(s: std.sync.Shared<std.sync.Mutex<SteerState>>) -> Vec<str> {
-    std.sync.Shared.with_mutex(s, { mut st => std.mem.take(mut st.pending) })
+priv fn steer_is_active(s: std.sync.Shared<std.sync.Mutex<SteerState>>) -> bool {
+    std.sync.Shared.with_mutex(s, { st => st.active })
+}
+
+/// Run a claimed inbox batch through `InputPolicy` and append the admitted messages to the
+/// session log, notifying the UI loop for each one. Returns how many were appended.
+priv fn append_pending(items: Vec<PendingInput>, on_event: |LoopEvent| -> ()) -> u64 needs { SessionStore, InputPolicy } {
+    let batch: Vec<Message> = []
+    for item in items {
+        let msg: Message = item.message.clone()
+        if msg.content.trim().len() > 0u64 || msg.images.len() > 0u64 { batch.push(msg) }
+    }
+    if batch.len() == 0u64 { return 0u64 }
+    match InputPolicy.admit(batch) {
+        .Reject => 0u64,
+        .Enter { messages } => {
+            let applied = 0u64
+            for msg in messages {
+                SessionStore.append(msg)
+                let idx: i64 = SessionStore.len().to_i64() - 1i64
+                on_event(LoopEvent.UserMessage { text: msg.content.clone(), source: msg.source.clone(), msg_index: idx })
+                on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+                applied += 1u64
+            }
+            applied
+        },
+    }
 }
 
 priv fn run_loop_inner(
-    user: str,
+    opening: Vec<Message>,
     cwd: str,
     on_event: |LoopEvent| -> (),
     cancelled: || -> bool,
@@ -388,21 +422,22 @@ priv fn run_loop_inner(
     config: CompactionConfig,
     initial_prompt: Option<u64>,
     initial_cut_seq: u64,
-    take_steer: || -> Vec<str>,
-    prompt_source: str,
-) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Jobs, std.sys.Clock } fails { LoopError } {
-    let prompt: str = user.trim().clone()
-    if prompt.len() == 0 {
+    turn: u64,
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Inbox, InputPolicy, TurnStopping, std.sys.Clock } fails { LoopError } {
+    if opening.len() == 0u64 {
         fail LoopError { message: "prompt is empty" }
     }
     if cancelled() {
         fail LoopError { message: "cancelled", cancelled: true }
     }
-    SessionStore.append(Message { role: Role.User, content: prompt.clone(), source: prompt_source.clone() })
-    if prompt_source == "job" {
-        on_event(LoopEvent.Notice { text: prompt.clone() })
+    let opening_items: Vec<PendingInput> = []
+    for m in opening {
+        opening_items.push(PendingInput { id: m.id.clone(), message: m.clone() })
     }
-    on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
+    let admitted_opening: u64 = append_pending(opening_items, on_event)
+    if admitted_opening == 0u64 {
+        fail LoopError { message: "prompt rejected by input policy" }
+    }
     let steps = 0u64
     let model_calls = 0u64
     let tool_calls = 0u64
@@ -419,24 +454,11 @@ priv fn run_loop_inner(
         if cancelled() {
             fail LoopError { message: "cancelled", cancelled: true }
         }
-        // Step boundary: deliver user steering submitted while the turn was busy (first), then
-        // pending background-job completion notices. Appending here (the previous step's tool
+        // Step boundary: admit every pending next-step item (steering first, then injected
+        // context such as job notices) from the inbox. Appending here (the previous step's tool
         // results are already in the log) keeps tool-call/result pairs intact.
-        let pending_steer: Vec<str> = take_steer()
-        for msg in pending_steer {
-            let trimmed: str = msg.trim().clone()
-            if trimmed.len() > 0u64 {
-                SessionStore.append(Message { role: .User, content: trimmed.clone() })
-                on_event(LoopEvent.Steered { text: trimmed })
-                on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
-            }
-        }
-        let pending_notices: Vec<str> = Jobs.take_notices("")
-        for notice in pending_notices {
-            SessionStore.append(Message { role: .User, content: notice.clone(), source: "job" })
-            on_event(LoopEvent.Notice { text: notice.clone() })
-            on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
-        }
+        let pending_step: Vec<PendingInput> = Inbox.claim(.NextStep, turn)
+        let _admitted = append_pending(pending_step, on_event)
         let view: CompactionView = build_compaction_view(cwd)
         let tail: u64 = if actual_prompt is .Some(_) {
             estimate_tail_tokens(view.entries, actual_cut_seq)
@@ -596,20 +618,17 @@ priv fn run_loop_inner(
             on_event(LoopEvent.ModelUsage { usage })
         }
         if reply.tool_calls.len() == 0 {
-            // A message steered while the final reply was streaming keeps the turn alive: append
-            // it and let the model answer it in this same turn.
-            let late_steer: Vec<str> = take_steer()
-            let applied = 0u64
-            for msg in late_steer {
-                let trimmed: str = msg.trim().clone()
-                if trimmed.len() > 0u64 {
-                    SessionStore.append(Message { role: .User, content: trimmed.clone() })
-                    on_event(LoopEvent.Steered { text: trimmed })
-                    on_event(LoopEvent.Progress { tokens: estimate_messages_tokens(SessionStore.messages()), messages: SessionStore.len() })
-                    applied += 1u64
-                }
+            // A message steered while the final reply was streaming keeps the turn alive: admit
+            // the pending next-step batch and let the model answer it in this same turn.
+            let late_step: Vec<PendingInput> = Inbox.claim(.NextStep, turn)
+            let mut_applied: u64 = append_pending(late_step, on_event)
+            if mut_applied == 0u64 {
+                // Turn-stopping boundary: a listener may steer another step (goal/loop plugins).
+                TurnStopping.stopping(turn)
+                let stopped_step: Vec<PendingInput> = Inbox.claim(.NextStep, turn)
+                mut_applied = append_pending(stopped_step, on_event)
             }
-            if applied == 0u64 {
+            if mut_applied == 0u64 {
                 final_text = reply.text.clone()
                 finished = true
             }
@@ -713,7 +732,7 @@ priv fn run_loop_inner(
 /// Transactional wrapper: a failed or cancelled turn restores the session snapshot, so no
 /// dangling user prompt or unpaired assistant(tool_calls)/tool messages remain for the next turn.
 priv fn run_loop(
-    user: str,
+    opening: Vec<Message>,
     cwd: str,
     on_event: |LoopEvent| -> (),
     cancelled: || -> bool,
@@ -723,12 +742,15 @@ priv fn run_loop(
     config: CompactionConfig,
     initial_prompt: Option<u64>,
     initial_cut_seq: u64,
-    take_steer: || -> Vec<str>,
-    prompt_source: str,
-) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Jobs, std.sys.Clock } fails { LoopError } {
-    let baseline_seq: u64 = next_event_seq(SessionStore.events())
+    turn: u64,
+    baseline_override: Option<u64>,
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Inbox, InputPolicy, TurnStopping, std.sys.Clock } fails { LoopError } {
+    let baseline_seq: u64 = match baseline_override {
+        .Some(b) => b,
+        .None => next_event_seq(SessionStore.events()),
+    }
     let outcome: Result<TurnReport, LoopError> = try {
-        Result.Ok(run_loop_inner(user, cwd, on_event, cancelled, approve, policy, max_steps, config, initial_prompt, initial_cut_seq, take_steer, prompt_source)?)
+        Result.Ok(run_loop_inner(opening, cwd, on_event, cancelled, approve, policy, max_steps, config, initial_prompt, initial_cut_seq, turn)?)
     } catch {
         LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError {
             message,
@@ -779,6 +801,13 @@ priv fn release_loop_bool(move s: std.sync.Shared<std.sync.Mutex<bool>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
+priv fn next_turn(s: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex(s, { mut v =>
+        v += 1u64
+        v
+    })
+}
+
 priv fn release_loop_steer(move s: std.sync.Shared<std.sync.Mutex<SteerState>>) {
     std.sync.Shared.release_mutex(move s)
 }
@@ -787,7 +816,7 @@ priv fn release_loop_str(move s: std.sync.Shared<std.sync.Mutex<str>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
-pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Jobs, std.sys.Clock } {
+pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, Inbox, InputPolicy, TurnStopping, std.sys.Clock } {
     let retry_policy_state: std.sync.Shared<std.sync.Mutex<RetryPolicy>> = std.sync.Shared.new_mutex<RetryPolicy>(RetryPolicy {})
     let max_steps_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(MAX_STEPS)
     let compact_limit_state: std.sync.Shared<std.sync.Mutex<Option<u64>>> = std.sync.Shared.new_mutex<Option<u64>>(Option.None)
@@ -799,6 +828,7 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
     let summarizer_replay_state: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
     let steer_state: std.sync.Shared<std.sync.Mutex<SteerState>> = std.sync.Shared.new_mutex<SteerState>(SteerState {})
     let prompt_source_state: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    let turn_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     // Release the layer-owned shared state when the layer scope exits.
     defer release_loop_retry_policy(move retry_policy_state);
     defer release_loop_u64(move max_steps_state);
@@ -808,6 +838,7 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
     defer release_loop_u64(move keep_recent_state);
     defer release_loop_opt_u64(move last_prompt_state);
     defer release_loop_u64(move last_cut_state);
+    defer release_loop_u64(move turn_state);
     defer release_loop_bool(move summarizer_replay_state);
     defer release_loop_steer(move steer_state);
     defer release_loop_str(move prompt_source_state);
@@ -824,10 +855,16 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
         }
         let init_prompt: Option<u64> = std.sync.Shared.with_mutex(last_prompt_state, { v => v })
         let init_cut: u64 = std.sync.Shared.with_mutex(last_cut_state, { v => v })
+        let prompt: str = user.trim().clone()
+        if prompt.len() == 0u64 {
+            fail LoopError { message: "prompt is empty" }
+        }
         set_steer_active(steer_state, true)
         let source: str = std.sync.Shared.with_mutex(prompt_source_state, { mut v => std.mem.take(mut v) })
+        let opening: Vec<Message> = [Message { role: .User, content: prompt, source }]
+        let turn: u64 = next_turn(turn_state)
         let outcome: Result<TurnReport, LoopError> = try {
-            Result.Ok(run_loop(user, cwd, { _ev => () }, { => false }, { _req => true }, policy, max_steps, config, init_prompt, init_cut, { => steal_steer(steer_state) }, source.clone())?)
+            Result.Ok(run_loop(opening, cwd, { _ev => () }, { => false }, { _req => true }, policy, max_steps, config, init_prompt, init_cut, turn, Option.None)?)
         } catch {
             LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError { message, cancelled: was_cancelled, kind, retryable }),
         }
@@ -864,10 +901,16 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
         }
         let init_prompt: Option<u64> = std.sync.Shared.with_mutex(last_prompt_state, { v => v })
         let init_cut: u64 = std.sync.Shared.with_mutex(last_cut_state, { v => v })
+        let prompt: str = user.trim().clone()
+        if prompt.len() == 0u64 {
+            fail LoopError { message: "prompt is empty" }
+        }
         set_steer_active(steer_state, true)
         let source: str = std.sync.Shared.with_mutex(prompt_source_state, { mut v => std.mem.take(mut v) })
+        let opening: Vec<Message> = [Message { role: .User, content: prompt, source }]
+        let turn: u64 = next_turn(turn_state)
         let outcome: Result<TurnReport, LoopError> = try {
-            Result.Ok(run_loop(user, cwd, on_event, cancelled, approve, policy, max_steps, config, init_prompt, init_cut, { => steal_steer(steer_state) }, source.clone())?)
+            Result.Ok(run_loop(opening, cwd, on_event, cancelled, approve, policy, max_steps, config, init_prompt, init_cut, turn, Option.None)?)
         } catch {
             LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError { message, cancelled: was_cancelled, kind, retryable }),
         }
@@ -926,8 +969,9 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
         SessionStore.clear()
         std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
         std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
-        std.sync.Shared.with_mutex(steer_state, { mut st => st.pending = [] })
+        std.sync.Shared.with_mutex(steer_state, { mut st => st.active = false })
         std.sync.Shared.with_mutex(prompt_source_state, { mut v => v = "" })
+        std.sync.Shared.with_mutex(turn_state, { mut v => v = 0u64 })
     }
 
     fn set_prompt_source(source: str) {
@@ -942,11 +986,58 @@ pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, Com
     fn steer(text: str) -> bool {
         let trimmed: str = text.trim().clone()
         if trimmed.len() == 0u64 { return false }
-        std.sync.Shared.with_mutex(steer_state, { mut st =>
-            if !st.active { return false }
-            st.pending.push(trimmed.clone())
-            true
-        })
+        if !steer_is_active(steer_state) { return false }
+        let _id: str = Inbox.deliver(.NextStep, Message { role: .User, content: trimmed, source: "steer" })
+        true
+    }
+
+    fn has_pending_turn() -> bool {
+        Inbox.state().next_turn.len() > 0u64
+    }
+
+    fn run_next(
+        cwd: str,
+        on_event: |LoopEvent| -> (),
+        cancelled: || -> bool,
+        approve: |ToolRequest| -> bool,
+    ) -> Option<TurnReport> fails { LoopError } {
+        if Inbox.state().next_turn.len() == 0u64 { return Option.None }
+        let policy: RetryPolicy = std.sync.Shared.with_mutex(retry_policy_state, { p => p })
+        let max_steps: u64 = std.sync.Shared.with_mutex(max_steps_state, { v => v })
+        let config: CompactionConfig = CompactionConfig {
+            context_window: std.sync.Shared.with_mutex(context_window_state, { v => v }),
+            output_reserve: std.sync.Shared.with_mutex(output_reserve_state, { v => v }),
+            keep_recent_tokens: std.sync.Shared.with_mutex(keep_recent_state, { v => v }),
+            compact_limit: std.sync.Shared.with_mutex(compact_limit_state, { v => v }),
+            prefer_prefix_replay: std.sync.Shared.with_mutex(summarizer_replay_state, { v => v }),
+        }
+        let init_prompt: Option<u64> = std.sync.Shared.with_mutex(last_prompt_state, { v => v })
+        let init_cut: u64 = std.sync.Shared.with_mutex(last_cut_state, { v => v })
+        let base_seq: u64 = next_event_seq(SessionStore.events())
+        let turn: u64 = next_turn(turn_state)
+        let claimed: Vec<PendingInput> = Inbox.claim(.NextTurn, turn)
+        let opening: Vec<Message> = []
+        for item in claimed { opening.push(item.message.clone()) }
+        if opening.len() == 0u64 { return Option.None }
+        set_steer_active(steer_state, true)
+        let outcome: Result<TurnReport, LoopError> = try {
+            Result.Ok(run_loop(opening, cwd, on_event, cancelled, approve, policy, max_steps, config, init_prompt, init_cut, turn, Option.Some(base_seq))?)
+        } catch {
+            LoopError { message, cancelled: was_cancelled, kind, retryable } => Result.Err(LoopError { message, cancelled: was_cancelled, kind, retryable }),
+        }
+        set_steer_active(steer_state, false)
+        match outcome {
+            .Ok(report) => {
+                std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = report.last_prompt_tokens })
+                std.sync.Shared.with_mutex(last_cut_state, { mut v => v = report.last_prompt_cut_seq })
+                Option.Some(report)
+            },
+            .Err(err) => {
+                std.sync.Shared.with_mutex(last_prompt_state, { mut v => v = Option.None })
+                std.sync.Shared.with_mutex(last_cut_state, { mut v => v = 0u64 })
+                fail LoopError { message: err.message, cancelled: err.cancelled, kind: err.kind, retryable: err.retryable }
+            },
+        }
     }
 
     fn usage_tokens() -> u64 {

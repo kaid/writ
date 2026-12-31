@@ -5,8 +5,8 @@ namespace writ.tui
 
 @derive(std.Eq, std.Show)
 pub enum Job {
-    /// Run one turn. `source` is "" for a human prompt, "job" for a wakeup notice.
-    Ask { text: str, cwd: str, source: str = "" },
+    /// Drain pending inbox turns through the agent loop (the worker's wake signal).
+    Wake { cwd: str },
     Reset,
     SetModel { spec: str },
     ListSessions,
@@ -30,10 +30,10 @@ pub enum UiMsg {
     ToolStart { id: str, name: str, arguments: str },
     ToolEnd { id: str, content: str, is_error: bool, images: Vec<writ.core.ImageRef> = [] },
     Done { text: str },
-    /// A user message submitted while a turn was busy was appended at a step boundary.
-    UserSteer { text: str },
-    /// A job completion notice (injected context) was appended for the model.
-    JobNotice { text: str },
+    /// A user-role message (human prompt, steering, or injected job notice) was admitted.
+    UserMessage { text: str, source: str, msg_index: i64 = -1i64 },
+    /// Current pending inbox rows (queue dock); the UI updates only when they differ.
+    InboxLoaded { rows: Vec<PendingRow> = [] },
     /// A retryable failure is being retried after `delay_ms` (clears partial streamed output).
     Retrying { attempt: u64, max_retries: u64, delay_ms: u64, message: str },
     Failed { message: str, kind: writ.core.ModelErrorKind = .Unknown, retryable: bool = false },
@@ -71,6 +71,122 @@ pub enum UiMsg {
 
 @derive(Copy, std.Eq, std.Show)
 pub enum PanelKind { None, Jobs, Sessions, Models, Providers, Efforts, Info }
+
+/// One row of the conditional queue dock above the input: pending inbox input.
+pub struct PendingRow {
+    pub id: str = "",
+    /// `next-step` (steering / injected context) or `next-turn` (queued prompt).
+    pub target: str = "next-step",
+    pub text: str = "",
+    pub source: str = "",
+}
+
+/// UI -> inbox operations routed through the active composition's `Inbox` service.
+pub enum InboxRequest {
+    Prompt { text: str },
+    Steer { text: str },
+    Replace { id: str, text: str, source: str },
+    SteerItem { id: str, text: str, source: str },
+    Remove { id: str },
+    DequeueAll,
+}
+
+pub struct InboxReply {
+    pub ok: bool = false,
+    pub text: str = "",
+}
+
+fn rows_equal(a: Vec<PendingRow>, b: Vec<PendingRow>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id { return false }
+        if a[i].target != b[i].target { return false }
+        if a[i].text != b[i].text { return false }
+        if a[i].source != b[i].source { return false }
+    }
+    true
+}
+
+/// Current pending inbox rows in display order (steering first, then queued prompts).
+fn inbox_ui_rows() -> Vec<PendingRow> needs { writ.core.Inbox } {
+    let out: Vec<PendingRow> = []
+    let st = writ.core.Inbox.state()
+    for p in st.next_step {
+        out.push(PendingRow { id: p.id.clone(), target: "next-step", text: p.message.content.clone(), source: p.message.source.clone() })
+    }
+    for p in st.next_turn {
+        out.push(PendingRow { id: p.id.clone(), target: "next-turn", text: p.message.content.clone(), source: p.message.source.clone() })
+    }
+    out
+}
+
+fn has_job_turn(rows: Vec<PendingRow>) -> bool {
+    for r in rows {
+        if r.target == "next-turn" && r.source == "job" { return true }
+    }
+    false
+}
+
+/// Mirror `Inbox.state()` into the UI dock; returns true when the rows changed.
+fn refresh_pending_from_inbox(mut s: State) -> bool needs { writ.core.Inbox } {
+    let rows = inbox_ui_rows()
+    if rows_equal(s.pending_rows, rows) { return false }
+    s.pending_rows = rows
+    let last: u64 = if s.pending_rows.len() > 0u64 { s.pending_rows.len() - 1u64 } else { 0u64 }
+    s.queue_cursor = std.num.min<u64>(s.queue_cursor, last)
+    if s.queue_edit_id.len() > 0u64 {
+        let still = false
+        for r in s.pending_rows {
+            if r.id == s.queue_edit_id { still = true }
+        }
+        if !still {
+            s.queue_edit_id = ""
+            s.status = tr(s.lang, "status.ready")
+        }
+    }
+    true
+}
+
+/// Refresh pending rows after a key event; redraw when they changed even if the event did not.
+fn ui_inbox_action(mut s: State, act: tui.Action) -> tui.Action needs { writ.core.Inbox } {
+    if refresh_pending_from_inbox(mut s) { return .Redraw }
+    act
+}
+
+/// Execute one UI inbox request against the active `Inbox` service.
+fn apply_inbox_request(req: InboxRequest) -> InboxReply needs { writ.core.Inbox } {
+    match req {
+        .Prompt { text } => {
+            let _id = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: text.clone() })
+            InboxReply { ok: true }
+        },
+        .Steer { text } => {
+            let _id = writ.core.Inbox.deliver(.NextStep, writ.core.Message { role: .User, content: text.clone(), source: "steer" })
+            InboxReply { ok: true }
+        },
+        .Replace { id, text, source } => {
+            let ok = writ.core.Inbox.replace(id, writ.core.Message { role: .User, content: text.clone(), source: source.clone() })
+            InboxReply { ok }
+        },
+        .SteerItem { id, text, source } => {
+            let removed = writ.core.Inbox.remove(id)
+            let _new_id = writ.core.Inbox.deliver(.NextStep, writ.core.Message { role: .User, content: text.clone(), source: source.clone() })
+            InboxReply { ok: removed }
+        },
+        .Remove { id } => {
+            let ok = writ.core.Inbox.remove(id)
+            InboxReply { ok }
+        },
+        .DequeueAll => {
+            let items = writ.core.Inbox.take_all()
+            let joined: Vec<str> = []
+            for it in items {
+                if it.message.content.len() > 0u64 { joined.push(it.message.content.clone()) }
+            }
+            InboxReply { ok: joined.len() > 0u64, text: std.text.join(joined, "\n\n") }
+        },
+    }
+}
 
 pub struct PanelItem {
     pub label: str,
@@ -159,6 +275,11 @@ pub struct State {
     pub job_kill_armed_at: u64 = 0u64,
     /// Set by a user-authored submission; the UI frame clears it and refills the wake budget.
     pub wake_budget_refill: bool = false,
+    /// Pending inbox rows for the conditional queue dock above the input.
+    pub pending_rows: Vec<PendingRow> = [],
+    pub queue_cursor: u64 = 0u64,
+    /// Inbox id being edited in the prompt (Alt+E / Enter on the dock); Enter replaces it.
+    pub queue_edit_id: str = "",
     /// Active overlay panel and its selectable rows.
     pub panel: PanelKind = .None,
     pub panel_items: Vec<PanelItem> = [],
@@ -1153,13 +1274,13 @@ priv fn flush_pending_copy(mut s: State) needs { std.sys.Process, std.sys.Stdio 
 
 /// Completes a deferred Enter submit once the event batch finished without another text event.
 priv fn flush_pending_submit(mut s: State, sink: std.sync.Sink<Job>) {
-    flush_pending_submit_steer(mut s, sink, { _text => false })
+    flush_pending_submit_inbox(mut s, sink, { _req => InboxReply { ok: true } })
 }
 
-fn flush_pending_submit_steer(mut s: State, sink: std.sync.Sink<Job>, steer: |str| -> bool) {
+fn flush_pending_submit_inbox(mut s: State, sink: std.sync.Sink<Job>, inbox: |InboxRequest| -> InboxReply) {
     if !s.pending_submit { return }
     s.pending_submit = false
-    let _out = submit(mut s, sink, steer)
+    let _out = submit(mut s, sink, inbox)
     refresh_suggestions(mut s)
 }
 
@@ -1525,6 +1646,12 @@ fn suggestion_rows(s: State) -> u64 {
     std.num.min<u64>(s.suggestions.len(), 5u64)
 }
 
+/// Conditional queue dock above the input: visible only while pending inbox rows exist.
+fn queue_dock_rows(s: State) -> u64 {
+    if s.panel != .None || s.pending_rows.len() == 0u64 { return 0u64 }
+    std.num.min<u64>(s.pending_rows.len(), 3u64) + 1u64
+}
+
 /// Bounded tail of each job's ring for the `/jobs` detail line: reads at most the last 4 KiB per
 /// job and keeps the last 400 characters of visible output (never the `log` channel).
 fn job_tails(jobs: Vec<writ.core.JobInfo>) -> Vec<str> needs { writ.core.Jobs } {
@@ -1780,7 +1907,8 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     let in_rows: u64 = if input_layout.rows > 5u64 { 5u64 } else { input_layout.rows }
     let p_rows: u64 = panel_rows(s)
     let s_rows: u64 = suggestion_rows(s)
-    let fixed_rows: u64 = 3u64 + in_rows + p_rows + s_rows
+    let q_rows: u64 = queue_dock_rows(s)
+    let fixed_rows: u64 = 3u64 + in_rows + q_rows + p_rows + s_rows
     let viewport: u64 = if rows > fixed_rows { rows - fixed_rows } else { 1u64 }
     // The transcript projection is only rebuilt when its inputs (entries/flags/lang/images),
     // width, or viewport height change. Spinner ticks, scrolling and prompt typing reuse it.
@@ -1904,6 +2032,34 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 v.text_untrusted(tf1(s.lang, "status.jobs_running", jobs_txt), .{ foreground: th.warn.foreground, attributes: th.warn.attributes })
             }
             v.text_untrusted(s.cwd, .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
+        }
+
+        // Queue dock: only present while input is pending (steering / queued prompts).
+        if q_rows > 0u64 {
+            let qh: u16 = if q_rows > 65535u64 { 65535u16 } else { q_rows.to_u16() }
+            v.col_keyed("queue-dock", width: .Fill, height: .fixed(qh), padding: .x(1), background: th.raised) { v =>
+                let visible: u64 = std.num.min<u64>(s.pending_rows.len(), 3u64)
+                let start: u64 = if s.queue_cursor >= visible { s.queue_cursor - visible + 1u64 } else { 0u64 }
+                let end: u64 = std.num.min<u64>(s.pending_rows.len(), start + visible)
+                for i in start..end {
+                    let r = s.pending_rows[i]
+                    let tag: str = if r.target == "next-step" { tr(s.lang, "queue.steering") } else { tr(s.lang, "queue.followup") }
+                    let one: str = clip_line(r.text.replace("\n", " "), 72u64)
+                    let selected: bool = i == std.num.min<u64>(s.queue_cursor, s.pending_rows.len() - 1u64)
+                    let editing: bool = s.queue_edit_id.len() > 0u64 && r.id == s.queue_edit_id
+                    let marker: str = if selected { "›" } else { " " }
+                    let edit_txt: str = if editing { "  [editing]" } else { "" }
+                    v.text_untrusted("${marker} ${tag}: ${one}${edit_txt}", .{ width: .Fill, foreground: if selected { th.text.foreground } else { th.quiet.foreground }, bold: selected })
+                }
+                if s.queue_edit_id.len() > 0u64 {
+                    v.text_untrusted(tr(s.lang, "queue.editing"), .{ width: .Fill, foreground: th.accent.foreground })
+                } else if s.pending_rows.len() > visible {
+                    let more_txt: str = "${s.pending_rows.len() - visible}"
+                    v.text_untrusted("${tr(s.lang, "queue.hint")} · ${tf1(s.lang, "queue.more", more_txt)}", .{ width: .Fill, foreground: th.faint.foreground })
+                } else {
+                    v.text_untrusted(tr(s.lang, "queue.hint"), .{ width: .Fill, foreground: th.faint.foreground })
+                }
+            }
         }
 
         // Prompt row: grows to 5 lines; focus gives the terminal cursor back for IME and caret.
@@ -2595,14 +2751,15 @@ fn failure_status(lang: str, kind: writ.core.ModelErrorKind, restored: bool) -> 
     }
 }
 
-fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>, steer: |str| -> bool) -> tui.Action {
+fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>, inbox: |InboxRequest| -> InboxReply) -> tui.Action {
     let prompt: str = text.trim().clone()
     if prompt.len() == 0u64 { return .Redraw }
     if s.busy {
         // Inject into the running turn at its next step boundary instead of queuing a separate
         // turn behind the current one (and behind any other queued turn). The loop reports the
-        // message back via UiMsg.UserSteer so the transcript shows it at the right point.
-        if steer(prompt.clone()) {
+        // message back via UiMsg.UserMessage once it is appended.
+        let reply = inbox(InboxRequest.Steer { text: prompt.clone() })
+        if reply.ok {
             add_history(mut s, prompt)
             s.wake_budget_refill = true
             s.follow_tail = true
@@ -2610,28 +2767,28 @@ fn start_ask(mut s: State, text: str, sink: std.sync.Sink<Job>, steer: |str| -> 
             return .Redraw
         }
     }
+    let reply = inbox(InboxRequest.Prompt { text: prompt.clone() })
+    if !reply.ok { return .Redraw }
     s.failed_prompt = ""
     s.pending_retry_prompt = ""
-    s.inflight_prompt = ""
     s.cache_hit_percent = Option.None
     s.turn_effort = s.current_effort.clone()
     add_history(mut s, prompt)
-    s.entries.push(Entry { who: "you", text: prompt.clone(), effort: s.turn_effort.clone(), msg_index: s.messages.to_i64() })
     s.inflight_prompt = prompt.clone()
     s.wake_budget_refill = true
     s.status = tr(s.lang, "status.thinking")
     s.busy = true
     s.streaming = false
     s.follow_tail = true
-    let _ = sink.send(Job.Ask { text: prompt, cwd: s.cwd.clone() })
+    let _ = sink.send(Job.Wake { cwd: s.cwd.clone() })
     .Redraw
 }
 
-fn flush_pending_retry(mut s: State, sink: std.sync.Sink<Job>, steer: |str| -> bool) {
+fn flush_pending_retry(mut s: State, sink: std.sync.Sink<Job>, inbox: |InboxRequest| -> InboxReply) {
     if s.pending_retry_prompt.len() == 0u64 { return }
     let prompt: str = s.pending_retry_prompt.clone()
     s.pending_retry_prompt = ""
-    let _out = start_ask(mut s, prompt, sink, steer)
+    let _out = start_ask(mut s, prompt, sink, inbox)
     refresh_suggestions(mut s)
 }
 
@@ -2645,7 +2802,7 @@ fn flush_pending_rewind(mut s: State, sink: std.sync.Sink<Job>) {
     refresh_suggestions(mut s)
 }
 
-fn submit(mut s: State, sink: std.sync.Sink<Job>, steer: |str| -> bool) -> tui.Action {
+fn submit(mut s: State, sink: std.sync.Sink<Job>, inbox: |InboxRequest| -> InboxReply) -> tui.Action {
     let text: str = s.input.text().trim().clone()
     s.input.clear()
     s.history_ix = -1i64
@@ -2656,6 +2813,17 @@ fn submit(mut s: State, sink: std.sync.Sink<Job>, steer: |str| -> bool) -> tui.A
     s.hist_search_query = ""
     s.hist_search_draft = ""
     s.hist_search_index = -1i64
+    if s.queue_edit_id.len() > 0u64 {
+        // Saving an edited queued row replaces it in place instead of submitting a new prompt.
+        let id: str = s.queue_edit_id.clone()
+        s.queue_edit_id = ""
+        if text.len() == 0u64 { return .Redraw }
+        let source: str = row_source(s, id)
+        let reply = inbox(InboxRequest.Replace { id, text: text.clone(), source })
+        if reply.ok && !s.busy { let _ = sink.send(Job.Wake { cwd: s.cwd.clone() }) }
+        s.status = tr(s.lang, "status.ready")
+        return .Redraw
+    }
     if text.len() == 0u64 { return .Redraw }
     if text.starts_with("/") && is_known_command(text) {
         s.inflight_prompt = ""
@@ -2663,7 +2831,30 @@ fn submit(mut s: State, sink: std.sync.Sink<Job>, steer: |str| -> bool) -> tui.A
         s.pending_retry_prompt = ""
         return slash_command(mut s, text, sink)
     }
-    start_ask(mut s, text, sink, steer)
+    start_ask(mut s, text, sink, inbox)
+}
+
+/// Start editing the selected pending row in the prompt (Enter on the dock / Alt+E).
+fn begin_queue_edit(mut s: State) -> bool {
+    if s.pending_rows.len() == 0u64 { return false }
+    let idx: u64 = std.num.min<u64>(s.queue_cursor, s.pending_rows.len() - 1u64)
+    let row = s.pending_rows[idx]
+    s.queue_edit_id = row.id.clone()
+    s.queue_cursor = idx
+    s.input.set_text(row.text.clone())
+    s.history_ix = -1i64
+    s.history_draft = ""
+    s.status = tr(s.lang, "queue.editing")
+    refresh_suggestions(mut s)
+    true
+}
+
+/// Source of a pending row by id (empty when it is no longer pending).
+fn row_source(s: State, id: str) -> str {
+    for r in s.pending_rows {
+        if r.id == id { return r.source.clone() }
+    }
+    ""
 }
 
 fn is_interrupt_key(ev: terminal.Event) -> bool {
@@ -2924,10 +3115,10 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
 }
 
 priv fn on_event(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>) -> tui.Action {
-    on_event_with_steer(mut s, ev, rx, sink, { _text => false })
+    on_event_with_inbox(mut s, ev, rx, sink, { _req => InboxReply { ok: true } })
 }
 
-pub fn on_event_with_steer(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>, steer: |str| -> bool) -> tui.Action {
+pub fn on_event_with_inbox(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>, inbox: |InboxRequest| -> InboxReply) -> tui.Action {
     if s.panel != .None {
         return handle_panel_key(mut s, ev, rx, sink)
     }
@@ -2948,6 +3139,7 @@ pub fn on_event_with_steer(mut s: State, ev: terminal.Event, rx: [u8], sink: std
                 s.input.clear()
                 s.history_ix = -1i64
                 s.pending_submit = false
+                s.queue_edit_id = ""
                 rl_reset_kill(mut s)
                 refresh_suggestions(mut s)
                 return .Redraw
@@ -3006,6 +3198,49 @@ pub fn on_event_with_steer(mut s: State, ev: terminal.Event, rx: [u8], sink: std
                 // Any other key accepts the current match and is processed normally.
                 rl_hist_search_accept(mut s)
                 refresh_suggestions(mut s)
+            }
+            // Conditional queue dock: select/edit/steer/remove pending inbox rows above the
+            // prompt, or return everything to the editor. Alt chords avoid readline bindings.
+            if s.pending_rows.len() > 0u64 {
+                let n: u64 = s.pending_rows.len()
+                if alt_only && code == terminal.KEY_UP {
+                    if s.queue_cursor > 0u64 { s.queue_cursor -= 1u64 } else { s.queue_cursor = 0u64 }
+                    s.queue_cursor = std.num.min<u64>(s.queue_cursor, n - 1u64)
+                    return .Redraw
+                }
+                if alt_only && code == terminal.KEY_DOWN {
+                    s.queue_cursor = std.num.min<u64>(s.queue_cursor + 1u64, n - 1u64)
+                    return .Redraw
+                }
+                if alt_only && rl_key_is_letter(code, 'e') && s.input.is_empty() {
+                    if begin_queue_edit(mut s) { return .Redraw }
+                }
+                if alt_only && rl_key_is_letter(code, 'x') && s.input.is_empty() {
+                    let idx: u64 = std.num.min<u64>(s.queue_cursor, n - 1u64)
+                    let id: str = s.pending_rows[idx].id.clone()
+                    let _reply = inbox(InboxRequest.Remove { id })
+                    return .Redraw
+                }
+                if alt_only && rl_key_is_letter(code, 's') && s.input.is_empty() {
+                    let idx: u64 = std.num.min<u64>(s.queue_cursor, n - 1u64)
+                    let row = s.pending_rows[idx]
+                    if row.target == "next-turn" {
+                        let _reply = inbox(InboxRequest.SteerItem { id: row.id.clone(), text: row.text.clone(), source: row.source.clone() })
+                    }
+                    return .Redraw
+                }
+                if alt_only && rl_key_is_letter(code, 'q') {
+                    let reply = inbox(InboxRequest.DequeueAll)
+                    if reply.ok {
+                        s.queue_edit_id = ""
+                        s.input.set_text(reply.text)
+                        s.history_ix = -1i64
+                        s.queue_cursor = 0u64
+                        s.status = tr(s.lang, "status.ready")
+                        refresh_suggestions(mut s)
+                    }
+                    return .Redraw
+                }
             }
             if ctrl_only && rl_key_is_letter(code, 'd') && s.input.is_empty() { return .Quit }
             if ctrl_only && rl_key_is_letter(code, 'e') && s.input.is_empty() {
@@ -3066,7 +3301,7 @@ pub fn on_event_with_steer(mut s: State, ev: terminal.Event, rx: [u8], sink: std
                 let chosen: str = s.suggestions[idx].value.clone()
                 s.input.set_text(chosen)
                 refresh_suggestions(mut s)
-                let out = submit(mut s, sink, steer)
+                let out = submit(mut s, sink, inbox)
                 refresh_suggestions(mut s)
                 return out
             }
@@ -3221,12 +3456,15 @@ pub fn on_event_with_steer(mut s: State, ev: terminal.Event, rx: [u8], sink: std
             let act = s.input.handle_key(tui.KeyEvent { code, mods, kind })
             match act {
                 .Submit => {
+                    if s.queue_edit_id.len() == 0u64 && s.input.text().trim().len() == 0u64 && s.pending_rows.len() > 0u64 {
+                        if begin_queue_edit(mut s) { return .Redraw }
+                    }
                     if s.defer_submit && us_key is .None {
                         s.pending_submit = true
                         return .None
                     }
                     s.pending_submit = false
-                    let out = submit(mut s, sink, steer)
+                    let out = submit(mut s, sink, inbox)
                     refresh_suggestions(mut s)
                     return out
                 },
@@ -3237,6 +3475,10 @@ pub fn on_event_with_steer(mut s: State, ev: terminal.Event, rx: [u8], sink: std
                 .Cancel => {
                     s.input.clear()
                     s.history_ix = -1i64
+                    if s.queue_edit_id.len() > 0u64 {
+                        s.queue_edit_id = ""
+                        s.status = tr(s.lang, "status.ready")
+                    }
                     refresh_suggestions(mut s)
                     return .Redraw
                 },
@@ -3708,18 +3950,34 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             if !s.busy { s.status = tr(s.lang, "status.ready") }
             .Redraw
         },
-        .UserSteer { text } => {
-            // The loop appended this user message at a step boundary; show it at that position.
-            s.entries.push(Entry { who: "you", text, effort: s.turn_effort.clone() })
+        .UserMessage { text, source, msg_index } => {
+            // The loop admitted a user-role message (opening prompt, steering, or injected
+            // job notice); show it at that exact transcript position.
+            if source == "job" {
+                s.entries.push(Entry { who: "job", text })
+            } else {
+                s.entries.push(Entry { who: "you", text, effort: s.turn_effort.clone(), msg_index })
+            }
             s.busy = true
             s.follow_tail = true
             s.status = tr(s.lang, "status.thinking")
             .Redraw
         },
-        .JobNotice { text } => {
-            // Injected job completion notice: rendered as context, never as a user turn.
-            s.entries.push(Entry { who: "job", text })
-            s.follow_tail = true
+        .InboxLoaded { rows } => {
+            if rows_equal(s.pending_rows, rows) { return .None }
+            s.pending_rows = rows
+            let last: u64 = if s.pending_rows.len() > 0u64 { s.pending_rows.len() - 1u64 } else { 0u64 }
+            s.queue_cursor = std.num.min<u64>(s.queue_cursor, last)
+            if s.queue_edit_id.len() > 0u64 {
+                let still = false
+                for r in s.pending_rows {
+                    if r.id == s.queue_edit_id { still = true }
+                }
+                if !still {
+                    s.queue_edit_id = ""
+                    s.status = tr(s.lang, "status.ready")
+                }
+            }
             .Redraw
         },
         .Reasoning { text } => {
@@ -3868,6 +4126,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     writ.core.ModelSwitch,
     writ.core.Jobs,
     writ.core.JobRunner,
+    writ.core.Inbox,
     writ.core.Tools,
     std.tasks.Tasks,
     terminal.HostSys,
@@ -3951,15 +4210,20 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let wake_budget: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     // 1 while the worker is inside a model turn; the poller only wakes on notices when idle.
     let busy_flag: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
-    let max_wakes: u64 = if std.sys.Env.var("WRIT_JOBS_MAX_WAKES") is .Some(v) {
-        try {
-            std.num.parse_u64(v.trim())?
-        } catch {
-            std.Malformed { .. } => 0u64,
-            std.Overflow { .. } => 0u64,
-        }
-    } else {
-        0u64
+    let max_wakes_env: Option<str> = match std.sys.Env.var("WRIT_MAX_WAKES") {
+        .Some(v) => Option.Some(v),
+        .None => std.sys.Env.var("WRIT_JOBS_MAX_WAKES"),
+    }
+    let max_wakes: u64 = match max_wakes_env {
+        .Some(v) => {
+            try {
+                std.num.parse_u64(v.trim())?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+        },
+        .None => 0u64,
     }
     let activity_enabled: bool = (std.sys.Env.var("WRIT_PROGRAM_STATUS") ?? "1") != "0"
     // UI language: WRIT_LANG overrides the profile's `lang` field; English is the default.
@@ -3968,6 +4232,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let worker_lang: str = language.clone()
     // Restore this session's last selected model/effort (per-session prefs sidecar), then the
     // visible transcript and rough context usage.
+    // Crash repair: return any inbox claim whose message never reached the log.
+    let _ = writ.core.Inbox.repair()
     let prefs: writ.core.ModelPrefs = writ.core.SessionPrefs.load()
     restore_model_prefs(prefs)
     writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
@@ -3989,6 +4255,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         attachments_root,
     }
     state.entries = entries_from_messages(writ.core.SessionStore.messages())
+    state.pending_rows = inbox_ui_rows()
     state.tokens = writ.core.AgentLoop.usage_tokens()
     state.messages = writ.core.SessionStore.len()
     state.context_window = writ.core.ModelSwitch.context_window()
@@ -4023,8 +4290,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                 writ.core.AgentLoop.reset_usage()
                                 writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                                 let msgs = writ.core.SessionStore.messages()
+                                writ.core.Inbox.clear()
                                 let _ = ui_sink.send(UiMsg.SessionLoaded { id: id.clone(), messages: msgs })
                                 let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                                let _ = ui_sink.send(UiMsg.InboxLoaded { rows: inbox_ui_rows() })
                                 let removed_txt: str = "${rep.removed}"
                                 let remain_txt: str = "${rep.remaining}"
                                 let _ = ui_sink.send(UiMsg.Notice { text: tf(lang, "notice.rewound", [removed_txt, remain_txt, id]) })
@@ -4038,6 +4307,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     .Reset => {
                         writ.core.AgentLoop.reset()
                         let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                        let _ = ui_sink.send(UiMsg.InboxLoaded { rows: inbox_ui_rows() })
                         let _ = waker.wake()
                     },
                     .ListSessions => {
@@ -4135,9 +4405,12 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
                             writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
                             let msgs = writ.core.SessionStore.messages()
+                            let repaired = writ.core.Inbox.repair()
+                            let _ = repaired
                             let _ = ui_sink.send(UiMsg.SessionLoaded { id: current, messages: msgs })
                             let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort(), context_window: writ.core.ModelSwitch.context_window() })
                             let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                            let _ = ui_sink.send(UiMsg.InboxLoaded { rows: inbox_ui_rows() })
                         } else {
                             let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.session_not_found", id) })
                         }
@@ -4150,6 +4423,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = ui_sink.send(UiMsg.SessionLoaded { id, messages: [] })
                         let _ = ui_sink.send(UiMsg.Usage { tokens: 0u64, messages: 0u64 })
                         let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort(), context_window: writ.core.ModelSwitch.context_window() })
+                        let _ = ui_sink.send(UiMsg.InboxLoaded { rows: inbox_ui_rows() })
                         let _ = waker.wake()
                     },
                     .Compact => {
@@ -4192,108 +4466,117 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = ui_sink.send(UiMsg.ModelChanged { model: label, message: msg, context_window: writ.core.ModelSwitch.context_window() })
                         let _ = waker.wake()
                     },
-                    .Ask { text, cwd: job_cwd, source } => {
-                        busy_set(worker_busy, true)
-                        writ.core.AgentLoop.set_prompt_source(source)
-                        let outcome: Result<writ.core.TurnReport, writ.core.LoopError> = try {
-                            Result.Ok(writ.core.AgentLoop.run_turn_stream(
-                                text,
-                                job_cwd,
-                                { ev => {
-                                    let msg: UiMsg = match ev {
-                                        .Text { delta } => UiMsg.Delta { text: delta.clone() },
-                                        .Reasoning { delta } => UiMsg.Reasoning { text: delta.clone() },
-                                        .AssistantEnd { text } => UiMsg.AssistantEnd { text: text.clone() },
-                                        .Steered { text } => UiMsg.UserSteer { text: text.clone() },
-                                        .Notice { text } => UiMsg.JobNotice { text: text.clone() },
-                                        .ModelUsage { usage } => UiMsg.ModelUsage { usage },
-                                        .Progress { tokens, messages } => UiMsg.Usage { tokens, messages },
-                                        .Compacted { before_tokens, after_tokens, before_messages, after_messages } => UiMsg.Compacted {
-                                            before_tokens,
-                                            after_tokens,
-                                            before_messages,
-                                            after_messages,
-                                        },
-                                        .Retrying { attempt, max_retries, delay_ms, message } => UiMsg.Retrying {
-                                            attempt,
-                                            max_retries,
-                                            delay_ms,
-                                            message: message.clone(),
-                                        },
-                                        .ToolStart { id, name, arguments } => UiMsg.ToolStart { id: id.clone(), name: name.clone(), arguments: arguments.clone() },
-                                        .ToolEnd { id, name: _, content, is_error, images } => UiMsg.ToolEnd { id: id.clone(), content: content.clone(), is_error, images: images.clone() },
-                                    }
-                                    let _ = ui_sink.send(msg)
-                                    let _ = waker.wake()
-                                } },
-                                { => cancel_requested(worker_flag) },
-                                { req => {
-                                    let ask: bool = if approval_mode == 2u64 {
-                                        false
-                                    } else if approval_mode == 1u64 {
-                                        req.name == "bash" || req.name == "edit" || req.name == "write"
-                                    } else {
-                                        req.name == "bash" && is_dangerous_command(req.arguments)
-                                    }
-                                    if !ask { return true }
-                                    // Drop a stale decision from a superseded prompt before asking.
-                                    let draining = true
-                                    while draining {
-                                        match approval_ch.try_recv() {
-                                            .Ok(_) => (),
-                                            .Err(_) => draining = false,
+                    .Wake { cwd: job_cwd } => {
+                        let keep_going = true
+                        let run_cwd: str = job_cwd.clone()
+                        while keep_going {
+                            if !writ.core.AgentLoop.has_pending_turn() { break }
+                            busy_set(worker_busy, true)
+                            let outcome: Result<Option<writ.core.TurnReport>, writ.core.LoopError> = try {
+                                Result.Ok(writ.core.AgentLoop.run_next(
+                                    run_cwd,
+                                    { ev => {
+                                        let msg: UiMsg = match ev {
+                                            .Text { delta } => UiMsg.Delta { text: delta.clone() },
+                                            .Reasoning { delta } => UiMsg.Reasoning { text: delta.clone() },
+                                            .AssistantEnd { text } => UiMsg.AssistantEnd { text: text.clone() },
+                                            .UserMessage { text, source, msg_index } => UiMsg.UserMessage { text: text.clone(), source: source.clone(), msg_index },
+                                            .ModelUsage { usage } => UiMsg.ModelUsage { usage },
+                                            .Progress { tokens, messages } => UiMsg.Usage { tokens, messages },
+                                            .Compacted { before_tokens, after_tokens, before_messages, after_messages } => UiMsg.Compacted {
+                                                before_tokens,
+                                                after_tokens,
+                                                before_messages,
+                                                after_messages,
+                                            },
+                                            .Retrying { attempt, max_retries, delay_ms, message } => UiMsg.Retrying {
+                                                attempt,
+                                                max_retries,
+                                                delay_ms,
+                                                message: message.clone(),
+                                            },
+                                            .ToolStart { id, name, arguments } => UiMsg.ToolStart { id: id.clone(), name: name.clone(), arguments: arguments.clone() },
+                                            .ToolEnd { id, name: _, content, is_error, images } => UiMsg.ToolEnd { id: id.clone(), content: content.clone(), is_error, images: images.clone() },
                                         }
-                                    }
-                                    let _ = ui_sink.send(UiMsg.ApprovalRequest { id: req.id.clone(), name: req.name.clone(), arguments: req.arguments.clone() })
-                                    let _ = waker.wake()
-                                    let allowed = false
-                                    let waiting = true
-                                    while waiting {
-                                        if cancel_requested(worker_flag) {
-                                            waiting = false
+                                        let _ = ui_sink.send(msg)
+                                        let _ = waker.wake()
+                                    } },
+                                    { => cancel_requested(worker_flag) },
+                                    { req => {
+                                        let ask: bool = if approval_mode == 2u64 {
+                                            false
+                                        } else if approval_mode == 1u64 {
+                                            req.name == "bash" || req.name == "edit" || req.name == "write"
                                         } else {
-                                            let decision: Option<bool> = try {
-                                                Option.Some(approval_ch.recv()?)
-                                            } catch {
-                                                std.sync.ChannelClosed { .. } => Option.None,
-                                            }
-                                            match decision {
-                                                .Some(allow) => {
-                                                    allowed = allow
-                                                    waiting = false
-                                                },
-                                                .None => {
-                                                    waiting = false
-                                                },
+                                            req.name == "bash" && is_dangerous_command(req.arguments)
+                                        }
+                                        if !ask { return true }
+                                        // Drop a stale decision from a superseded prompt before asking.
+                                        let draining = true
+                                        while draining {
+                                            match approval_ch.try_recv() {
+                                                .Ok(_) => (),
+                                                .Err(_) => draining = false,
                                             }
                                         }
+                                        let _ = ui_sink.send(UiMsg.ApprovalRequest { id: req.id.clone(), name: req.name.clone(), arguments: req.arguments.clone() })
+                                        let _ = waker.wake()
+                                        let allowed = false
+                                        let waiting = true
+                                        while waiting {
+                                            if cancel_requested(worker_flag) {
+                                                waiting = false
+                                            } else {
+                                                let decision: Option<bool> = try {
+                                                    Option.Some(approval_ch.recv()?)
+                                                } catch {
+                                                    std.sync.ChannelClosed { .. } => Option.None,
+                                                }
+                                                match decision {
+                                                    .Some(allow) => {
+                                                        allowed = allow
+                                                        waiting = false
+                                                    },
+                                                    .None => {
+                                                        waiting = false
+                                                    },
+                                                }
+                                            }
+                                        }
+                                        allowed
+                                    } },
+                                )?)
+                            } catch {
+                                writ.core.LoopError { message, cancelled, kind, retryable } => Result.Err(writ.core.LoopError { message, cancelled, kind, retryable }),
+                            }
+                            // Clear the per-turn cancel request before announcing completion, so the
+                            // UI observes busy=false only after the cancellation state is clean.
+                            clear_cancel(worker_flag)
+                            match outcome {
+                                .Ok(maybe) => {
+                                    match maybe {
+                                        .Some(report) => {
+                                            let _ = ui_sink.send(UiMsg.Done { text: report.text })
+                                        },
+                                        .None => {
+                                            keep_going = false
+                                        },
                                     }
-                                    allowed
-                                } },
-                            )?)
-                        } catch {
-                            writ.core.LoopError { message, cancelled, kind, retryable } => Result.Err(writ.core.LoopError { message, cancelled, kind, retryable }),
+                                },
+                                .Err(err) => {
+                                    if err.cancelled {
+                                        let _ = ui_sink.send(UiMsg.Cancelled { message: tr(lang, "notice.turn_cancelled") })
+                                    } else {
+                                        let _ = ui_sink.send(UiMsg.Failed { message: err.message, kind: err.kind, retryable: err.retryable })
+                                    }
+                                    keep_going = false
+                                },
+                            }
+                            let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
+                            let _ = ui_sink.send(UiMsg.InboxLoaded { rows: inbox_ui_rows() })
+                            let _ = waker.wake()
+                            busy_set(worker_busy, false)
                         }
-                        // Clear the per-turn cancel request before announcing completion, so the
-                        // UI observes busy=false only after the cancellation state is clean.
-                        clear_cancel(worker_flag)
-                        let was_ok = outcome is .Ok(_)
-                        match outcome {
-                            .Ok(report) => {
-                                let _ = ui_sink.send(UiMsg.Done { text: report.text })
-                            },
-                            .Err(err) => {
-                                if err.cancelled {
-                                    let _ = ui_sink.send(UiMsg.Cancelled { message: tr(lang, "notice.turn_cancelled") })
-                                } else {
-                                    let _ = ui_sink.send(UiMsg.Failed { message: err.message, kind: err.kind, retryable: err.retryable })
-                                }
-                            },
-                        }
-                        let _ = was_ok
-                        let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
-                        let _ = waker.wake()
-                        busy_set(worker_busy, false)
                     },
                 }
                 // The job's busy-clearing reply has been sent: clear any cancel request raised
@@ -4309,6 +4592,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         defer std.sync.Shared.release_atomic(move poller_busy);
             // The poller stops when its task scope is cancelled (`sleep` fails with Cancelled).
             let tick = 0u64
+            let woke = false
             loop {
                 if tick % 8u64 == 0u64 {
                     let owner: str = writ.core.SessionControl.current_id()
@@ -4329,18 +4613,19 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         }
                     }
                     if any { let _ = waker.wake() }
-                    // Idle wakeup: only when no turn is running. While a turn runs, the loop
-                    // itself drains notices at its step boundaries; stealing them here would
-                    // queue stale notices as separate turns and delay user-authored messages.
-                    if wake_allowed(jobs_wake, busy_load(poller_busy), max_wakes, wake_budget_load(poller_budget)) {
-                        let notices = writ.core.Jobs.take_notices(owner)
-                        if notices.len() > 0u64 {
-                            wake_budget_bump(poller_budget)
-                            let text: str = std.text.join(notices, "\n\n")
-                            let _ = job_sink.send(Job.Ask { text, cwd: cwd.clone(), source: "job" })
-                            let _ = waker.wake()
-                        }
+                    // Job notices are delivered into the inbox by the registry; the poller only
+                    // wakes the worker when an idle session has a job-origin next-turn item and
+                    // the wake budget allows it. Human prompts always send their own Wake.
+                    let rows = inbox_ui_rows()
+                    let job_waiting: bool = has_job_turn(rows)
+                    if !job_waiting { woke = false }
+                    if job_waiting && !woke && wake_allowed(jobs_wake, busy_load(poller_busy), max_wakes, wake_budget_load(poller_budget)) {
+                        wake_budget_bump(poller_budget)
+                        let _ = job_sink.send(Job.Wake { cwd: cwd.clone() })
+                        woke = true
+                        let _ = waker.wake()
                     }
+                    let _ = poll_sink.send(UiMsg.InboxLoaded { rows })
                 }
                 // Coalesce streaming deltas: on_ui returns None for Delta/Reasoning and this 80 ms
                 // pulse redraws only while busy, capping high-frequency output at ~12 fps.
@@ -4409,9 +4694,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     wake_budget_reset(wake_budget)
                 }
                 flush_pending_copy(mut s)
-                flush_pending_submit_steer(mut s, job_sink, { text => steer_active_turn(text) })
-                flush_pending_retry(mut s, job_sink, { text => steer_active_turn(text) })
+                flush_pending_submit_inbox(mut s, job_sink, { req => apply_inbox_request(req) })
+                flush_pending_retry(mut s, job_sink, { req => apply_inbox_request(req) })
                 flush_pending_rewind(mut s, job_sink)
+                let _ = refresh_pending_from_inbox(mut s)
                 prepare_images(mut s)
                 draw(mut s, mut v)
                 publish_activity(mut s)
@@ -4457,9 +4743,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             }
                             // Non-decision keys pass through so scrolling, history and typing
                             // keep working while an approval is pending.
-                            return on_event_with_steer(mut s, ev, rx, job_sink, { text => steer_active_turn(text) })
+                            return ui_inbox_action(mut s, on_event_with_inbox(mut s, ev, rx, job_sink, { req => apply_inbox_request(req) }))
                         },
-                        _ => return on_event_with_steer(mut s, ev, rx, job_sink, { text => steer_active_turn(text) }),
+                        _ => return ui_inbox_action(mut s, on_event_with_inbox(mut s, ev, rx, job_sink, { req => apply_inbox_request(req) })),
                     }
                 }
                 if should_cancel_turn(s, ev) {
@@ -4467,7 +4753,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     s.status = tr(s.lang, "status.cancelling")
                     return .Redraw
                 }
-                on_event_with_steer(mut s, ev, rx, job_sink, { text => steer_active_turn(text) })
+                ui_inbox_action(mut s, on_event_with_inbox(mut s, ev, rx, job_sink, { req => apply_inbox_request(req) }))
             } },
         )
         // Leave the scope normally so it joins both tasks before cleanup. Request cooperative
@@ -4509,11 +4795,6 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         }
     }
     if status == 0 { 0 } else { 1 }
-}
-
-/// Queue a mid-turn user message into the active AgentLoop turn (false when no turn is active).
-fn steer_active_turn(text: str) -> bool needs { writ.core.AgentLoop } {
-    writ.core.AgentLoop.steer(text)
 }
 
 /// Whether the idle poller may take pending job notices and open a wakeup turn. While a
@@ -4734,7 +5015,7 @@ pub fn main() -> u8 {
             writ.tools.BuiltinTools(cwd.clone()),
             writ.tools.ImageReadTools(cwd.clone()),
             writ.store.SqliteJobMetadata(store_path.clone()),
-            writ.background.LocalJobs(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
+            writ.core.DefaultInbox, writ.background.LocalJobs(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.background.QueueJobRunner(),
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
@@ -4744,7 +5025,7 @@ pub fn main() -> u8 {
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop,
+            writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -4773,7 +5054,7 @@ pub fn main() -> u8 {
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop,
+            writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -4793,7 +5074,7 @@ pub fn main() -> u8 {
             writ.tools.BuiltinTools(cwd.clone()),
             writ.tools.ImageReadTools(cwd.clone()),
             writ.store.SqliteJobMetadata(store_path.clone()),
-            writ.background.LocalJobs(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
+            writ.core.DefaultInbox, writ.background.LocalJobs(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.background.QueueJobRunner(),
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
@@ -4803,7 +5084,7 @@ pub fn main() -> u8 {
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop,
+            writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -4827,7 +5108,7 @@ pub fn main() -> u8 {
             writ.core.MinimalPrompt,
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop,
+            writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {

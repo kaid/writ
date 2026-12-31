@@ -129,7 +129,7 @@ test "run_in_background queues a data-only task and the runner's foreground path
         writ.core.MemorySession,
         writ.core.NoJobMetadata,
         TestSessionControl,
-        writ.background.LocalJobs(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-cm-jobs" }),
+        writ.core.DefaultInbox, writ.background.LocalJobs(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-cm-jobs" }),
         writ.background.QueueJobRunner(),
         CodeModeTools(CodeModeConfig { enabled: true }),
         writ.background.BackgroundTools(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-cm-jobs" }),

@@ -1,6 +1,10 @@
 # Pending input (inbox) — target design
 
-Status: **design draft** (not implemented beyond the pieces listed under "What exists today").
+Status: **implemented** (phases 0–4). What actually landed differs from the draft in two
+places: the TUI shows pending input in a conditional dock above the prompt (no `/queue` command
+panel), and the idle-wake budget stayed in the TUI poller (`WRIT_MAX_WAKES`, with
+`WRIT_JOBS_MAX_WAKES` as an alias) instead of a separate core seam. The sections below keep the
+target model as written; see "As implemented" at the end for the concrete shapes.
 It is the counterpart of `plugins/background/DESIGN.md` for *input admission*: how a human
 prompt, a mid-turn steering message, a background-job completion notice and any future
 plugin-injected context reach the model, in the right order and at the right moment.
@@ -10,7 +14,7 @@ Reference points: DeepSeek Harness `packages/core/agent` (`Inbox` with `next-tur
 Pi `packages/agent` (`steer` / `followUp` queues, `QueueMode`, `prepareNextTurn` re-poll) and
 writ's existing seams (`core/session.blood`, `core/agent.blood`, `core/jobs.blood`).
 
-## What exists today
+## What existed before (motivation)
 
 Three mechanisms grew independently and occasionally fight each other:
 
@@ -199,28 +203,32 @@ turn loop:
 
 ## UI (TUI)
 
-- Pending state is read through `writ.core.Inbox.state()`; `UiMsg.InboxLoaded { next_step,
-  next_turn }` is pushed by the worker after every mutation (no polling, no new task).
-- Above the prompt: a dock like pi's `Steering:` / `Follow-up:` rows (i18n keys
-  `queue.steering`, `queue.followup`, `queue.hint`), one line per item, collapsed when >2.
-- Keys: `Alt+Up` dequeues everything into the editor (pi's `app.message.dequeue`), `Esc` on the
-  dock (or `/queue`) opens a panel whose Enter actions are **edit** (prefill input),
-  **remove**, **steer** (move a `next-turn` item to `next-step` while busy), mirroring dsh's
-  QueueDock actions; the two-step arm pattern already used by `/jobs` kill fits.
-- Transcript rendering already keys off `Message.source` (`who: "job"` → dim `⚙` block, no undo
-  hit); add `"steer"` as a normal `›` bubble (it is human-authored) with no rewind anchor? —
-  steering *is* a human message and may be an undo anchor like any `user/message`; only
-  injected sources lose undo.
-- Status row shows the pending count when non-zero (`⏳ 2`), like the running-jobs chip.
+- Pending state is read through `writ.core.Inbox.state()`; the UI mirrors it into
+  `State.pending_rows` on every frame (`refresh_pending_from_inbox`) and from the poller's
+  `UiMsg.InboxLoaded` (which only redraws when the rows actually changed).
+- **Conditional queue dock above the input**: visible only while pending rows exist — one row
+  per item, tagged `steer:` (`next-step`) or `queued` (`next-turn`), up to 3 visible plus a hint
+  line; the dock disappears when the inbox is empty.
+- Keys (visible in the dock hint): `Alt+↑`/`Alt+↓` select, `Enter` on an empty prompt edits the
+  selected row in place (`queue_edit_id`; Enter saves via `Inbox.replace`, `Esc` cancels),
+  `Alt+S` moves a `next-turn` row to `next-step` while busy, `Alt+X` removes it, `Alt+Q`
+  (`take_all`) returns every pending row into the editor.
+- Prompts are not echoed into the transcript optimistically: the loop's `LoopEvent.UserMessage`
+  appends the `›` bubble (or the `⚙` context block for `source: "job"`) at the moment the
+  message is actually admitted, so the transcript always matches the durable log.
+- Crash repair runs on startup, resume and `/new` (`Inbox.repair()`); rewind clears the inbox
+  (`Inbox.clear()`) after switching to the branch. `Esc` cancel keeps the inbox (queued rows
+  survive).
 
 ## Plugin surface
 
-- `plugins/background`: keeps the registry, but drops `take_notices` / the notice inbox from
-  `LocalJobs`; settlement calls `writ.core.Inbox.deliver(.NextStep, notice)` directly (source
-  `"job"`) and asks the wake seam for an idle wake. The `awaited`, `killedByModel` and
-  “a `job_output` read withdraws the pending notice” rules stay in `background` (they are
-  policy about one job's read cursor), it just finds its pending notice by id through
-  `Inbox.state()` / `Inbox.remove(id)` instead of keeping a second queue in memory.
+- `plugins/background`: keeps the registry, but `Jobs.take_notices` is gone; `LocalJobs` delivers
+  each completion notice into `writ.core.Inbox` (`.NextStep`, `source: "job"`) once the slot is
+  terminal (pump, `settle`, `recover`) and stores the returned inbox id on the slot. `awaited`
+  (foreground) settlements skip the notice; a terminal `job_output` read withdraws the pending
+  notice by id and returns the held inline output if the notice had not been claimed yet. The
+  idle wake decision is the TUI poller's: it wakes only when an idle session has a job-origin
+  `next-turn` row and the budget allows it.
 - Any future producer (schedule/cron, hooks, subagent continuation) is just
   `Inbox.deliver(.NextStep, Message { role: .User, content, source: "schedule" })` and optionally
   `wake()`; no changes to the loop or the TUI.
@@ -231,22 +239,30 @@ turn loop:
   `agent/turn-stopping`: a seam called before a turn closes that may `deliver(.NextStep, …)`
   to keep it going (goal/loop plugins, future scheduled continuations).
 
-## Migration and phases
+## Phases (all implemented)
 
-All phases keep old logs readable: every new JSON field has a default (`InboxSplice` fields,
-`Message.id`, `Message.source`), and an old log folds to an empty inbox.
+| Phase | What landed |
+|---|---|
+| 0 | `EVENT_INBOX` + `InboxSplice` (`core/session.blood`), `Message.id`, `Inbox`/`NoInbox`/`DefaultInbox` + `fold_inbox` + crash `repair` (`core/inbox.blood`) |
+| 1 | `AgentLoop` claims `next-step` at each step boundary (`InputPolicy.admit` → append → `LoopEvent.UserMessage`); `AgentLoop.steer` delivers to the inbox; job notices are delivered by `LocalJobs` into the inbox and withdrawn by `job_output`; `SteerState`/`take_notices` removed |
+| 2 | Unified prompt admission: TUI submits via `InboxRequest.Prompt`/`Steer` → `Inbox.deliver`; the worker drains with `AgentLoop.run_next` (claim one `next-turn` + all `next-step`, loop while pending); `Job.Wake` replaces `Job.Ask`; replay maps `source` to `who` |
+| 3 | Conditional queue dock above the input (select/edit/steer/remove/dequeue), `UiMsg.InboxLoaded`, crash repair, rewind/resume/new-session inbox handling |
+| 4 | `InputPolicy` (`AllowAllInput` default; reject/rewrite a claimed batch) and `TurnStopping` (`NoTurnStopping` default; may steer one more step); `WRIT_MAX_WAKES` alias for the wake budget |
 
-| Phase | Scope | Files | Tests |
-|---|---|---|---|
-| 0 | `EVENT_INBOX` + `InboxSplice` + `fold_inbox` + `Message.id` + `DefaultInbox`/`NoInbox` seam | `core/session.blood`, `core/message.blood`, `core/inbox.blood` (new), `core/core_tests.blood` | fold/splice validation, claim/return, duplicate-id rejection, old-log decode, MemorySession + FileSession round-trip |
-| 1 | Route steering and job notices through `Inbox`; loop claims at step boundary; remove `SteerState` and `Jobs.take_notices`; idle wake = `NextTurn` + wake; `AgentLoop.steer` becomes a wrapper | `core/agent.blood`, `core/jobs.blood`, `plugins/background/background.blood`, `tui/main.blood`, background tests | steering survives resume; notice not duplicated; claim returned on cancel/error; no append between tool call/result |
-| 2 | Unified prompt admission: TUI `Job.Ask` carries only text; worker `AgentLoop.submit` delivers `NextTurn` + wakes, so human prompts and wakeup notices share one path and one queue (fixes “queued behind stale turns” structurally) | `core/agent.blood`, `tui/main.blood`, `tui/tui_tests.blood` | busy prompt queues as next-turn; wake latch; undo/replay mapping for `source` kinds |
-| 3 | UI dock + `/queue` panel (edit/remove/steer/dequeue), pending count chip, `take_all` back to editor, crash repair on session load | `tui/main.blood`, `tui/i18n.blood`, `tui/tui_tests.blood`, `plugins/session/session.blood` | dock render, keymap, edit/remove/steer splices, repair of dangling claims, dequeue |
-| 4 | Wake budget seam (`WRIT_MAX_WAKES`), `InputPolicy` and `TurnStopping` seams with default passthrough | `core/inbox.blood`, `core/agent.blood`, `tui/main.blood`, `plugins/background/background.blood` | budget reset on human claim; reject returns batch; turn-stopping steers one more step |
+## As implemented (deltas from the draft)
 
-Phases 0–1 are the ones that pay for themselves immediately (durable steering, no lost
-pending work, one delivery authority); 2–3 are the user-visible win; 4 is what future
-orchestration plugins need.
+- **Rollback returns claims without `return_claim`**: `run_loop` records the baseline event seq
+  *before* the turn's claims (including the `run_next` turn-boundary claim). The failure path
+  appends a `ShadowMark` over the turn, and `fold_inbox` ignores splices hidden by a shadow —
+  so every claimed item reappears in `next-turn`/`next-step` automatically. `return_claim` and
+  `repair()` cover only a hard process crash between the claim splice and the `user/message`.
+- **Claim splices carry `removed` messages** so `repair()` can restore them without a separate
+  admitting projection.
+- **UI operations go through `InboxRequest` closures** (`Prompt`, `Steer`, `Replace`,
+  `SteerItem`, `Remove`, `DequeueAll`) so key handling stays testable without a session.
+- **Wake budget** stays a TUI poller concern with `WRIT_MAX_WAKES` (old `WRIT_JOBS_MAX_WAKES`
+  accepted); any human submission refills it, and the poller only wakes for `next-turn` rows
+  whose `source == "job"` (human prompts send their own `Job.Wake`).
 
 ## Non-goals
 

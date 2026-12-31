@@ -141,10 +141,6 @@ pub service Jobs {
     fn kill(id: str, reason: str) -> KillOutcome
     /// Commit events for `owner` since the previous poll (its own plus unowned ones).
     fn poll(owner: str) -> Vec<JobEvent>
-    /// Take (consume) the pending model-facing completion notices of `owner` ("" = every owner).
-    /// The loop drains these at step boundaries; the TUI uses them to open an idle wakeup turn.
-    /// A notice is built once at settlement; `read` on the terminal job consumes it too.
-    fn take_notices(owner: str) -> Vec<str>
     /// Adopt durable `JobMetadataStore` records of `owner` that this process has not seen yet:
     /// terminal records become history rows, live pids keep running (the pump pulls their log),
     /// dead orphans settle from their exit sidecar. Also prunes the store. Returns the count.
@@ -196,7 +192,6 @@ pub layer NoJobs: Jobs {
         KillOutcome.Unknown
     }
     fn poll(owner: str) -> Vec<JobEvent> { let _ = owner; [] }
-    fn take_notices(owner: str) -> Vec<str> { let _ = owner; [] }
     fn recover(owner: str) -> u64 { let _ = owner; 0u64 }
 }
 

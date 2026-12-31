@@ -38,6 +38,9 @@ pub struct ToolResult {
 
 @derive(std.Json)
 pub struct Message {
+    /// Stable identity for inbox messages (empty for ordinary messages written before inbox
+    /// admission existed). Preserved when an inbox item is claimed and appended to the log.
+    @std.Json(omit_empty: true) pub id: str = "",
     pub role: Role,
     pub content: str = "",
     pub tool_calls: Vec<ToolCall> = [],

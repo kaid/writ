@@ -61,7 +61,7 @@ test "subagent run_in_background queues a task whose result is the report" {
         writ.core.MemorySession,
         writ.core.NoJobMetadata,
         TestSessionControl,
-        writ.background.LocalJobs(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-sa-jobs" }),
+        writ.core.DefaultInbox, writ.background.LocalJobs(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-sa-jobs" }),
         writ.background.QueueJobRunner(),
         SubagentTools(SubagentConfig {}),
         writ.background.BackgroundTools(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-sa-jobs" }),

@@ -11,6 +11,9 @@ pub const EVENT_SHADOW: str = "shadow";
 /// Log-only job lifecycle record (`job/registered` | `job/settled`). Ignored by `project_log`;
 /// the model-facing completion notice is a separate `EVENT_MESSAGE` the loop injects.
 pub const EVENT_JOB: str = "job";
+/// Log-only pending-input mutation (`next-step` / `next-turn` inbox splices). Ignored by
+/// `project_log`; folded by `writ.core.fold_inbox`.
+pub const EVENT_INBOX: str = "inbox";
 
 /// A compaction checkpoint appended to the log. The projection replaces everything hidden by
 /// the range with `summary` (plus an optional verbatim goal anchor) and keeps events from
@@ -45,6 +48,23 @@ pub struct ShadowMark {
     pub reason: str = "",
 }
 
+/// A normalized mutation of the two pending-input lists (`next-step`, `next-turn`).
+/// Coordinates are index-based so the fold is deterministic from the log alone. `outcome` is
+/// empty for an insert/edit/claim, `"canceled"` for remove/clear, `"returned"` for a claim the
+/// turn never opened. `removed` carries the removed messages so a claim can be repaired after
+/// a crash; it is only populated on claim splices.
+@derive(std.Json)
+pub struct InboxSplice {
+    /// `next-step` or `next-turn`.
+    pub target: str = "next-step",
+    pub start: u64 = 0u64,
+    @std.Json(rename: "removedCount") pub removed_count: u64 = 0u64,
+    @std.Json(omit_empty: true) pub removed: Vec<Message> = [],
+    @std.Json(omit_empty: true) pub inserted: Vec<Message> = [],
+    @std.Json(omit_empty: true) pub outcome: str = "",
+    @std.Json(omit_empty: true) pub turn: Option<u64> = .None,
+}
+
 /// One append-only JSONL log record: every event is tagged with `v=2` and `kind`.
 @derive(std.Json)
 pub struct SessionEvent {
@@ -55,6 +75,7 @@ pub struct SessionEvent {
     @std.Json(omit_empty: true) pub compaction: Option<CompactionCheckpoint> = .None,
     @std.Json(omit_empty: true) pub shadow: Option<ShadowMark> = .None,
     @std.Json(omit_empty: true) pub job: Option<JobEventRecord> = .None,
+    @std.Json(omit_empty: true) pub inbox: Option<InboxSplice> = .None,
 }
 
 /// Durable job lifecycle payload carried by an `EVENT_JOB` record. Every field has a JSON
@@ -106,6 +127,10 @@ pub fn job_event(seq: u64, record: JobEventRecord) -> SessionEvent {
     SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_JOB, job: Option.Some(record.clone()) }
 }
 
+pub fn inbox_event(seq: u64, splice: InboxSplice) -> SessionEvent {
+    SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_INBOX, inbox: Option.Some(splice.clone()) }
+}
+
 /// All job lifecycle records in log order (audit, resume, `/jobs`; never part of the projection).
 pub fn job_records(events: Vec<SessionEvent>) -> Vec<JobEventRecord> {
     let out: Vec<JobEventRecord> = []
@@ -145,6 +170,7 @@ pub fn event_with_seq(ev: SessionEvent, seq: u64) -> SessionEvent {
         compaction: ev.compaction.clone(),
         shadow: ev.shadow.clone(),
         job: ev.job.clone(),
+        inbox: ev.inbox.clone(),
     }
 }
 

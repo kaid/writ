@@ -96,8 +96,14 @@ struct JobSlot {
     pub kill_sent: bool = false,
     /// Model-facing completion notice built once at settlement (inline output when it fits).
     pub notice: Option<str> = .None,
-    /// True once the notice was taken by the loop/TUI or consumed by a terminal `read`.
+    /// True once the notice was delivered to the inbox or consumed by a terminal `read`.
     pub notice_taken: bool = false,
+    /// Inbox id of the pending notice delivered to `writ.core.Inbox`, so a job_output read can
+    /// withdraw it. Empty when no notice is pending.
+    pub notice_id: str = "",
+    /// Inline output/result carried by a delivered notice. Kept until a terminal read either
+    /// withdraws the pending notice (returning this text) or observes it was claimed (spent).
+    pub held: Option<str> = .None,
 }
 
 struct RegState {
@@ -165,6 +171,8 @@ priv fn slot_with(s: JobSlot, info: writ.core.JobInfo, chunks: Vec<writ.core.Job
         kill_sent: s.kill_sent,
         notice: s.notice.clone(),
         notice_taken: s.notice_taken,
+        notice_id: s.notice_id.clone(),
+        held: s.held.clone(),
     }
 }
 
@@ -274,6 +282,8 @@ priv fn settle_slot(s: JobSlot, outcome: writ.core.JobOutcome, finished: u64) ->
         result_delivered: false,
         cancel: s.cancel,
         kill_reason: s.kill_reason.clone(),
+        notice_id: s.notice_id.clone(),
+        held: s.held.clone(),
     }
 }
 
@@ -335,6 +345,8 @@ priv fn finish_notice(s: JobSlot, now: u64) -> JobSlot {
             kill_sent: s.kill_sent,
             notice: Option.Some(body),
             notice_taken: false,
+            notice_id: s.notice_id.clone(),
+            held: Option.Some(unread),
         }
     }
     let body: str = "${head}. Output exceeds the inline limit; collect it with job_output (job_id ${s.info.id})."
@@ -353,7 +365,76 @@ priv fn finish_notice(s: JobSlot, now: u64) -> JobSlot {
         kill_sent: s.kill_sent,
         notice: Option.Some(body),
         notice_taken: false,
+        notice_id: s.notice_id.clone(),
+        held: s.held.clone(),
     }
+}
+
+/// Deliver a terminal job's completion notice into the owner's inbox once (`source: "job"`,
+/// next-step lane). The read was already spent for an inline notice; an oversized notice only
+/// points at `job_output` and leaves the read intact. Returns the slot with its notice state.
+priv fn deliver_notice(s: JobSlot, now: u64) -> JobSlot needs { writ.core.Inbox } {
+    if !is_terminal(s.info.status) { return s.clone() }
+    if s.notice_taken || s.notice_id.len() > 0u64 { return s.clone() }
+    let built: JobSlot = finish_notice(s, now)
+    match built.notice {
+        .Some(text) => {
+            let id: str = writ.core.Inbox.deliver(.NextStep, writ.core.Message {
+                role: .User,
+                content: text.clone(),
+                source: "job",
+            })
+            JobSlot {
+                info: built.info.clone(),
+                pid: built.pid,
+                chunks: built.chunks.clone(),
+                next_at: built.next_at,
+                earliest: built.earliest,
+                cursor: built.cursor,
+                result: built.result.clone(),
+                result_delivered: built.result_delivered,
+                cancel: built.cancel,
+                kill_reason: built.kill_reason.clone(),
+                cancel_at: built.cancel_at,
+                kill_sent: built.kill_sent,
+                notice: Option.None,
+                notice_taken: true,
+                notice_id: id,
+                held: built.held.clone(),
+            }
+        },
+        .None => {
+            let mut_ok: JobSlot = built.clone()
+            let _ = mut_ok
+            JobSlot {
+                info: built.info.clone(),
+                pid: built.pid,
+                chunks: built.chunks.clone(),
+                next_at: built.next_at,
+                earliest: built.earliest,
+                cursor: built.cursor,
+                result: built.result.clone(),
+                result_delivered: built.result_delivered,
+                cancel: built.cancel,
+                kill_reason: built.kill_reason.clone(),
+                cancel_at: built.cancel_at,
+                kill_sent: built.kill_sent,
+                notice: Option.None,
+                notice_taken: true,
+                notice_id: "",
+                held: built.held.clone(),
+            }
+        },
+    }
+}
+
+/// Whether an inbox item with this id is still pending.
+priv fn inbox_pending(id: str) -> bool needs { writ.core.Inbox } {
+    if id.len() == 0u64 { return false }
+    let st: writ.core.InboxState = writ.core.Inbox.state()
+    for p in st.next_step { if p.id == id { return true } }
+    for p in st.next_turn { if p.id == id { return true } }
+    false
 }
 
 /// Settlement source recorded in the session log: a kill request wins over producer completion.
@@ -536,6 +617,8 @@ priv fn cancel_step(s: JobSlot, now: u64) -> JobSlot needs { std.sys.Process } {
             kill_reason: s.kill_reason.clone(),
             cancel_at: now,
             kill_sent: false,
+            notice_id: s.notice_id.clone(),
+            held: s.held.clone(),
         }
     }
     if !s.kill_sent && now > s.cancel_at + 2_000_000_000u64 {
@@ -553,6 +636,8 @@ priv fn cancel_step(s: JobSlot, now: u64) -> JobSlot needs { std.sys.Process } {
             kill_reason: s.kill_reason.clone(),
             cancel_at: s.cancel_at,
             kill_sent: true,
+            notice_id: s.notice_id.clone(),
+            held: s.held.clone(),
         }
     }
     s.clone()
@@ -560,7 +645,7 @@ priv fn cancel_step(s: JobSlot, now: u64) -> JobSlot needs { std.sys.Process } {
 
 /// One pump pass: pull producer log files and settle detached process jobs whose process is gone.
 /// Attached jobs belong to their producer's wait loop until it settles or detaches them.
-priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.SessionStore, writ.core.JobMetadataStore } {
+priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.SessionStore, writ.core.JobMetadataStore, writ.core.Inbox } {
     let out: Vec<JobSlot> = []
     let events: Vec<writ.core.JobEvent> = st.events.clone()
     for s in st.slots {
@@ -587,7 +672,10 @@ priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.s
             out.push(next)
         }
     }
-    RegState { slots: out, events }
+    let noted: Vec<JobSlot> = []
+    let now: u64 = now_ms()
+    for s in out { noted.push(deliver_notice(s, now)) }
+    RegState { slots: noted, events }
 }
 
 priv fn release_state(move s: std.sync.Shared<std.sync.Mutex<RegState>>) {
@@ -603,7 +691,7 @@ priv fn current_owner() -> str needs { writ.core.SessionControl } {
 // LocalJobs: the in-memory registry layer
 // ---------------------------------------------------------------------------------------------
 
-pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.JobMetadataStore, writ.core.SessionStore, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.JobMetadataStore, writ.core.SessionStore, writ.core.Inbox, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let state: std.sync.Shared<std.sync.Mutex<RegState>> = std.sync.Shared.new_mutex<RegState>(RegState {})
     defer release_state(move state);
 
@@ -695,6 +783,8 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                         kill_sent: s.kill_sent,
                         notice: s.notice.clone(),
                         notice_taken: s.notice_taken,
+                        notice_id: s.notice_id.clone(),
+                        held: s.held.clone(),
                     }
                     let log_path: str = if updated.info.spill_path.len() > 0u64 {
                         updated.info.spill_path.clone()
@@ -844,7 +934,10 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                         kill_sent: s.kill_sent,
                         notice: Option.None,
                         notice_taken: foreground,
+                        notice_id: s.notice_id.clone(),
+                        held: s.held.clone(),
                     }
+                    let fresh: JobSlot = deliver_notice(fresh, finished)
                     out.push(fresh)
                 } else if s.info.id == id {
                     // Already terminal: keep the slot (and its notice state) untouched; no new
@@ -982,33 +1075,53 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             let result: writ.core.JobRead = writ.core.JobRead {}
             for s in existing {
                 if s.info.id == id {
-                    let (chunks, lossy) = collect_chunks(s, s.cursor)
-                    let next_at: u64 = s.next_at
-                    let deliver: bool = is_terminal(s.info.status) && !s.result_delivered
-                    let res: Option<str> = if deliver { s.result.clone() } else { Option.None }
+                    let mut_slot: JobSlot = s.clone()
+                    let chunks: Vec<writ.core.JobChunk> = []
+                    let lossy: bool = false
+                    let mut_res: Option<str> = Option.None
+                    // A pending completion notice in the inbox is withdrawn by this read: if the
+                    // notice carried inline output (the cursor was already spent), the held text
+                    // is handed to this read instead; if the notice was already claimed by the
+                    // model, the read stays spent (nothing left). An oversized notice left the
+                    // cursor intact, so the normal read below still returns the output.
+                    let pending_notice: bool = s.notice_id.len() > 0u64 && inbox_pending(s.notice_id)
+                    if s.notice_id.len() > 0u64 {
+                        if pending_notice {
+                            let _ = writ.core.Inbox.remove(s.notice_id)
+                        }
+                        mut_slot.notice_id = ""
+                    }
+                    match s.held {
+                        .Some(text) => {
+                            if pending_notice {
+                                if text.len() > 0u64 {
+                                    chunks.push(writ.core.JobChunk { at: 0u64, text: text.clone(), channel: "stdout", gap_before: false })
+                                }
+                                mut_res = s.result.clone()
+                            }
+                            mut_slot.held = Option.None
+                            mut_slot.cursor = s.next_at
+                            mut_slot.result_delivered = true
+                        },
+                        .None => {
+                            let (pulled, was_lossy) = collect_chunks(s, s.cursor)
+                            for c in pulled { chunks.push(c.clone()) }
+                            lossy = was_lossy
+                            let deliver_res: bool = is_terminal(s.info.status) && !s.result_delivered
+                            if deliver_res { mut_res = s.result.clone() }
+                            mut_slot.cursor = s.next_at
+                            mut_slot.result_delivered = s.result_delivered || deliver_res
+                        },
+                    }
+                    if is_terminal(s.info.status) { mut_slot.notice_taken = true }
                     result = writ.core.JobRead {
                         chunks,
-                        next: next_at,
+                        next: mut_slot.cursor,
                         lossy,
-                        result: res.clone(),
+                        result: mut_res.clone(),
                         job: Option.Some(s.info.clone()),
                     }
-                    out.push(JobSlot {
-                        info: s.info.clone(),
-                        pid: s.pid,
-                        chunks: s.chunks.clone(),
-                        next_at: s.next_at,
-                        earliest: s.earliest,
-                        cursor: next_at,
-                        result: s.result.clone(),
-                        result_delivered: s.result_delivered || deliver,
-                        cancel: s.cancel,
-                        kill_reason: s.kill_reason.clone(),
-                        cancel_at: s.cancel_at,
-                        kill_sent: s.kill_sent,
-                        notice: s.notice.clone(),
-                        notice_taken: s.notice_taken || is_terminal(s.info.status),
-                    })
+                    out.push(mut_slot)
                 } else {
                     out.push(s.clone())
                 }
@@ -1082,6 +1195,8 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                             result_delivered: s.result_delivered,
                             cancel: true,
                             kill_reason: reason.clone(),
+                            notice_id: s.notice_id.clone(),
+                            held: s.held.clone(),
                         })
                     } else {
                         outcome = .Requested
@@ -1118,48 +1233,6 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             }
             st.events = rest
             out
-        })
-    }
-
-    fn take_notices(owner: str) -> Vec<str> {
-        if !config.enabled { return [] }
-        std.sync.Shared.with_mutex(state, { mut st =>
-            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
-            st.events = pumped.events.clone()
-            let existing: Vec<JobSlot> = pumped.slots.clone()
-            let out: Vec<JobSlot> = []
-            let notices: Vec<str> = []
-            let now: u64 = now_ms()
-            for s in existing {
-                let eligible: bool = is_terminal(s.info.status) && !s.notice_taken && (owner.len() == 0u64 || s.info.owner == owner || s.info.owner.len() == 0u64)
-                if !eligible {
-                    out.push(s.clone())
-                } else {
-                    let with_notice: JobSlot = finish_notice(s, now)
-                    match with_notice.notice {
-                        .Some(text) => notices.push(text.clone()),
-                        .None => (),
-                    }
-                    out.push(JobSlot {
-                        info: with_notice.info.clone(),
-                        pid: with_notice.pid,
-                        chunks: with_notice.chunks.clone(),
-                        next_at: with_notice.next_at,
-                        earliest: with_notice.earliest,
-                        cursor: with_notice.cursor,
-                        result: with_notice.result.clone(),
-                        result_delivered: with_notice.result_delivered,
-                        cancel: with_notice.cancel,
-                        kill_reason: with_notice.kill_reason.clone(),
-                        cancel_at: with_notice.cancel_at,
-                        kill_sent: with_notice.kill_sent,
-                        notice: Option.None,
-                        notice_taken: true,
-                    })
-                }
-            }
-            st.slots = out
-            notices
         })
     }
 
@@ -1226,7 +1299,9 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                     count += 1u64
                 }
             }
-            st.slots = out
+            let noted: Vec<JobSlot> = []
+            for s in out { noted.push(deliver_notice(s, now)) }
+            st.slots = noted
             count
         })
         let _ = writ.core.JobMetadataStore.prune(now, 7u64 * 86_400_000u64, 200u64)
