@@ -12,7 +12,7 @@ remain canonical; the FTS5 tables in `writ.store` are a rebuildable index.
 - `plugins/store/recall_store.blood` (`SqliteRecallStore`) stores external-content FTS5 indexes
   (`recall_sources`, `recall_docs`, `recall_fts`) in `WRIT_STORE_DB` / `~/.writ/writ.db`, with
   explicit schema creation and update triggers. Replace operations run in a transaction and use
-  monotonic `AUTOINCREMENT` doc ids so stale FTS rowids are never reused.
+  monotonic `AUTOINCREMENT` doc ids for stable internal FTS rowids.
 - Consumers:
   - **Code Mode (internal, model-facing)**: preloaded read-only `recall` namespace, direct core
     service calls, no provider `ToolSpec` and no stdio MCP hop.
@@ -98,9 +98,9 @@ indexing) rather than fixed token windows.
 Only `EVENT_MESSAGE` entries with non-empty text are indexed (user, assistant and tool; system
 prompts and reasoning are omitted). Queries exclude tool messages **by default**
 (`include_tools: false`); pass `include_tools: true` (or CLI `--tools`) to opt in. This filter is
-another FTS `MATCH` constraint on a trailing marker token (`zzkeep`), not a non-FTS SQL `role != ...`
-predicate—bsqlite can turn non-FTS predicates on FTS joins into full table scans. Every indexed doc
-also carries an FNV-hashed `cwd` marker token so project scoping stays on the FTS index path.
+another FTS `MATCH` constraint on a trailing marker token (`zzkeep`), so role filtering composes
+inside the FTS query alongside the content query. Every indexed doc also carries an FNV-hashed
+`cwd` marker token for composable project-scope filtering.
 `EVENT_INBOX` and job/meta records, plus `source == "job"` machine completion notices, are skipped
 so background envelopes and prompts are not double-counted or mislabeled as human prompts. Crucially, original `EVENT_MESSAGE` entries are indexed **regardless of
 later compaction/shadow markers**: recall can recover details that are no longer in the active
