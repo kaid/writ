@@ -1,0 +1,148 @@
+namespace writ.core
+
+/// Cross-session / historical-context recall query. `scope` is `all`, `project` (uses `cwd`) or `current`;
+/// `session_id` restricts to one session (preferred over `scope` when non-empty).
+@derive(std.Json, std.Show, std.Eq)
+pub struct RecallQuery {
+    pub query: str,
+    pub scope: str = "all",
+    pub session_id: str = "",
+    /// Project directory used when `scope == "project"`. Empty matches only legacy unscoped data.
+    pub cwd: str = "",
+    pub exclude_current: bool = false,
+    /// Caller-populated current session id used by `exclude_current` (avoids UI coupling in engine).
+    pub exclude_session_id: str = "",
+    pub include_tools: bool = false,
+    pub limit: u64 = 8u64,
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct RecallHit {
+    pub session_id: str = "",
+    pub path: str = "",
+    pub seq: u64 = 0u64,
+    pub role: str = "",
+    pub snippet: str = "",
+    pub score: i64 = 0i64,
+    pub updated_at_ns: u64 = 0u64,
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct RecallResult {
+    pub hits: Vec<RecallHit> = [],
+    pub indexed_sessions: u64 = 0u64,
+    pub pending_sessions: u64 = 0u64,
+    pub tokenizer: str = "fallback",
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct RecallContextRequest {
+    pub session_id: str = "",
+    pub path: str = "",
+    pub seq: u64 = 0u64,
+    pub before: u64 = 3u64,
+    pub after: u64 = 5u64,
+    pub max_chars: u64 = 12000u64,
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct RecallMessage {
+    pub seq: u64 = 0u64,
+    pub role: str = "",
+    pub text: str = "",
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct RecallContext {
+    pub session_id: str = "",
+    pub path: str = "",
+    pub messages: Vec<RecallMessage> = [],
+    pub truncated: bool = false,
+}
+
+/// Read-only recall facade used by Code Mode, TUI search and debug CLIs.
+pub service Recall {
+    fn search(query: RecallQuery) -> RecallResult
+    fn context(req: RecallContextRequest) -> RecallContext
+    /// Incrementally indexes changed JSONL logs. Returns number of sources rebuilt.
+    fn sync(max_sessions: u64) -> u64
+}
+
+pub layer NoRecall: Recall {
+    fn search(query: RecallQuery) -> RecallResult {
+        let _ = query
+        RecallResult {}
+    }
+    fn context(req: RecallContextRequest) -> RecallContext {
+        let _ = req
+        RecallContext {}
+    }
+    fn sync(max_sessions: u64) -> u64 { let _ = max_sessions; 0u64 }
+}
+
+/// One source checkpoint for incremental indexing. `version` covers tokenizer/schema changes.
+@derive(std.Eq)
+pub struct RecallSource {
+    pub path: str = "",
+    pub session_id: str = "",
+    pub mtime_ns: u64 = 0u64,
+    pub size_bytes: u64 = 0u64,
+    pub last_seq: u64 = 0u64,
+    pub version: u64 = 1u64,
+}
+
+/// One canonical EVENT_MESSAGE document to index.
+@derive(std.Eq)
+pub struct RecallDoc {
+    pub seq: u64 = 0u64,
+    pub role: str = "",
+    pub text: str = "",
+    pub exact_tokens: str = "",
+    pub broad_tokens: str = "",
+}
+
+@derive(std.Eq)
+pub struct RecallCandidate {
+    pub path: str = "",
+    pub session_id: str = "",
+    pub seq: u64 = 0u64,
+    pub role: str = "",
+    pub text: str = "",
+    pub bm25: f64 = 0.0,
+    pub updated_at_ns: u64 = 0u64,
+}
+
+/// Storage-only seam implemented by `writ.store`; SQL/FTS5 never leaks into tokenizers.
+pub service RecallStore {
+    fn source(path: str) -> Option<RecallSource>
+    fn sources() -> Vec<RecallSource>
+    fn replace_source(source: RecallSource, docs: Vec<RecallDoc>) -> bool
+    fn remove_source(path: str) -> bool
+    fn search_fts(match_query: str, limit: u64, session_id: str, extra_tags: Vec<str>) -> Vec<RecallCandidate>
+    fn context_range(path: str, min_seq: u64, max_seq: u64, limit: u64) -> Vec<RecallMessage>
+}
+
+pub layer NoRecallStore: RecallStore {
+    fn source(path: str) -> Option<RecallSource> { let _ = path; Option.None }
+    fn sources() -> Vec<RecallSource> { [] }
+    fn replace_source(source: RecallSource, docs: Vec<RecallDoc>) -> bool {
+        let _ = source
+        let _ = docs
+        false
+    }
+    fn remove_source(path: str) -> bool { let _ = path; false }
+    fn search_fts(match_query: str, limit: u64, session_id: str, extra_tags: Vec<str>) -> Vec<RecallCandidate> {
+        let _ = match_query
+        let _ = limit
+        let _ = session_id
+        let _ = extra_tags
+        []
+    }
+    fn context_range(path: str, min_seq: u64, max_seq: u64, limit: u64) -> Vec<RecallMessage> {
+        let _ = path
+        let _ = min_seq
+        let _ = max_seq
+        let _ = limit
+        []
+    }
+}

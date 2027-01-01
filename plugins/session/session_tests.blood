@@ -161,6 +161,22 @@ test "resolve_session honours --session and --resume" {
     }
 }
 
+test "bare resume requests picker while resume id resolves directly" {
+    assert wants_resume_picker(["writ", "-r"])
+    assert wants_resume_picker(["writ", "--resume"])
+    assert wants_resume_picker(["writ", "-r", "--profile", "p.json"])
+    assert !wants_resume_picker(["writ", "-r", "sess-1"])
+    assert !wants_resume_picker(["writ", "--resume", "sess-1"])
+    assert !wants_resume_picker(["writ", "--", "-r"])
+    provide { std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/t")
+        let fresh = fresh_session_config()
+        assert fresh.id.starts_with("sess-")
+        assert fresh.dir == "/home/t/.writ/sessions"
+        assert fresh.path == std.path.join(fresh.dir, "${fresh.id}.jsonl")
+    }
+}
+
 test "session control lists, resumes and creates sessions" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
         std.sys.Env.Test.set("HOME", "/home/t")
@@ -173,6 +189,7 @@ test "session control lists, resumes and creates sessions" {
             let initial = writ.core.SessionControl.list()
             assert initial.len() == 1u64
             assert initial[0].id == "a"
+            assert initial[0].preview == "a1"
             assert initial[0].messages == 2u64
             assert initial[0].current
 
@@ -566,6 +583,31 @@ test "concurrent forked append and append_event never duplicate or reorder seqs"
             for i in 0..events.len() {
                 assert lines[i].contains("\"seq\":${events[i].seq},")
             }
+        }
+    }
+}
+
+test "FileSession persists cwd metadata and keeps saved project cwd across resume" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-session-cwd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = std.r#test.TempDir.path(tmp)
+        let db_path: str = std.path.join(root, "meta.db")
+        let path: str = std.path.join(root, "sess-cwd.jsonl")
+        provide { writ.store.SqliteMetadataStore(db_path) } {
+            provide { FileSession(SessionConfig { path: path.clone(), id: "sess-cwd", dir: root.clone(), cwd: "/proj/alpha" }) } {
+                writ.core.SessionStore.append(writ.core.Message { role: .User, content: "hello" })
+            }
+            // Reopen from a different invocation cwd: saved metadata cwd wins.
+            provide { FileSession(SessionConfig { path: path.clone(), id: "sess-cwd", dir: root.clone(), cwd: "/proj/other" }) } {
+                assert writ.core.SessionControl.current_id() == "sess-cwd"
+            }
+            let rows = writ.core.SessionMetadata.list()
+            let found_flag = false
+            for row in rows {
+                if row.path == path { found_flag = row.cwd == "/proj/alpha" }
+            }
+            assert found_flag
         }
     }
 }

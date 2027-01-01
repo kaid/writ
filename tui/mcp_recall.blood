@@ -1,0 +1,128 @@
+namespace writ.tui
+
+// Optional stdio MCP facade over the same read-only Recall service used by Code Mode.
+// Internal Code Mode calls the service directly; this adapter is for external MCP clients.
+
+@derive(std.Json)
+struct McpRecallText {
+    @std.Json(rename: "type") kind: str = "text",
+    text: str = "",
+}
+
+@derive(std.Json)
+struct McpRecallToolResult {
+    content: Vec<McpRecallText> = [],
+}
+
+const RECALL_MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"search_sessions","description":"Read-only cross-session full-text search over Writ session logs, including compacted-away original messages. Returns session_id, path, event seq, snippet and score. Follow with read_session_context for surrounding turns.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string","enum":["all","current"]},"session_id":{"type":"string"},"exclude_current":{"type":"boolean"},"include_tools":{"type":"boolean"},"limit":{"type":"integer"}},"required":["query"]}},{"name":"read_session_context","description":"Read surrounding historical messages around an event seq returned by search_sessions.","inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"path":{"type":"string"},"seq":{"type":"integer"},"before":{"type":"integer"},"after":{"type":"integer"},"max_chars":{"type":"integer"}},"required":["seq"]}}]}"#
+
+priv fn mcp_node_str(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(child) {
+        if child.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn mcp_params_raw(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(child) { return std.text.from_utf8_lossy(child.raw_bytes()) }
+    "{}"
+}
+
+priv fn mcp_rpc_result(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
+}
+
+priv fn mcp_rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let msg: str = std.json.encode<str>(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${msg}}}"
+}
+
+priv fn mcp_text_result(payload_json: str) -> str {
+    std.json.encode<McpRecallToolResult>(McpRecallToolResult {
+        content: [McpRecallText { text: payload_json.clone() }],
+    })
+}
+
+pub fn handle_recall_mcp_line(line: str) -> Option<str> needs { writ.core.Recall } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return Option.Some(mcp_rpc_error("0", -32700, "parse error")),
+    }
+    let root: std.json.DocNode = doc.root()
+    let method: str = mcp_node_str(root, "method")
+    let id_opt = root.get("id")
+    if id_opt is .None {
+        // MCP notifications have no response.
+        return Option.None
+    }
+    let id_raw: str = match id_opt { .Some(n) => std.text.from_utf8_lossy(n.raw_bytes()), .None => "0" }
+    if method == "initialize" {
+        return Option.Some(mcp_rpc_result(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"writ-recall\",\"version\":\"0.1.0\"}}"))
+    }
+    if method == "ping" { return Option.Some(mcp_rpc_result(id_raw, "{}")) }
+    if method == "tools/list" { return Option.Some(mcp_rpc_result(id_raw, RECALL_MCP_TOOLS_JSON)) }
+    if method == "tools/call" {
+        let params = root.get("params")
+        let .Some(pnode) = params else { return Option.Some(mcp_rpc_error(id_raw, -32602, "missing params")) }
+        let name: str = mcp_node_str(pnode, "name")
+        let args_raw: str = mcp_params_raw(pnode, "arguments")
+        if name == "search_sessions" {
+            let q: writ.core.RecallQuery = try {
+                std.json.decode<writ.core.RecallQuery>(args_raw)?
+            } catch {
+                std.json.Bad { .. } => return Option.Some(mcp_rpc_result(id_raw, mcp_text_result("{\"error\":\"invalid arguments for search_sessions\"}"))),
+            }
+            let result: writ.core.RecallResult = writ.core.Recall.search(q)
+            return Option.Some(mcp_rpc_result(id_raw, mcp_text_result(std.json.encode<writ.core.RecallResult>(result))))
+        }
+        if name == "read_session_context" {
+            let req: writ.core.RecallContextRequest = try {
+                std.json.decode<writ.core.RecallContextRequest>(args_raw)?
+            } catch {
+                std.json.Bad { .. } => return Option.Some(mcp_rpc_result(id_raw, mcp_text_result("{\"error\":\"invalid arguments for read_session_context\"}"))),
+            }
+            let result: writ.core.RecallContext = writ.core.Recall.context(req)
+            return Option.Some(mcp_rpc_result(id_raw, mcp_text_result(std.json.encode<writ.core.RecallContext>(result))))
+        }
+        return Option.Some(mcp_rpc_error(id_raw, -32602, "unknown tool"))
+    }
+    Option.Some(mcp_rpc_error(id_raw, -32601, "method not found"))
+}
+
+fn write_mcp_line(line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        let text: str = "${line}\n"
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn serve_recall_mcp() -> u8 needs { writ.core.Recall, std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let going = true
+    while going {
+        let next: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+            std.io.TooLong { .. } => Option.None,
+        }
+        match next {
+            .None => going = false,
+            .Some(text) => {
+                let trimmed: str = text.trim().clone()
+                if trimmed.len() > 0u64 {
+                    match handle_recall_mcp_line(trimmed) {
+                        .None => (),
+                        .Some(response) => { if !write_mcp_line(response) { going = false } },
+                    }
+                }
+            },
+        }
+    }
+    0u8
+}

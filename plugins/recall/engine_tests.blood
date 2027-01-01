@@ -1,0 +1,160 @@
+namespace writ.recall
+
+fn make_session_jsonl(path: str, contents: Vec<str>, roles: Vec<str>, add_shadow: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: str = "{\"v\":2,\"seq\":0,\"kind\":\"meta\"}\n"
+    let seq = 1u64
+    for i in 0..contents.len() {
+        let r: str = roles[i].clone()
+        let encoded: str = std.json.encode<str>(contents[i].clone())
+        out.push("{\"v\":2,\"seq\":${seq},\"kind\":\"message\",\"message\":{\"role\":\"${r}\",\"content\":${encoded},\"tool_calls\":[],\"tool_call_id\":\"\",\"name\":\"\"}}\n")
+        seq += 1u64
+    }
+    if add_shadow {
+        let ev: writ.core.SessionEvent = writ.core.shadow_event(seq, writ.core.ShadowMark { from_seq: 1u64, through_seq: 1u64, reason: "compaction-test" })
+        let line: str = "${std.json.encode<writ.core.SessionEvent>(ev)}\n"; out.push(line)
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(out))?
+}
+
+fn run_recall_engine_cases(model_file: str, dir: str, db_path: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let cfg = RecallConfig { session_dir: dir.clone(), model_path: model_file.clone(), sync_batch: 16u64 }
+    let rt = prepare_recall_runtime(cfg)
+    provide { writ.store.SqliteRecallStore(db_path.clone()), writ.store.SqliteMetadataStore(db_path.clone()) } {
+        provide { LocalRecall(move rt, 16u64) } {
+            let q1: str = if model_file.len() > 0u64 { "南京市长江大桥" } else { "隐藏的历史暗号" }
+            let first = writ.core.Recall.search(writ.core.RecallQuery { query: q1, limit: 5u64 })
+            assert first.hits.len() >= 1u64
+            assert first.hits[0].session_id == "sess-old"
+            assert first.hits[0].seq == 1u64
+            if model_file.len() == 0u64 { assert first.hits[0].snippet.contains("暗号") }
+            if model_file.len() > 0u64 {
+                assert first.tokenizer == "mcut"
+                let bridge = writ.core.Recall.search(writ.core.RecallQuery { query: "南京市长江大桥", limit: 5u64 })
+                assert bridge.hits.len() >= 1u64
+            }
+            let q2: str = if model_file.len() > 0u64 { "Postgres" } else { "Postgres 慢查询" }
+            let second = writ.core.Recall.search(writ.core.RecallQuery { query: q2, limit: 5u64 })
+            assert second.hits.len() >= 1u64
+            let target = first.hits[0].clone()
+            let ctx = writ.core.Recall.context(writ.core.RecallContextRequest {
+                session_id: target.session_id.clone(), path: target.path.clone(), seq: target.seq, before: 1u64, after: 2u64, max_chars: 6000u64,
+            })
+            assert ctx.messages.len() >= 2u64
+            // Incremental append is picked up on a subsequent search without manual rebuild.
+            let p: str = target.path
+            let extra = "{\"v\":2,\"seq\":99,\"kind\":\"message\",\"message\":{\"role\":\"User\",\"content\":\"增量火箭燃料关键词\",\"tool_calls\":[],\"tool_call_id\":\"\",\"name\":\"\"}}\n"
+            let existing = std.sys.Fs.read_text(p)?
+            std.sys.Fs.write(p, std.bytes.of_str("${existing}${extra}"))?
+            let updated = writ.core.Recall.search(writ.core.RecallQuery { query: "火箭燃料", limit: 5u64 })
+            assert updated.hits.len() >= 1u64
+            assert updated.hits[0].seq == 99u64
+        }
+    }
+}
+
+test "local recall indexes raw messages including shadowed context and updates incrementally" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-recall-engine")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = std.r#test.TempDir.path(tmp)
+        let dir: str = std.path.join(root, "sessions")
+        std.sys.Fs.make_dir_all(dir)?
+        make_session_jsonl(
+            std.path.join(dir, "sess-old.jsonl"),
+            ["数据库内部隐藏的历史暗号与决策背景", "当时决定采用分阶段迁移方案", "后续普通讨论"],
+            ["User", "Assistant", "User"],
+            true,
+        )?
+        make_session_jsonl(
+            std.path.join(dir, "sess-other.jsonl"),
+            ["南京市长江大桥的通车背景", "Postgres 慢查询最终加了复合索引"],
+            ["User", "Assistant"],
+            false,
+        )?
+        run_recall_engine_cases("", dir, std.path.join(root, "recall.db"))?
+    }
+}
+
+test "local recall with mcut model uses compatible segmentation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-recall-mcut")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = std.r#test.TempDir.path(tmp)
+        let dir: str = std.path.join(root, "sessions")
+        std.sys.Fs.make_dir_all(dir)?
+        let model_path: str = std.path.join(root, "model.mcut")
+        let model_bytes = std.enc.base64_decode_vec(std.bytes.of_str(test_fixture_b64()), std.enc.Base64.Standard)?
+        std.sys.Fs.write(model_path, model_bytes)?
+        make_session_jsonl(
+            std.path.join(dir, "sess-old.jsonl"),
+            ["南京市长江大桥的通车背景", "中文分词测试数据库"],
+            ["User", "Assistant"],
+            false,
+        )?
+        make_session_jsonl(
+            std.path.join(dir, "sess-other.jsonl"),
+            ["Postgres 慢查询最终加了复合索引"],
+            ["Assistant"],
+            false,
+        )?
+        run_recall_engine_cases(model_path, dir, std.path.join(root, "recall.db"))?
+    }
+}
+
+test "project scope prioritizes exact cwd and only falls back to unscoped legacy rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-recall-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = std.r#test.TempDir.path(tmp)
+        let dir: str = std.path.join(root, "sessions")
+        std.sys.Fs.make_dir_all(dir)?
+        let pa: str = std.path.join(dir, "a.jsonl")
+        let pb: str = std.path.join(dir, "b.jsonl")
+        let pu: str = std.path.join(dir, "legacy.jsonl")
+        make_session_jsonl(pa, ["麒麟信标短语 项目甲"], ["User"], false)?
+        make_session_jsonl(pb, ["麒麟信标短语 项目乙"], ["User"], false)?
+        make_session_jsonl(pu, ["麒麟信标短语 无目录旧会话"], ["User"], false)?
+        let db_path: str = std.path.join(root, "recall.db")
+        provide { writ.store.SqliteMetadataStore(db_path.clone()), writ.store.SqliteRecallStore(db_path.clone()) } {
+            writ.core.SessionMetadata.upsert(writ.core.SessionIndexEntry { id: "a", path: pa, cwd: "/work/a" })
+            writ.core.SessionMetadata.upsert(writ.core.SessionIndexEntry { id: "b", path: pb, cwd: "/work/b" })
+            let rt = prepare_recall_runtime(RecallConfig { session_dir: dir, model_path: "", sync_batch: 16u64 })
+            provide { LocalRecall(move rt, 16u64) } {
+                let ra = writ.core.Recall.search(writ.core.RecallQuery { query: "麒麟信标短语", scope: "project", cwd: "/work/a", limit: 5u64 })
+                assert ra.hits.len() >= 1u64
+                assert ra.hits[0].session_id == "a"
+                for h in ra.hits { assert h.session_id != "b" }
+                let rb = writ.core.Recall.search(writ.core.RecallQuery { query: "麒麟信标短语", scope: "project", cwd: "/work/b", limit: 5u64 })
+                assert rb.hits.len() >= 1u64
+                assert rb.hits[0].session_id == "b"
+            }
+        }
+    }
+}
+
+test "natural query unions informative concepts across nearby messages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-recall-union")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = std.r#test.TempDir.path(tmp)
+        let dir: str = std.path.join(root, "sessions")
+        std.sys.Fs.make_dir_all(dir)?
+        make_session_jsonl(std.path.join(dir, "alpha.jsonl"), ["Firecrawl MCP 接入配置讨论"], ["User"], false)?
+        make_session_jsonl(std.path.join(dir, "beta.jsonl"), ["Terminal 字体颜色问题"], ["User"], false)?
+        make_session_jsonl(std.path.join(dir, "alpha2.jsonl"), ["仓库目录说明"], ["User"], false)?
+        // Put the timeout detail in the same session file under alpha.
+        let pa: str = std.path.join(dir, "alpha.jsonl")
+        let extra: str = "{\"v\":2,\"seq\":9,\"kind\":\"message\",\"message\":{\"role\":\"Assistant\",\"content\":\"最后把 OAuth 请求超时改成 30 秒并重启服务\",\"tool_calls\":[],\"tool_call_id\":\"\",\"name\":\"\"}}\n"
+        let existing = std.sys.Fs.read_text(pa)?
+        std.sys.Fs.write(pa, std.bytes.of_str("${existing}${extra}"))?
+        let db_path: str = std.path.join(root, "r.db")
+        provide { writ.store.SqliteMetadataStore(db_path.clone()), writ.store.SqliteRecallStore(db_path.clone()) } {
+            let rt = prepare_recall_runtime(RecallConfig { session_dir: dir, model_path: "", sync_batch: 16u64 })
+            provide { LocalRecall(move rt, 16u64) } {
+                let r = writ.core.Recall.search(writ.core.RecallQuery { query: "之前 Firecrawl 超时配置怎么调整的", limit: 3u64 })
+                assert r.hits.len() >= 1u64
+                assert r.hits[0].session_id == "alpha"
+            }
+        }
+    }
+}

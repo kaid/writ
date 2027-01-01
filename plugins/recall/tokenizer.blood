@@ -1,0 +1,312 @@
+namespace writ.recall
+
+pub struct SegModel {
+    pub ready: bool = false,
+    pub model: McutModel,
+}
+
+pub struct TokenStreams {
+    pub exact: str = "",
+    pub broad: str = "",
+}
+
+pub struct QueryGroup {
+    pub strict: str = "",
+    pub forms: Vec<str> = [],
+}
+
+pub fn empty_seg_model() -> SegModel {
+    SegModel { ready: false, model: McutModel { raw: [] } }
+}
+
+fn spans_to_strings(text: str, spans: Vec<McutToken>) -> Vec<str> {
+    let out: Vec<str> = []
+    for sp in spans {
+        if sp.end > sp.start && sp.end <= text.len() {
+            let s: str = text[sp.start..sp.end].trim()
+            if s.len() > 0u64 { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+fn fallback_precise(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cps: Vec<u64> = []
+    let offs: Vec<u64> = []
+    let p = 0u64
+    for ch in text.chars() {
+        let cp: u64 = ch.to_u64()
+        cps.push(cp)
+        offs.push(p)
+        p += cp_byte_len(cp)
+    }
+    offs.push(text.len())
+    let n: u64 = cps.len()
+    let i = 0u64
+    while i < n {
+        if is_han_cp(cps[i].to_u32()) || (cps[i] >= 0x3040u64 && cps[i] <= 0x30FFu64) {
+            // Unigrams in the exact stream give exact substring phrase hits without a model.
+            out.push(text[offs[i]..offs[i + 1u64]].clone())
+            i += 1u64
+            continue
+        }
+        let b: u64 = cps[i]
+        let word: bool = (b >= 48u64 && b <= 57u64) || (b >= 65u64 && b <= 90u64) || (b >= 97u64 && b <= 122u64) || (b >= 0xC0u64 && b <= 0x24Fu64)
+        if word {
+            let s: u64 = i
+            i += 1u64
+            while i < n {
+                let c: u64 = cps[i]
+                let alnum: bool = (c >= 48u64 && c <= 57u64) || (c >= 65u64 && c <= 90u64) || (c >= 97u64 && c <= 122u64) || (c >= 0xC0u64 && c <= 0x24Fu64)
+                if alnum { i += 1u64; continue }
+                if (c == 45u64 || c == 95u64 || c == 46u64) && i + 1u64 < n {
+                    let nx: u64 = cps[i + 1u64]
+                    if (nx >= 48u64 && nx <= 57u64) || (nx >= 65u64 && nx <= 122u64) { i += 1u64; continue }
+                }
+                break
+            }
+            out.push(text[offs[s]..offs[i]].clone())
+        } else { i += 1u64 }
+    }
+    out
+}
+
+priv fn cp_byte_len(cp: u64) -> u64 {
+    if cp < 0x80u64 { 1u64 } else if cp < 0x800u64 { 2u64 } else if cp < 0x10000u64 { 3u64 } else { 4u64 }
+}
+
+pub fn precise_tokens(text: str, seg: SegModel) -> Vec<str> {
+    if seg.ready { spans_to_strings(text, mcut_cut(text, seg.model, McutMode.Precise)) }
+    else { fallback_precise(text) }
+}
+
+fn search_tokens(text: str, seg: SegModel) -> Vec<str> {
+    if seg.ready { spans_to_strings(text, mcut_cut(text, seg.model, McutMode.Search)) }
+    else {
+        let p: Vec<str> = fallback_precise(text)
+        let out: Vec<str> = p.clone()
+        // Bigrams of adjacent Han unigrams supplement fallback broad recall.
+        for i in 0u64..p.len() {
+            if i + 1u64 < p.len() {
+                let a: str = p[i].clone()
+                let b: str = p[i + 1u64].clone()
+                if a.len() <= 4u64 && b.len() <= 4u64 && !!is_ascii_ws_check(a) {
+                    // Only concatenate adjacent CJK tokens (single UTF-8 scalar).
+                    let cp0: u32 = first_cp(a)
+                    let cp1: u32 = first_cp(b)
+                    if is_han_cp(cp0) && is_han_cp(cp1) { out.push("${a}${b}") }
+                }
+            }
+        }
+        out
+    }
+}
+
+priv fn is_ascii_ws_check(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= 32u8 { return true } }
+    false
+}
+
+pub fn canonical_form(token: str) -> str {
+    let s = normalize_surface(token)
+    let base: str = if s.kind is .Han { trad_to_simp(s.text) } else { fold_diacritics(s.text) }
+    let clean: str = base.replace("\"", "").trim().clone()
+    clean
+}
+
+
+fn broad_term_ok(c: str) -> bool {
+    if c.len() == 0u64 { return false }
+    let count = 0u64
+    let only_han = true
+    for ch in c.chars() {
+        count += 1u64
+        let u: u32 = ch; if !is_han_cp(u) { only_han = false }
+    }
+    !(only_han && count <= 1u64)
+}
+
+fn push_unique_word(mut words: Vec<str>, value: str, limit: u64) {
+    let v: str = value.trim()
+    if v.len() == 0u64 || words.len() >= limit { return }
+    for old in words { if old == v { return } }
+    words.push(v.clone())
+}
+
+fn exact_stream(tokens: Vec<str>) -> str {
+    let words: Vec<str> = []
+    for t in tokens {
+        let c: str = canonical_form(t)
+        if c.len() > 0u64 { push_unique_word(mut words, c, 100000u64) }
+    }
+    std.text.join(words, " ")
+}
+
+pub fn cjk_bigrams(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cps: Vec<u64> = []
+    let offs: Vec<u64> = []
+    let pos = 0u64
+    for ch in text.chars() { let cp: u64 = ch.to_u64(); cps.push(cp); offs.push(pos); pos += cp_byte_len(cp) }
+    offs.push(text.len())
+    let n = cps.len()
+    let i = 0u64
+    while i < n {
+        if !is_han_cp(cps[i].to_u32()) { i += 1u64; continue }
+        let s = i
+        while i < n && is_han_cp(cps[i].to_u32()) { i += 1u64 }
+        if i - s == 1u64 { out.push(text[offs[s]..offs[i]].clone()) }
+        else { for k in s..(i - 1u64) { out.push(text[offs[k]..offs[k + 2u64]].clone()) } }
+    }
+    out
+}
+
+fn cjk_bigram_and(c: str) -> str {
+    let bis: Vec<str> = cjk_bigrams(c)
+    let qs: Vec<str> = []
+    for b in bis { let q = fts_quote(b); if q.len() > 0u64 { qs.push(q) } }
+    std.text.join(qs, " AND ")
+}
+
+fn broad_stream(tokens: Vec<str>, extra_search: Vec<str>, original: str) -> str {
+    let words: Vec<str> = []
+    for t in tokens {
+        let forms: Vec<str> = expand_token(t, true, 4u64)
+        for f in forms {
+            let c: str = if f == t { canonical_form(t) } else { canonical_form(f) }
+            if broad_term_ok(c) { push_unique_word(mut words, c, 200000u64) }
+        }
+    }
+    for t in extra_search {
+        let c: str = canonical_form(t)
+        if broad_term_ok(c) { push_unique_word(mut words, c, 200000u64) }
+    }
+    // Character bigrams preserve arbitrary Chinese substring recall even for OOV runs.
+    let bis = cjk_bigrams(original)
+    for b in bis { push_unique_word(mut words, b, 200000u64) }
+    std.text.join(words, " ")
+}
+
+pub fn token_streams(text: str, seg: SegModel) -> TokenStreams {
+    let p: Vec<str> = precise_tokens(text, seg)
+    let st: Vec<str> = search_tokens(text, seg)
+    TokenStreams { exact: exact_stream(p), broad: broad_stream(p, st, text) }
+}
+
+fn fts_quote(s: str) -> str {
+    let clean: str = s.replace("\"", "").trim().clone()
+    if clean.len() == 0u64 { return "" }
+    "\"${clean}\""
+}
+
+
+fn is_stop_term(t: str) -> bool {
+    let stops: Vec<str> = ["的", "了", "是", "在", "和", "跟", "把", "用", "去", "看", "做", "来", "到", "都", "要", "会", "就", "不", "没", "吗", "呢", "啊", "吧", "等", "我们", "咱们", "怎么", "什么", "一下", "之前", "现在", "这个", "那个", "里面", "还有", "进行", "一个", "之后", "能不能", "可以", "哪些", "如何", "the", "a", "an", "how", "what", "why", "is", "are", "was", "were", "to", "of", "and", "or", "in", "on", "for", "with", "that", "this", "it", "as", "be", "can", "do", "did", "you", "we"]
+    for s in stops { if t == s { return true } }
+    false
+}
+
+fn char_count_str(s: str) -> u64 {
+    let n = 0u64
+    for ch in s.chars() { let _ = ch; n += 1u64 }
+    n
+}
+
+fn term_priority(t: str) -> i64 {
+    let clen: u64 = char_count_str(t)
+    let score: i64 = if ascii_word_str(t) { (if clen >= 5u64 { 40 } else { 20 }) } else { 25 }
+    if clen >= 3u64 && !ascii_word_str(t) { score += 15 }
+    if t.contains("-") || t.contains("_") || t.contains(".") { score += 25 }
+    score
+}
+
+fn query_terms_from_precise(toks: Vec<str>) -> Vec<str> {
+    let terms: Vec<str> = []
+    for t in toks {
+        let c: str = canonical_form(t)
+        if c.len() < 2u64 || is_stop_term(c) { continue }
+        push_unique_word(mut terms, c, 24u64)
+    }
+    // Rank informative identifiers and specific multi-char terms ahead of generic short words.
+    let ordered: Vec<str> = []
+    while ordered.len() < terms.len() {
+        // Selection of best unused index without Map dependency.
+        let chosen = choose_term_index(terms, ordered)
+        if chosen < 0i64 { break }
+        ordered.push(terms[chosen.to_u64()].clone())
+    }
+    if ordered.len() == 0u64 {
+        for t in toks { let c = canonical_form(t); if c.len() > 0u64 { push_unique_word(mut terms, c, 24u64) } }
+        return terms
+    }
+    ordered
+}
+
+fn choose_term_index(terms: Vec<str>, chosen: Vec<str>) -> i64 {
+    let best_i: i64 = -1i64
+    let best_score: i64 = -1000000i64
+    for i in 0..terms.len() {
+        let t: str = terms[i].clone()
+        let used: bool = for c in chosen { if c == t { break true } } else { false }
+        if used { continue }
+        let s: i64 = term_priority(t)
+        if s > best_score { best_score = s; best_i = i.to_i64() }
+    }
+    best_i
+}
+
+fn term_match_expr(c: str) -> str {
+    let bis: Vec<str> = cjk_bigrams(c)
+    if bis.len() >= 2u64 && char_count_str(c) >= 4u64 {
+        let qs: Vec<str> = []
+        for b in bis { qs.push(fts_quote(b)) }
+        return std.text.join(qs, " ")
+    }
+    fts_quote(c)
+}
+
+fn ascii_word_str(s: str) -> bool {
+    for i in 0..s.len() { let b: u8 = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false } }
+    true
+}
+pub struct QueryPlan {
+    pub strict: str = "",
+    /// Each entry is a standalone bsqlite-compatible quoted-AND FTS query. bsqlite's FTS5
+    /// parser intentionally rejects OR/NOT/parentheses, so alternatives run separately and
+    /// merge in the engine rather than embedding unsupported OR syntax in MATCH.
+    pub broad: Vec<str> = [],
+    pub bigram: str = "",
+    pub literal: str = "",
+    pub terms: Vec<str> = [],
+}
+
+pub fn build_query_plan(query: str, seg: SegModel) -> QueryPlan {
+    let toks: Vec<str> = precise_tokens(query, seg)
+    let terms: Vec<str> = query_terms_from_precise(toks)
+    let strict_parts: Vec<str> = []
+    for t in terms { strict_parts.push(term_match_expr(t)) }
+    let broad: Vec<str> = []
+    // Each entry is one term/subphrase query (AND only inside that term). The engine unions
+    // separate term queries instead of requiring a whole natural-language question in one chunk.
+    for t in terms { broad.push(term_match_expr(t)) }
+    // English morphological variants run as extra single-term queries after base terms.
+    for t in terms {
+        if !ascii_word_str(t) { continue }
+        for form in expand_token(t, true, 4u64) {
+            let cf: str = canonical_form(form)
+            if cf.len() > 2u64 && cf != t { broad.push(term_match_expr(cf)) }
+        }
+    }
+    let bis_raw: Vec<str> = cjk_bigrams(normalize_surface(query).text)
+    let bis: Vec<str> = []
+    for b in bis_raw { push_unique_word(mut bis, b, 10u64) }
+    let qbis: Vec<str> = []
+    for b in bis { qbis.push(fts_quote(b)) }
+    let strict: str = std.text.join(strict_parts, " ")
+    QueryPlan { strict, broad, bigram: std.text.join(qbis, " "), literal: norm_literal(query), terms }
+}
+
+fn norm_literal(query: str) -> str { normalize_surface(query).text.trim().clone() }
+
+priv fn first_cp(s: str) -> u32 { for ch in s.chars() { return ch }; 0u32 }

@@ -1,0 +1,9 @@
+{
+  "k": 5,
+  "queries": [
+    {
+      "q": "之前讨论数据库索引方案是在哪个会话",
+      "expect_sessions": ["replace-with-session-id-1"]
+    }
+  ]
+}

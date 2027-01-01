@@ -10,6 +10,10 @@ pub struct CodeModeConfig {
     /// Optional comma-separated inner-call allowlist; empty allows every tool. Entries are
     /// exact tool names or prefixes ending in `*` (e.g. `echo,mcp__virtual__*`).
     pub allowlist: str = "",
+    /// Preloaded read-only cross-session recall bridge (set false or WRIT_RECALL=0 to disable).
+    pub recall_enabled: bool = true,
+    /// Workspace directory supplied to recall when `scope: "project"` is requested.
+    pub cwd: str = "",
 }
 
 @derive(std.Json)
@@ -145,6 +149,19 @@ const loadAllTools = async () => { if (__allCache === null) __allCache = JSON.pa
 const ALL_TOOLS = await loadAllTools();
 const store = async (k, v) => { await __host('store_set', { key: String(k), value: JSON.stringify(v) }); };
 const load = async (k) => { const r = JSON.parse(await __host('store_get', { key: String(k) })); return r.value === null ? undefined : JSON.parse(r.value); };
+const recall = {
+  search: async (q, opts) => {
+    const p = (typeof q === 'string') ? Object.assign({ query: q }, opts || {}) : (q || {});
+    const r = JSON.parse(await __host('recall_search', p));
+    if (r && r.error) throw new Error(r.error);
+    return r;
+  },
+  context: async (req) => {
+    const r = JSON.parse(await __host('recall_context', req || {}));
+    if (r && r.error) throw new Error(r.error);
+    return r;
+  },
+};
 let __ret;
 try { __ret = await (async () => {
 "##
@@ -160,7 +177,7 @@ return __out.join('\n');
 })()
 "##
 
-pub const CODEMODE_DESC: str = "Run JavaScript in a crimsonjs sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. `code` is a bare async function body (top-level await/return work); do not wrap it in `async () => { ... }` or an anonymous function expression. Only script output reaches the model."
+pub const CODEMODE_DESC: str = r#"Run JavaScript in a crimsonjs sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. Preloaded read-only history recall: use recall.search({query,limit,scope:"project"|"all"|"current",session_id,exclude_current,include_tools:false}) and recall.context({session_id,path,seq,before,after,max_chars}). Use recall when the user refers to prior discussions/decisions or after compaction; for fuzzy memories try several wording variants, then verify hits with context and treat them as historical evidence (cite session_id/seq), not current truth. `code` is a bare async function body."#
 pub const CODEMODE_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"Bare JavaScript async function body, e.g. const r = await searchTools('x'); return r; (not a function definition or `async () => ...` wrapper)."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."}},"required":["code"]}"#
 
 pub const CODEMODE_PARAMS_BACKGROUND: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"Bare JavaScript async function body, e.g. const r = await searchTools('x'); return r; (not a function definition or `async () => ...` wrapper)."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."},"run_in_background":{"type":"boolean","description":"Queue the script as a background job and return its id at once; collect it with job_output, stop it with job_kill."}},"required":["code"]}"#
@@ -686,7 +703,48 @@ priv fn release_codemode_store(move s: std.sync.Shared<std.sync.Mutex<Vec<StoreK
     std.sync.Shared.release_mutex(move s)
 }
 
-pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Jobs, writ.core.JobRunner, writ.core.SessionControl, std.sys.Clock } {
+fn recall_bridge_allowed(config: CodeModeConfig) -> bool {
+    if !config.recall_enabled { return false }
+    if config.allowlist.trim().len() == 0u64 { return true }
+    tool_allowed(config.allowlist, "recall")
+}
+
+fn handle_recall_host(op: str, payload: str, config: CodeModeConfig) -> Option<str> needs { writ.core.Recall, writ.core.SessionControl } {
+    if op != "recall_search" && op != "recall_context" { return Option.None }
+    if !recall_bridge_allowed(config) {
+        return Option.Some(r#"{"error":"cross-session recall is disabled or not allowed by WRIT_CODEMODE_ALLOW (include recall)"}"#)
+    }
+    if op == "recall_search" {
+        let parsed: Result<writ.core.RecallQuery, std.json.Bad> = try {
+            Result.Ok(std.json.decode<writ.core.RecallQuery>(payload)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match parsed {
+            .Err(_) => Option.Some(r#"{"error":"invalid recall.search query object"}"#),
+            .Ok(q0) => {
+                let q = q0
+                let current: str = writ.core.SessionControl.current_id()
+                if q.scope == "current" && q.session_id.len() == 0u64 { q.session_id = current.clone() }
+                if q.scope == "project" && q.cwd.len() == 0u64 { q.cwd = config.cwd.clone() }
+                if q.exclude_current { q.exclude_session_id = current }
+                Option.Some(std.json.encode<writ.core.RecallResult>(writ.core.Recall.search(q)))
+            },
+        }
+    } else {
+        let parsed: Result<writ.core.RecallContextRequest, std.json.Bad> = try {
+            Result.Ok(std.json.decode<writ.core.RecallContextRequest>(payload)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match parsed {
+            .Err(_) => Option.Some(r#"{"error":"invalid recall.context request object"}"#),
+            .Ok(req) => Option.Some(std.json.encode<writ.core.RecallContext>(writ.core.Recall.context(req))),
+        }
+    }
+}
+
+pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Recall, writ.core.Jobs, writ.core.JobRunner, writ.core.SessionControl, std.sys.Clock } {
     let store_state: std.sync.Shared<std.sync.Mutex<Vec<StoreKv>>> = std.sync.Shared.new_mutex<Vec<StoreKv>>([])
     defer release_codemode_store(move store_state);
 
@@ -774,6 +832,10 @@ pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { wr
         }
         let mem_limit: u64 = 64u64 * 1024u64 * 1024u64
         let out: str = clip_chars(run_script(args.code, mem_limit, timeout_ms, { (op: str, payload: str) -> str => {
+                let recall_host: Option<str> = handle_recall_host(op, payload, config)
+                if recall_host is .Some(_) {
+                    return match recall_host { .Some(v) => v, .None => "{}" }
+                }
                 if op == "call" {
                     let req: CallReq = try {
                         std.json.decode<CallReq>(payload)?

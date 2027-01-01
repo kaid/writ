@@ -86,7 +86,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "panel.title.efforts" { return pick(zh, "effort", "effort") }
     if key == "panel.title.info" { return pick(zh, "session info", "会话信息") }
     if key == "panel.hint.jobs" { return pick(zh, "↑↓/jk select · Enter kill (twice) · Esc close", "↑↓/jk 选择 · Enter 连按两次终止 · Esc 关闭") }
-    if key == "panel.hint.sessions" { return pick(zh, "↑↓/jk select · Enter resume · n new · Esc close", "↑↓/jk 选择 · Enter 恢复 · n 新建 · Esc 关闭") }
+    if key == "panel.hint.sessions" { return pick(zh, "↑↓ select · full-text search · Enter resume · Ctrl+N new · Esc close/cancel", "↑↓ 选择 · 全文搜索 · Enter 恢复 · Ctrl+N 新建 · Esc 关闭/取消") }
     if key == "panel.hint.models" { return pick(zh, "↑↓ select · type to filter · Enter switch model · Esc close", "↑↓ 选择 · 输入筛选 · Enter 切换模型 · Esc 关闭") }
     if key == "panel.hint.providers" { return pick(zh, "↑↓/jk select · Enter switch provider · Esc close", "↑↓/jk 选择 · Enter 切换 provider · Esc 关闭") }
     if key == "panel.hint.efforts" { return pick(zh, "↑↓/jk select · Enter set effort · Esc close", "↑↓/jk 选择 · Enter 设置 effort · Esc 关闭") }
@@ -95,6 +95,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "panel.empty" { return pick(zh, "(empty)", "（空）") }
     if key == "panel.no_matches" { return pick(zh, "no matches", "没有匹配项") }
     if key == "panel.search.models" { return pick(zh, "Search models...", "搜索模型...") }
+    if key == "panel.search.sessions" { return pick(zh, "Search id, prompt or path...", "搜索会话 id、首条提问或路径...") }
     if key == "panel.current" { return pick(zh, "  (current)", "  （当前）") }
     if key == "panel.messages" { return pick(zh, "messages", "条消息") }
     if key == "info.session" { return pick(zh, "session", "会话") }
@@ -119,13 +120,13 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "slash.effort" { return pick(zh, "/effort — set thinking effort", "/effort — 设置 thinking effort") }
     if key == "slash.approve" { return pick(zh, "/approve — cycle approval policy", "/approve — 切换审批策略") }
     if key == "slash.sessions" { return pick(zh, "/sessions — list and resume sessions", "/sessions — 列出并恢复会话") }
-    if key == "slash.resume" { return pick(zh, "/resume <id> — resume a saved session", "/resume <id> — 恢复已保存的会话") }
+    if key == "slash.resume" { return pick(zh, "/resume [id] — pick or resume a saved session", "/resume [id] — 选择或恢复已保存的会话") }
     if key == "slash.new" { return pick(zh, "/new — start a fresh session", "/new — 新建会话") }
     if key == "slash.jobs" { return pick(zh, "/jobs — background jobs panel", "/jobs — 后台任务面板") }
     if key == "slash.compact" { return pick(zh, "/compact — summarize older context", "/compact — 压缩较早的上下文") }
     if key == "slash.clear" { return pick(zh, "/clear — clear the current session", "/clear — 清空当前会话") }
     if key == "slash.quit" { return pick(zh, "/quit — exit writ", "/quit — 退出 writ") }
-    if key == "slash.help.text" { return pick(zh, "commands: /help  /info  /model  /provider  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\nkeys: Enter send, Shift+Enter newline, Tab complete, Esc clear, PgUp/PgDn or wheel scroll, Ctrl-T effort, Ctrl-E tools, Ctrl-C clear/stop.", "命令：/help  /info  /model  /provider  /effort  /approve  /sessions  /jobs  /resume <id>  /new  /compact  /clear  /quit\n快捷键：Enter 发送，Shift+Enter 换行，Tab 补全，Esc 清空，PgUp/PgDn 或滚轮滚动，Ctrl-T effort，Ctrl-E 工具，Ctrl-C 清空/停止。") }
+    if key == "slash.help.text" { return pick(zh, "commands: /help  /info  /model  /provider  /effort  /approve  /sessions  /jobs  /resume [id]  /new  /compact  /clear  /quit\nkeys: Enter send, Shift+Enter newline, Tab complete, Esc clear, PgUp/PgDn or wheel scroll, Ctrl-T effort, Ctrl-E tools, Ctrl-C clear/stop.", "命令：/help  /info  /model  /provider  /effort  /approve  /sessions  /jobs  /resume [id]  /new  /compact  /clear  /quit\n快捷键：Enter 发送，Shift+Enter 换行，Tab 补全，Esc 清空，PgUp/PgDn 或滚轮滚动，Ctrl-T effort，Ctrl-E 工具，Ctrl-C 清空/停止。") }
     if key == "slash.usage.model" { return pick(zh, "usage: /model [provider/]<id> [low|medium|high|max]", "用法：/model [provider/]<id> [low|medium|high|max]") }
     if key == "slash.usage.provider" { return pick(zh, "usage: /provider [opencode|vercel|echo]", "用法：/provider [opencode|vercel|echo]") }
     if key == "slash.usage.resume.ids" { return pick(zh, "usage: /resume <id>   (see /sessions for ids)", "用法：/resume <id>   （用 /sessions 查看 id）") }

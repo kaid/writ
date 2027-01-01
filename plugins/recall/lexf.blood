@@ -1,0 +1,451 @@
+namespace writ.recall
+
+priv fn hex_digit(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_u32() }
+    0u32
+}
+
+priv fn hex_u32(s: str, at: u64) -> u32 {
+    (hex_digit(s.byte(at)) << 28) |
+        (hex_digit(s.byte(at + 1u64)) << 24) |
+        (hex_digit(s.byte(at + 2u64)) << 20) |
+        (hex_digit(s.byte(at + 3u64)) << 16) |
+        (hex_digit(s.byte(at + 4u64)) << 12) |
+        (hex_digit(s.byte(at + 5u64)) << 8) |
+        (hex_digit(s.byte(at + 6u64)) << 4) |
+        hex_digit(s.byte(at + 7u64))
+}
+
+/// Fixed 16-hex-character sorted (source, target) table lookup.
+priv fn table_u32(table: str, cp: u32) -> u32 {
+    let n: u64 = table.len() / 16u64
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        let key: u32 = hex_u32(table, mid * 16u64)
+        if cp < key { hi = mid } else if cp > key { lo = mid + 1u64 } else { return hex_u32(table, mid * 16u64 + 8u64) }
+    }
+    0u32
+}
+
+priv fn cp_bytes(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp)
+    b.into_str_lossy()
+}
+
+priv fn push_cp(mut out: std.bytes.Bytes, cp: u32) {
+    let _ = out.push_scalar(cp)
+}
+
+priv fn lower_cp(cp: u32) -> u32 {
+    if cp < 128u32 {
+        if cp >= 65u32 && cp <= 90u32 { return cp + 32u32 }
+        return cp
+    }
+    let mapped: u32 = table_u32(LOWER_HEX, cp)
+    if mapped != 0u32 { mapped } else { cp }
+}
+
+priv fn is_mark(cp: u32) -> bool {
+    cp == 0xADu32 || (cp >= 0x300u32 && cp <= 0x36Fu32) || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+}
+
+priv fn digit_value(cp: u32) -> i64 {
+    if cp >= 48u32 && cp <= 57u32 { return (cp - 48u32).to_i64() }
+    // Common Unicode decimal blocks (Nd); enough to cover CJK/Indic/Arabic/fullwidth digits.
+    let zeros: Vec<u32> = [0x660u32, 0x6F0u32, 0x7C0u32, 0x966u32, 0x9E6u32, 0xA66u32, 0xAE6u32, 0xB66u32, 0xBE6u32, 0xC66u32, 0xCE6u32, 0xD66u32, 0xDE6u32, 0xE50u32, 0xED0u32, 0xF20u32, 0x1040u32, 0x17E0u32, 0x1810u32, 0x1946u32, 0x1B50u32, 0x1BB0u32, 0x1C40u32, 0x1C50u32, 0xA620u32, 0xA8D0u32, 0xA900u32, 0xA9D0u32, 0xAA50u32, 0xABF0u32, 0xFF10u32, 0x1D7CEu32, 0x1D7D8u32, 0x1D7E2u32, 0x1D7ECu32, 0x1D7F6u32]
+    for z in zeros {
+        if cp >= z && cp < z + 10u32 { return (cp - z).to_i64() }
+    }
+    -1i64
+}
+
+pub fn is_han_cp(cp: u32) -> bool {
+    (cp >= 0x3400u32 && cp <= 0x4DBFu32) || (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x20000u32 && cp <= 0x2FFFFu32) || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+}
+
+priv fn is_hira(cp: u32) -> bool { cp >= 0x3040u32 && cp <= 0x309Fu32 }
+priv fn is_kata(cp: u32) -> bool { (cp >= 0x30A0u32 && cp <= 0x30FFu32) || (cp >= 0x31F0u32 && cp <= 0x31FFu32) || (cp >= 0xFF66u32 && cp <= 0xFF9Fu32) }
+
+@derive(Copy, std.Eq)
+pub enum LexKind { Other, Number, Han, Latin, Ja }
+
+pub struct Surface {
+    pub text: str,
+    pub kind: LexKind = .Other,
+    pub ascii: bool = false,
+}
+
+pub fn normalize_surface(input: str) -> Surface {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let any_digit = false
+    let any_alpha = false
+    let all_han = true
+    let all_latin = true
+    let all_num = true
+    let any_char = false
+    let ascii = true
+    for ch in input.chars() {
+        let cp0: u32 = ch
+        let cp: u32 = cp0
+        if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 { cp -= 0xFEE0u32 }
+        if cp == 0x3000u32 || cp == 0xA0u32 { cp = 32u32 }
+        if cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x2BCu32 { cp = 39u32 }
+        if (cp >= 0x2010u32 && cp <= 0x2013u32) || cp == 0x2212u32 { cp = 45u32 }
+        let d = digit_value(cp)
+        if d >= 0i64 { cp = (48i64 + d).to_u32() }
+        cp = lower_cp(cp)
+        if is_mark(cp) { continue }
+        any_char = true
+        if cp >= 128u32 { ascii = false }
+        if out.len() == 0u64 && (cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32) { continue }
+        if !(cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32) {
+            if cp == 44u32 || cp == 46u32 || cp == 43u32 || cp == 45u32 {
+                if !all_num { all_num = false }
+            } else if d >= 0i64 {
+                any_digit = true
+            } else {
+                all_num = false
+            }
+            if is_han_cp(cp) {
+            } else {
+                all_han = false
+            }
+            if (cp >= 97u32 && cp <= 122u32) || (cp >= 0xC0u32 && cp <= 0x24Fu32) {
+                any_alpha = true
+            } else if !(d >= 0i64) && cp != 39u32 && cp != 45u32 && cp != 46u32 {
+                all_latin = false
+            }
+            push_cp(mut out, cp)
+        } else {
+            all_num = false
+            all_han = false
+            all_latin = false
+        }
+    }
+    let raw: str = out.into_str_lossy().trim().clone()
+    let kind: LexKind = .Other
+    if any_char && all_num && any_digit { kind = .Number }
+    else if any_char && all_han { kind = .Han }
+    else if any_char && all_latin && any_alpha { kind = .Latin }
+    else {
+        for cp in raw.chars() {
+            let u: u32 = cp
+            if is_hira(u) || is_kata(u) { kind = .Ja }
+        }
+    }
+    Surface { text: raw, kind, ascii }
+}
+
+priv fn ligature(cp: u32) -> str {
+    match cp {
+        223u32 => "ss",
+        230u32 | 501u32 => "ae",
+        339u32 => "oe",
+        254u32 => "th",
+        307u32 => "ij",
+        494u32 | 499u32 => "dz",
+        489u32 => "lj",
+        492u32 => "nj",
+        _ => "",
+    }
+}
+
+pub fn fold_diacritics(surface: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let changed = false
+    for ch in surface.chars() {
+        let cp: u32 = ch
+        if cp < 128u32 { out.push_byte(cp.to_u8()) }
+        else {
+            let lig: str = ligature(cp)
+            if lig.len() > 0u64 { out.push_str(lig); changed = true }
+            else {
+                let mapped: u32 = table_u32(FOLD_HEX, cp)
+                if mapped != 0u32 { push_cp(mut out, mapped); changed = true }
+                else { push_cp(mut out, cp) }
+            }
+        }
+    }
+    let _ = changed
+    out.into_str_lossy()
+}
+
+pub fn trad_to_simp(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for ch in text.chars() {
+        let cp: u32 = ch
+        let mapped: u32 = table_u32(TC_HEX, cp)
+        push_cp(mut out, if mapped != 0u32 { mapped } else { cp })
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_form(mut forms: Vec<str>, value: str, max_forms: u64) {
+    let s: str = value.trim()
+    if s.len() == 0u64 || forms.len() >= max_forms { return }
+    for old in forms {
+        if old == s { return }
+    }
+    forms.push(s.clone())
+}
+
+priv fn trim_decimal(text: str) -> str {
+    let parts: Vec<str> = text.split(".")
+    if parts.len() != 2u64 { return "${text}" }
+    let frac: str = parts[1]
+    if frac.len() == 0u64 { return "${text}" }
+    let end: u64 = frac.len()
+    while end > 0u64 && frac.byte(end - 1u64) == '0' { end -= 1u64 }
+    if end == 0u64 { return parts[0].clone() }
+    "${parts[0]}.${frac[0..end]}"
+}
+
+priv fn strip_group(text: str) -> str {
+    if !text.contains(",") { return "${text}" }
+    let dot_parts: Vec<str> = text.split(".")
+    if dot_parts.len() > 2u64 { return "${text}" }
+    let int_part: str = dot_parts[0].clone()
+    let frac: str = if dot_parts.len() == 2u64 { dot_parts[1].clone() } else { "" }
+    for i in 0..frac.len() { let b: u8 = frac.byte(i); if b < '0' || b > '9' { return "${text}" } }
+    let groups: Vec<str> = int_part.split(",")
+    if groups.len() < 2u64 { return "${text}" }
+    let head: str = if groups[0].starts_with("-") || groups[0].starts_with("+") { groups[0][1u64..groups[0].len()].clone() } else { groups[0].clone() }
+    if head.len() < 1u64 || head.len() > 3u64 || head.starts_with("0") { return "${text}" }
+    for i in 0..head.len() { let b: u8 = head.byte(i); if b < '0' || b > '9' { return "${text}" } }
+    for gi in 1u64..groups.len() {
+        let g: str = groups[gi].clone()
+        if g.len() != 3u64 { return "${text}" }
+        for bi in 0..g.len() { let b: u8 = g.byte(bi); if b < '0' || b > '9' { return "${text}" } }
+    }
+    let joined_int: str = std.text.join(groups, "")
+    if dot_parts.len() == 2u64 { "${joined_int}.${frac}" } else { joined_int }
+}
+
+priv fn vowel(b: u8) -> bool { b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u' || b == 'y' }
+
+priv fn has_vowel(s: str) -> bool {
+    for i in 0..s.len() { if vowel(s.byte(i)) { return true } }
+    false
+}
+
+priv fn stem_region(s: str, start: u64) -> u64 {
+    let i: u64 = start
+    while i + 1u64 < s.len() {
+        if vowel(s.byte(i)) && !vowel(s.byte(i + 1u64)) { return i + 2u64 }
+        i += 1u64
+    }
+    s.len()
+}
+
+priv fn ends_short(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 2u64 { return vowel(s.byte(0)) && !vowel(s.byte(1)) }
+    if n >= 3u64 {
+        let a: u8 = s.byte(n - 3u64)
+        let b: u8 = s.byte(n - 2u64)
+        let c: u8 = s.byte(n - 1u64)
+        return !vowel(a) && vowel(b) && !vowel(c) && c != 'w' && c != 'x' && c != 'Y'
+    }
+    false
+}
+
+priv fn ends_double(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < 2u64 { return false }
+    let a: u8 = s.byte(n - 1u64)
+    a == s.byte(n - 2u64) && (a == 'b' || a == 'd' || a == 'f' || a == 'g' || a == 'm' || a == 'n' || a == 'p' || a == 'r' || a == 't')
+}
+
+priv fn replace_suffix(word: str, suffix: str, repl: str, min_at: u64) -> str {
+    if !word.ends_with(suffix) { return "${word}" }
+    let at: u64 = word.len() - suffix.len()
+    if at < min_at { return "${word}" }
+    "${word[0u64..at]}${repl}"
+}
+
+fn porter2(input: str) -> str {
+    if input.len() < 3u64 { return input.clone() }
+    let w: str = "${input}"
+    let exc: str = match w {
+        "skis" => "ski", "skies" => "sky", "dying" => "die", "lying" => "lie", "tying" => "tie",
+        "idly" => "idl", "gently" => "gentl", "ugly" => "ugli", "early" => "earli", "only" => "onli",
+        "singly" => "singl", _ => "",
+    }
+    if exc.len() > 0u64 { return exc }
+    let r1: u64 = stem_region(w, 0u64)
+    if w.starts_with("gener") { r1 = 5u64 }
+    else if w.starts_with("commun") { r1 = 6u64 }
+    else if w.starts_with("arsen") { r1 = 5u64 }
+    let r2: u64 = stem_region(w, r1)
+    // Mark consonant y by lower-casing helper semantics via a marker byte.
+    let marked: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_v = true
+    for ch in w.chars() {
+        let b: u8 = u8_of_cp(ch)
+        if b == 'y' && prev_v { b = 'Y' }
+        prev_v = is_vowel_y(b)
+        marked.push_byte(b)
+    }
+    w = marked.into_str_lossy()
+    if w.ends_with("'s'") { w = (w[0u64..w.len() - 3u64]).clone() }
+    else if w.ends_with("'s") { w = (w[0u64..w.len() - 2u64]).clone() }
+    else if w.ends_with("'") { w = (w[0u64..w.len() - 1u64]).clone() }
+    if w.ends_with("sses") { w = (w[0u64..w.len() - 2u64]).clone() }
+    else if w.ends_with("ied") || w.ends_with("ies") { w = (w[0u64..w.len() - (if w.len() > 4u64 { 2u64 } else { 1u64 })]).clone() }
+    else if !w.ends_with("us") && !w.ends_with("ss") && w.ends_with("s") && w.len() > 2u64 && has_vowel(w[0u64..w.len() - 2u64]) { w = (w[0u64..w.len() - 1u64]).clone() }
+    let inv1a: Vec<str> = ["inning", "outing", "canning", "herring", "earring", "proceed", "exceed", "succeed"]
+    let invariant = false
+    for x in inv1a { if w == x { invariant = true } }
+    if !invariant {
+        let sufs: Vec<str> = ["eedly", "ingly", "edly", "eed", "ing", "ed"]
+        for suf in sufs {
+            if w.ends_with(suf) {
+                let at: u64 = w.len() - suf.len()
+                if suf.starts_with("eed") { if at >= r1 { w = (w[0u64..at + 2u64]).clone() } }
+                else if has_vowel(w[0u64..at]) {
+                    w = (w[0u64..at]).clone()
+                    if w.ends_with("at") || w.ends_with("bl") || w.ends_with("iz") { w.push("e") }
+                    else if ends_double(w) { w = (w[0u64..w.len() - 1u64]).clone() }
+                    else if w.len() <= r1 && ends_short(w) { w.push("e") }
+                }
+                break
+            }
+        }
+        let n: u64 = w.len()
+        if n >= 2u64 && (w.byte(n - 1u64) == 'y' || w.byte(n - 1u64) == 'Y') && !vowel(w.byte(n - 2u64)) {
+            w = "${w[0u64..n - 1u64]}i"
+        }
+        w = apply_step2(w, r1)
+        w = apply_step3(w, r2)
+        w = apply_step4(w, r2)
+        if w.ends_with("e") {
+            let stem: str = w[0u64..w.len() - 1u64].clone()
+            if w.len() > r2 || (w.len() > r1 && !ends_short(stem)) { w = "${stem}" }
+        } else if w.ends_with("ll") && w.len() > r2 { w = (w[0u64..w.len() - 1u64]).clone() }
+    }
+    let clean: str = ""
+    for ch in w.chars() { push_cp_str(mut clean, cp_u32(ch)) }
+    clean
+}
+
+priv fn push_cp_str(mut out: str, cp: u32) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp)
+    out.push(b.into_str_lossy())
+}
+
+priv fn is_vowel_y(b: u8) -> bool {
+    b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u'
+}
+
+priv fn apply_step2(w: str, r1: u64) -> str {
+    let rules: Vec<(str, str)> = [
+        ("ization", "ize"), ("ational", "ate"), ("fulness", "ful"), ("ousness", "ous"), ("iveness", "ive"),
+        ("tional", "tion"), ("biliti", "ble"), ("lessli", "less"), ("entli", "ent"), ("ation", "ate"),
+        ("alism", "al"), ("aliti", "al"), ("ousli", "ous"), ("iviti", "ive"), ("fulli", "ful"), ("enci", "ence"),
+        ("anci", "ance"), ("abli", "able"), ("izer", "ize"), ("ator", "ate"), ("alli", "al"), ("bli", "ble"),
+        ("ogi", "og"), ("li", ""),
+    ]
+    for rule in rules {
+        if w.ends_with(rule.0) {
+            let at: u64 = w.len() - rule.0.len()
+            if at < r1 { return "${w}" }
+            if rule.0 == "ogi" && (at == 0u64 || w.byte(at - 1u64) != 'l') { return "${w}" }
+            if rule.0 == "li" {
+                if at == 0u64 { return "${w}" }
+                let c: u8 = w.byte(at - 1u64)
+                if !(c == 'c' || c == 'd' || c == 'e' || c == 'g' || c == 'h' || c == 'k' || c == 'm' || c == 'n' || c == 'r' || c == 't') { return "${w}" }
+            }
+            return "${w[0u64..at]}${rule.1}"
+        }
+    }
+    "${w}"
+}
+
+priv fn apply_step3(w: str, r2: u64) -> str {
+    let rules: Vec<(str, str)> = [
+        ("ational", "ate"), ("tional", "tion"), ("alize", "al"), ("icate", "ic"), ("iciti", "ic"),
+        ("ative", ""), ("ical", "ic"), ("ness", ""), ("ful", ""),
+    ]
+    for rule in rules {
+        if w.ends_with(rule.0) {
+            let at: u64 = w.len() - rule.0.len()
+            if rule.0 == "ative" && at < r2 { return "${w}" }
+            return replace_suffix(w, rule.0, rule.1, 0u64)
+        }
+    }
+    "${w}"
+}
+
+priv fn apply_step4(w: str, r2: u64) -> str {
+    let sufs: Vec<str> = ["ement", "ance", "ence", "able", "ible", "ment", "ant", "ent", "ism", "ate", "iti", "ous", "ive", "ize", "ion", "al", "er", "ic"]
+    for suf in sufs {
+        if w.ends_with(suf) {
+            let at: u64 = w.len() - suf.len()
+            if at < r2 { return "${w}" }
+            if suf == "ion" && (at == 0u64 || !(w.byte(at - 1u64) == 's' || w.byte(at - 1u64) == 't')) { return "${w}" }
+            return (w[0u64..at]).clone()
+        }
+    }
+    "${w}"
+}
+
+pub fn expand_token(token: str, stem_on: bool, max_forms: u64) -> Vec<str> {
+    let cap: u64 = if max_forms == 0u64 { 6u64 } else { max_forms }
+    let s = normalize_surface(token)
+    let forms: Vec<str> = []
+    push_form(mut forms, s.text, cap)
+    if s.text.len() == 0u64 { return forms }
+    match s.kind {
+        .Number => {
+            let plain: str = strip_group(s.text)
+            push_form(mut forms, plain, cap)
+            push_form(mut forms, trim_decimal(plain), cap)
+        },
+        .Han => push_form(mut forms, trad_to_simp(s.text), cap),
+        .Ja => {
+            let kata_fold: str = ""
+            for ch in s.text.chars() {
+                let cp: u32 = cp_u32(ch)
+                if cp >= 0x30A1u32 && cp <= 0x30F6u32 { cp -= 0x60u32 }
+                push_cp_str(mut kata_fold, cp)
+            }
+            push_form(mut forms, kata_fold, cap)
+        },
+        .Latin => {
+            let folded: str = fold_diacritics(s.text)
+            push_form(mut forms, folded, cap)
+            if folded.contains("-") {
+                push_form(mut forms, folded.replace("-", ""), cap)
+            } else if stem_on && ascii_only(folded) {
+                let raw: str = folded
+                if raw.ends_with("ing") || raw.ends_with("ed") {
+                    let cut: u64 = if raw.ends_with("ing") { 3u64 } else { 2u64 }
+                    let base: str = raw[0u64..raw.len() - cut].clone()
+                    if base.len() >= 3u64 && has_vowel(base) { push_form(mut forms, base, cap) }
+                }
+                if (raw.ends_with("ies") || raw.ends_with("ied")) && raw.len() > 4u64 { push_form(mut forms, "${raw[0u64..raw.len() - 3u64]}y", cap) }
+                if raw.ends_with("es") && raw.len() > 4u64 {
+                    let pre: str = raw[0u64..raw.len() - 2u64].clone()
+                    if pre.ends_with("x") || pre.ends_with("s") || pre.ends_with("ch") || pre.ends_with("z") { push_form(mut forms, pre, cap) }
+                }
+                push_form(mut forms, porter2(raw), cap)
+            }
+        },
+        .Other => {
+            if !s.ascii { push_form(mut forms, fold_diacritics(s.text), cap) }
+        },
+    }
+    forms
+}
+
+priv fn ascii_only(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128u8 { return false } }
+    true
+}
+priv fn cp_u32(c: u32) -> u32 { c }
+priv fn u8_of_cp(c: u32) -> u8 { c.to_u8() }

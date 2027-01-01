@@ -1,0 +1,26 @@
+namespace writ.tui
+
+layer FakeMcpRecall: writ.core.Recall {
+    fn search(q: writ.core.RecallQuery) -> writ.core.RecallResult {
+        writ.core.RecallResult { hits: [writ.core.RecallHit { session_id: "s1", seq: 3u64, snippet: "mcp:${q.query}" }], tokenizer: "test" }
+    }
+    fn context(req: writ.core.RecallContextRequest) -> writ.core.RecallContext {
+        writ.core.RecallContext { session_id: req.session_id.clone(), messages: [writ.core.RecallMessage { seq: req.seq, text: "ctx" }] }
+    }
+    fn sync(max_sessions: u64) -> u64 { 1u64 }
+}
+
+test "read-only recall MCP adapter serves initialize, tools list and tools call" {
+    provide { FakeMcpRecall } {
+        let init = handle_recall_mcp_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        match init { .Some(v) => assert v.contains("writ-recall"), .None => assert false }
+        let list = handle_recall_mcp_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        match list {
+            .Some(v) => { assert v.contains("search_sessions"); assert v.contains("read_session_context") },
+            .None => assert false,
+        }
+        let call = handle_recall_mcp_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_sessions","arguments":{"query":"历史"}}}"#)
+        match call { .Some(v) => assert v.contains("mcp:历史"), .None => assert false }
+        assert handle_recall_mcp_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) is .None
+    }
+}

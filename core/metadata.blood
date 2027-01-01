@@ -16,6 +16,7 @@ pub struct SessionIndexEntry {
     pub messages: u64 = 0u64,
     pub tokens: u64 = 0u64,
     pub updated_at_ns: u64 = 0u64,
+    pub cwd: str = "",
 }
 
 /// Session list/index and per-session preferences metadata.

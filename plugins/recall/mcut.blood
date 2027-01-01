@@ -1,0 +1,651 @@
+namespace writ.recall
+
+// Pure-Blood reader for mcut `.mcut` format v1 and scalar PLC segmenter.
+// Ported from mcut 0.1.1 (MulanPSL-2.0). Structural bounds are validated on load.
+// Note: the Rust model uses ihash for its optional integrity checksum; callers loading
+// downloaded models should verify SHA-256 at install time. We validate full geometry here.
+
+@derive(std.Eq)
+pub struct McutError {
+    pub message: str,
+}
+
+@derive(Copy, std.Eq)
+pub enum McutMode { Precise, Search }
+
+@derive(Copy, std.Eq)
+pub struct McutToken {
+    pub start: u64,
+    pub end: u64,
+    /// 0 word, 1 number.
+    pub kind: u64 = 0u64,
+}
+
+@derive(Copy)
+struct TrieSlot {
+    pub child_id: u64 = 0u64,
+    pub word_tier: u64 = 0u64,
+    pub bloom12: u64 = 0u64,
+    pub bloom8: u64 = 0u64,
+    pub w0: i64 = 0i64,
+    pub w1: i64 = 0i64,
+    pub w2: i64 = 0i64,
+}
+
+pub struct McutModel {
+    raw: Vec<u8>,
+    pub lang: u64 = 0u64,
+    pub max_word: u64 = 32u64,
+    bias: i64 = 0i64,
+    search_threshold: i64 = 0i64,
+    dict_weight: Vec<i64> = [],
+    lut_off: u64 = 0u64,
+    trie_empty: bool = true,
+    char_count: u64 = 0u64,
+    group_count: u64 = 0u64,
+    total_group: u64 = 0u64,
+    hot0_base: u64 = 0u64,
+    hot0_len: u64 = 0u64,
+    hot1_base: u64 = 0u64,
+    hot1_len: u64 = 0u64,
+    hot0_off: u64 = 0u64,
+    hot1_off: u64 = 0u64,
+    bmp_min_page: u64 = 0u64,
+    bmp_pages: u64 = 0u64,
+    bmp_entries: u64 = 0u64,
+    bmp_meta_off: u64 = 0u64,
+    bmp_ids_off: u64 = 0u64,
+    nonbmp_count: u64 = 0u64,
+    nonbmp_key_off: u64 = 0u64,
+    nonbmp_id_off: u64 = 0u64,
+    root_off: u64 = 0u64,
+    ctrl_off: u64 = 0u64,
+    slot_off: u64 = 0u64,
+}
+
+priv fn r8(b: Vec<u8>, at: u64) -> u64 {
+    if at >= b.len() { return 0u64 }
+    b[at].to_u64()
+}
+
+priv fn r16(b: Vec<u8>, at: u64) -> u64 { r8(b, at) | (r8(b, at + 1u64) << 8u64) }
+priv fn r32(b: Vec<u8>, at: u64) -> u64 {
+    r16(b, at) | (r16(b, at + 2u64) << 16u64)
+}
+priv fn r64(b: Vec<u8>, at: u64) -> u64 {
+    r32(b, at) | (r32(b, at + 4u64) << 32u64)
+}
+
+priv fn signed8(b: u8) -> i64 {
+    let v: i64 = b.to_i64()
+    if v >= 128i64 { v - 256i64 } else { v }
+}
+
+priv fn popcnt(v0: u64) -> u64 {
+    count_set(v0, 0u64)
+}
+
+priv fn count_set(v: u64, acc: u64) -> u64 {
+    if v == 0u64 { acc } else { count_set(v & (v - 1u64), acc + 1u64) }
+}
+
+priv fn i16_le(b: Vec<u8>, at: u64) -> i64 {
+    let raw: i64 = (r16(b, at)).to_i64()
+    if raw >= 32768i64 { raw - 65536i64 } else { raw }
+}
+
+pub fn mcut_load(move bytes: Vec<u8>) -> McutModel fails { McutError } {
+    let n: u64 = bytes.len()
+    if n < 80u64 { fail McutError { message: "mcut model shorter than 80-byte header" } }
+    if bytes[0] != 'M' || bytes[1] != 'C' || bytes[2] != 'U' || bytes[3] != 'T' { fail McutError { message: "bad mcut magic" } }
+    if bytes[4] != 1u8 { fail McutError { message: "unsupported mcut format version" } }
+    let lang: u64 = r8(bytes, 5u64)
+    if lang > 6u64 { fail McutError { message: "unknown mcut language id" } }
+    let flag: u64 = r8(bytes, 6u64)
+    let max_word: u64 = r8(bytes, 7u64)
+    if max_word > 32u64 { fail McutError { message: "max_word_char exceeds 32" } }
+    let bias: i64 = i16_le(bytes, 8u64)
+    let search_threshold: i64 = i16_le(bytes, 10u64)
+    let dict_w: Vec<i64> = []
+    for i in 0..30u64 { dict_w.push(signed8(bytes[16u64 + i])) }
+    let lut_len: u64 = r32(bytes, 48u64)
+    let trie_len: u64 = r32(bytes, 52u64)
+    if lut_len != 0u64 && lut_len != 8192u64 { fail McutError { message: "invalid mcut type lut length" } }
+    if ((flag & 2u64) != 0u64) != (trie_len > 0u64) { fail McutError { message: "inconsistent mcut trie flag" } }
+    if 80u64 + lut_len + trie_len != n { fail McutError { message: "mcut model byte length mismatch" } }
+
+    let m = McutModel {
+        raw: move bytes, lang, max_word, bias, search_threshold,
+        dict_weight: dict_w, lut_off: 80u64, trie_empty: trie_len == 0u64,
+    }
+    if trie_len == 0u64 { return m }
+    let ts: u64 = 80u64 + lut_len
+    if trie_len < 32u64 { fail McutError { message: "truncated fused trie header" } }
+    let char_count: u64 = r32(m.raw, ts)
+    let group_count: u64 = r32(m.raw, ts + 4u64)
+    let total_group: u64 = r32(m.raw, ts + 8u64)
+    let hot0_base: u64 = r16(m.raw, ts + 12u64)
+    let hot0_len: u64 = r16(m.raw, ts + 14u64)
+    let hot1_base: u64 = r16(m.raw, ts + 16u64)
+    let hot1_len: u64 = r16(m.raw, ts + 18u64)
+    let bmp_len: u64 = r32(m.raw, ts + 20u64)
+    let nonbmp_count: u64 = r32(m.raw, ts + 24u64)
+    let internal_count: u64 = r32(m.raw, ts + 28u64)
+    if char_count > 16383u64 || internal_count > 262143u64 || internal_count < char_count { fail McutError { message: "fused trie counts out of bit budget" } }
+    if group_count == 0u64 || total_group <= group_count { fail McutError { message: "fused trie group geometry invalid" } }
+    if hot0_base + hot0_len > 65536u64 || hot1_base + hot1_len > 65536u64 { fail McutError { message: "fused trie hot lut out of range" } }
+
+    m.char_count = char_count
+    m.group_count = group_count
+    m.total_group = total_group
+    m.hot0_base = hot0_base
+    m.hot0_len = hot0_len
+    m.hot1_base = hot1_base
+    m.hot1_len = hot1_len
+    m.nonbmp_count = nonbmp_count
+    let off: u64 = ts + 32u64
+    m.hot0_off = off
+    let off1: u64 = off + hot0_len * 2u64
+    m.hot1_off = off1
+    let bmp_start: u64 = off1 + hot1_len * 2u64
+    let bmp_end: u64 = bmp_start + bmp_len
+    if bmp_end > ts + trie_len { fail McutError { message: "truncated bmp page section" } }
+    if bmp_len > 0u64 {
+        if bmp_len < 8u64 { fail McutError { message: "truncated bmp page header" } }
+        let min_page: u64 = r16(m.raw, bmp_start)
+        let pages: u64 = r16(m.raw, bmp_start + 2u64)
+        let entries: u64 = r32(m.raw, bmp_start + 4u64)
+        if pages == 0u64 { fail McutError { message: "invalid empty bmp page index" } }
+        if min_page + pages > 1024u64 || entries > 65536u64 { fail McutError { message: "bmp page range out of bounds" } }
+        let meta_end: u64 = bmp_start + 8u64 + pages * 10u64
+        if meta_end + entries * 2u64 != bmp_end { fail McutError { message: "bmp fallback id length mismatch" } }
+        let total_ids: u64 = 0u64
+        for p in 0..pages {
+            let mo: u64 = bmp_start + 8u64 + p * 10u64
+            let bm: u64 = r64(m.raw, mo)
+            let base: u64 = r16(m.raw, mo + 8u64)
+            if base != total_ids { fail McutError { message: "bmp page base mismatch" } }
+            total_ids += popcnt(bm)
+        }
+        if total_ids != entries { fail McutError { message: "bmp page count mismatch" } }
+        m.bmp_min_page = min_page
+        m.bmp_pages = pages
+        m.bmp_entries = entries
+        m.bmp_meta_off = bmp_start + 8u64
+        m.bmp_ids_off = meta_end
+    }
+    m.nonbmp_key_off = bmp_end
+    m.nonbmp_id_off = bmp_end + nonbmp_count * 4u64
+    let root_off: u64 = bmp_end + nonbmp_count * 6u64
+    m.root_off = root_off
+    m.ctrl_off = root_off + (char_count + 1u64) * 4u64
+    m.slot_off = m.ctrl_off + total_group * 8u64
+    if m.slot_off + total_group * 96u64 != ts + trie_len { fail McutError { message: "fused trie trailing bytes mismatch" } }
+    if r64(m.raw, m.ctrl_off + (total_group - 1u64) * 8u64) != 0u64 { fail McutError { message: "missing fused trie sentinel group" } }
+    for i in 0..hot0_len { if r16(m.raw, m.hot0_off + i * 2u64) > char_count { fail McutError { message: "hot0 char_id out of range" } } }
+    for i in 0..hot1_len { if r16(m.raw, m.hot1_off + i * 2u64) > char_count { fail McutError { message: "hot1 char_id out of range" } } }
+    for i in 0..m.bmp_entries { if r16(m.raw, m.bmp_ids_off + i * 2u64) > char_count { fail McutError { message: "bmp char_id out of range" } } }
+    let prev_cp: u64 = 0u64
+    for i in 0..nonbmp_count {
+        let cp: u64 = r32(m.raw, m.nonbmp_key_off + i * 4u64)
+        if i > 0u64 && cp <= prev_cp { fail McutError { message: "non-bmp keys unsorted" } }
+        prev_cp = cp
+        if r16(m.raw, m.nonbmp_id_off + i * 2u64) > char_count { fail McutError { message: "non-bmp char_id out of range" } }
+    }
+    for gi in 0..total_group {
+        for lane in 0..8u64 {
+            let so: u64 = m.slot_off + gi * 96u64 + lane * 12u64
+            if r32(m.raw, so) != 0u64 {
+                let child: u64 = r32(m.raw, so + 4u64) & 0x3FFFFu64
+                if child > internal_count { fail McutError { message: "fused trie child_id out of range" } }
+            }
+        }
+    }
+    m
+}
+
+priv fn trie_char_id_bmp(m: McutModel, cp: u64) -> u64 {
+    if m.trie_empty || cp > 65535u64 { return 0u64 }
+    if cp >= m.hot0_base && cp < m.hot0_base + m.hot0_len {
+        return r16(m.raw, m.hot0_off + (cp - m.hot0_base) * 2u64)
+    }
+    if cp >= m.hot1_base && cp < m.hot1_base + m.hot1_len {
+        return r16(m.raw, m.hot1_off + (cp - m.hot1_base) * 2u64)
+    }
+    if m.bmp_pages == 0u64 { return 0u64 }
+    let page: u64 = cp >> 6u64
+    if page < m.bmp_min_page { return 0u64 }
+    let rel: u64 = page - m.bmp_min_page
+    if rel >= m.bmp_pages { return 0u64 }
+    let mo: u64 = m.bmp_meta_off + rel * 10u64
+    let bitmap: u64 = r64(m.raw, mo)
+    let bit: u64 = 1u64 << (cp & 63u64)
+    if (bitmap & bit) == 0u64 { return 0u64 }
+    let base: u64 = r16(m.raw, mo + 8u64)
+    let idx: u64 = base + popcnt(bitmap & (bit - 1u64))
+    if idx >= m.bmp_entries { 0u64 } else { r16(m.raw, m.bmp_ids_off + idx * 2u64) }
+}
+
+priv fn trie_char_id(m: McutModel, cp: u64) -> u64 {
+    if m.trie_empty { return 0u64 }
+    if cp <= 65535u64 { return trie_char_id_bmp(m, cp) }
+    let lo: u64 = 0u64
+    let hi: u64 = m.nonbmp_count
+    binary_nonbmp(m, cp, lo, hi)
+}
+
+priv fn binary_nonbmp(m: McutModel, cp: u64, start: u64, end: u64) -> u64 {
+    if start >= end { return 0u64 }
+    let mid: u64 = (start + end) / 2u64
+    let key: u64 = r32(m.raw, m.nonbmp_key_off + mid * 4u64)
+    if cp < key { binary_nonbmp(m, cp, start, mid) }
+    else if cp > key { binary_nonbmp(m, cp, mid + 1u64, end) }
+    else { r16(m.raw, m.nonbmp_id_off + mid * 2u64) }
+}
+
+fn hash_key(key: u32) -> u32 {
+    let h0: u32 = key.wrapping_mul(0x9E37_79B1u32)
+    let h1: u32 = h0 ^ (h0 >> 16u32)
+    let h2: u32 = h1.wrapping_mul(0x85EB_CA6Bu32)
+    h2 ^ (h2 >> 15u32)
+}
+
+fn child_bloom(bloom12: u64, bloom8: u64, ch_id: u64) -> bool {
+    let h: u32 = ch_id.to_u32().wrapping_mul(0x9E37_79B1u32)
+    let b12: u64 = (((h >> 24u32) * 12u32) >> 8u32).to_u64()
+    let b8: u64 = ((h >> 21u32) & 7u32).to_u64()
+    ((bloom12 & (1u64 << b12)) != 0u64) && ((bloom8 & (1u64 << b8)) != 0u64)
+}
+
+priv fn trie_probe(m: McutModel, parent_id: u64, ch_id: u64) -> Option<TrieSlot> {
+    if m.trie_empty || ch_id == 0u64 { return Option.None }
+    let key32: u32 = ((parent_id << 14u64) | ch_id).to_u32()
+    let key: u64 = key32.to_u64()
+    let h: u32 = hash_key(key32)
+    let tag: u64 = ((h & 0xFFu32) | 0x80u32).to_u64()
+    let prod: u64 = h.to_u64() * m.group_count
+    let g0: u64 = prod >> 32u64
+    let g = g0
+    let steps = 0u64
+    while steps < m.total_group && g < m.total_group {
+        let ctrl: u64 = r64(m.raw, m.ctrl_off + g * 8u64)
+        // 8-byte SWAR tag equality without relying on word-size intrinsics.
+        let mask: u64 = match_tag(ctrl, tag)
+        if mask != 0u64 {
+                for lane in 0..8u64 {
+                if mask != 0u64 {
+                    let so: u64 = m.slot_off + g * 96u64 + lane * 12u64
+                    if r32(m.raw, so) == key {
+                        let w1: u64 = r32(m.raw, so + 4u64)
+                        let slot = TrieSlot {
+                            child_id: w1 & 0x3FFFFu64,
+                            word_tier: (w1 >> 18u64) & 3u64,
+                            bloom12: w1 >> 20u64,
+                            bloom8: r8(m.raw, so + 11u64),
+                            w0: signed8(m.raw[so + 8u64]),
+                            w1: signed8(m.raw[so + 9u64]),
+                            w2: signed8(m.raw[so + 10u64]),
+                        }
+                        return Option.Some(slot)
+                    }
+                }
+            }
+        }
+        // Occupied tags have bit 7 set; an empty lane has control byte 0.
+        if (ctrl & 0x8080808080808080u64) != 0x8080808080808080u64 { return Option.None }
+        g += 1u64
+        steps += 1u64
+    }
+    Option.None
+}
+
+priv fn match_tag(ctrl: u64, tag: u64) -> u64 {
+    let x: u64 = ctrl ^ (tag.wrapping_mul(0x0101010101010101u64))
+    let lo7: u64 = (x & 0x7F7F7F7F7F7F7F7Fu64).wrapping_add(0x7F7F7F7F7F7F7F7Fu64)
+    ~(lo7 | x | 0x7F7F7F7F7F7F7F7Fu64)
+}
+
+priv fn type_lut_get(m: McutModel, idx: u64) -> i64 {
+    if m.lut_off == 0u64 { return 0i64 }
+    i16_le(m.raw, m.lut_off + (idx & 4095u64) * 2u64)
+}
+
+priv fn char_type_of(cp: u64) -> u64 {
+    if cp >= 48u64 && cp <= 57u64 { return 6u64 }
+    if (cp >= 65u64 && cp <= 90u64) || (cp >= 97u64 && cp <= 122u64) { return 7u64 }
+    if is_han_cp(cp.to_u32()) { return 1u64 }
+    if cp >= 0x3040u64 && cp <= 0x309Fu64 { return 2u64 }
+    if cp >= 0x30A0u64 && cp <= 0x30FFu64 { return 3u64 }
+    0u64
+}
+
+priv fn pack_type4(t0: u64, t1: u64, t2: u64, t3: u64) -> u64 {
+    (t0 << 9u64) | (t1 << 6u64) | (t2 << 3u64) | t3
+}
+
+priv fn dict_slot(tier: u64, len: u64) -> u64 {
+    let cl: u64 = if len > 6u64 { 6u64 } else { len }
+    let bucket: u64 = if cl >= 2u64 { cl - 2u64 } else { 0u64 }
+    (if tier >= 2u64 { 1u64 } else { 0u64 }) * 5u64 + bucket
+}
+
+fn add_at(mut score: Vec<i64>, at: u64, delta: i64) {
+    score[at] = score[at] + delta
+}
+
+fn apply_dict(mut score: Vec<i64>, p: u64, has_prev: bool, len: u64, tier: u64, weights: Vec<i64>) {
+    let base: u64 = dict_slot(tier, len) * 3u64
+    if has_prev { add_at(mut score, p, weights[base]) }
+    add_at(mut score, p + len, weights[base + 1u64])
+    let mid: i64 = weights[base + 2u64]
+    for i in (p + 1u64)..(p + len) { add_at(mut score, i, mid) }
+}
+
+fn score_position(m: McutModel, ids: Vec<u64>, mut score: Vec<i64>, p: u64, has_prev: bool) -> u64 {
+    let id0: u64 = ids[p]
+    if id0 == 0u64 { return 0u64 }
+    let ro: u64 = m.root_off + id0 * 4u64
+    add_at(mut score, p - 1u64, signed8(m.raw[ro]))
+    add_at(mut score, p, signed8(m.raw[ro + 1u64]))
+    add_at(mut score, p + 1u64, signed8(m.raw[ro + 2u64]))
+    add_at(mut score, p + 2u64, signed8(m.raw[ro + 3u64]))
+    let id1: u64 = ids[p + 1u64]
+    if id1 == 0u64 { return 0u64 }
+    let s2_opt: Option<TrieSlot> = trie_probe(m, id0, id1)
+    if s2_opt is .None { return 0u64 }
+    let slot: TrieSlot = match s2_opt { .Some(v) => v, .None => TrieSlot {} }
+    add_at(mut score, p, slot.w0)
+    add_at(mut score, p + 1u64, slot.w1)
+    add_at(mut score, p + 2u64, slot.w2)
+    let hit = 0u64
+    if slot.word_tier != 0u64 {
+        hit |= 1u64
+        if m.max_word >= 2u64 { apply_dict(mut score, p, has_prev, 2u64, slot.word_tier, m.dict_weight) }
+    }
+    if slot.child_id == 0u64 { return hit }
+    let id2: u64 = ids[p + 2u64]
+    if id2 == 0u64 || !child_bloom(slot.bloom12, slot.bloom8, id2) { return hit }
+    let s3_opt: Option<TrieSlot> = trie_probe(m, slot.child_id, id2)
+    if s3_opt is .None { return hit }
+    let s3: TrieSlot = match s3_opt { .Some(v) => v, .None => TrieSlot {} }
+    add_at(mut score, p + 1u64, s3.w0)
+    add_at(mut score, p + 2u64, s3.w1)
+    if s3.word_tier != 0u64 {
+        hit |= 2u64
+        if m.max_word >= 3u64 { apply_dict(mut score, p, has_prev, 3u64, s3.word_tier, m.dict_weight) }
+    }
+    let cur = s3
+    let child: u64 = cur.child_id
+    let len = 3u64
+    while child != 0u64 && len < m.max_word {
+        let nid: u64 = ids[p + len]
+        if nid == 0u64 { break }
+        let next_opt: Option<TrieSlot> = trie_probe(m, child, nid)
+        if next_opt is .None { break }
+        let next: TrieSlot = match next_opt { .Some(v) => v, .None => break }
+        child = next.child_id
+        len += 1u64
+        if next.word_tier != 0u64 {
+            apply_dict(mut score, p, has_prev, len, next.word_tier, m.dict_weight)
+        }
+    }
+    hit
+}
+
+priv fn byte_off_of(cp: u64) -> u64 {
+    if cp < 0x80u64 { 1u64 } else if cp < 0x800u64 { 2u64 } else if cp < 0x10000u64 { 3u64 } else { 4u64 }
+}
+
+priv fn emit_span(text: str, char_off: Vec<u64>, s: u64, e: u64, base: u64, mut out: Vec<McutToken>) {
+    if e <= s { return }
+    out.push(McutToken { start: base + char_off[s], end: base + char_off[e], kind: 0u64 })
+}
+
+fn cut_cjk(model: McutModel, run: str, mode: McutMode, base: u64, mut out: Vec<McutToken>) {
+    if run.len() == 0u64 { return }
+    let char_off: Vec<u64> = []
+    let cps: Vec<u64> = []
+    let kinds: Vec<u64> = []
+    let pos = 0u64
+    for ch in run.chars() {
+        let cp: u64 = cp_u64(ch)
+        char_off.push(pos)
+        cps.push(cp)
+        kinds.push(char_type_of(cp))
+        pos += byte_off_of(cp)
+    }
+    char_off.push(run.len())
+    let n: u64 = cps.len()
+    if n == 0u64 { return }
+    if n == 1u64 {
+        out.push(McutToken { start: base, end: base + run.len(), kind: 0u64 })
+        return
+    }
+    if model.trie_empty || model.raw.len() == 0u64 {
+        for i in 0..n { out.push(McutToken { start: base + char_off[i], end: base + char_off[i + 1u64], kind: 0u64 }) }
+        return
+    }
+
+    let p0 = 2u64
+    let score: Vec<i64> = Vec.filled<i64>(n + 12u64, model.bias)
+    score[p0 - 1u64] = 0i64
+    let ids: Vec<u64> = Vec.filled<u64>(n + 12u64, 0u64)
+    let types: Vec<u64> = Vec.filled<u64>(n + 12u64, 0u64)
+    for i in 0..n {
+        ids[p0 + i] = trie_char_id(model, cps[i])
+        types[p0 + i] = kinds[i]
+    }
+
+    let pure_han = pure_han_cps(cps)
+    if pure_han && n <= 64u64 {
+        if n == 2u64 { score[p0 + 1u64] = model.bias + type_lut_get(model, pack_type4(0u64, 1u64, 1u64, 0u64)) }
+        else {
+            score[p0 + 1u64] = model.bias + type_lut_get(model, pack_type4(0u64, 1u64, 1u64, 1u64))
+            for rel in 2u64..(n - 1u64) { score[p0 + rel] = model.bias + type_lut_get(model, pack_type4(1u64, 1u64, 1u64, 1u64)) }
+            score[p0 + n - 1u64] = model.bias + type_lut_get(model, pack_type4(1u64, 1u64, 1u64, 0u64))
+        }
+    }
+
+    let sub_hits: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 0..n {
+        let h: u64 = score_position(model, ids, mut score, p0 + i, i > 0u64)
+        sub_hits[i] = h
+    }
+    if !(pure_han && n <= 64u64) {
+        for rel in 1u64..n {
+            let b: u64 = p0 + rel
+            add_at(mut score, b, type_lut_get(model, pack_type4(types[b - 2u64], types[b - 1u64], types[b], types[b + 1u64])))
+        }
+    }
+
+    let cuts: Vec<u64> = [0u64]
+    for rel in 1u64..n {
+        if score[p0 + rel] > 0i64 { cuts.push(rel) }
+    }
+    cuts.push(n)
+    for ci in 0..(cuts.len() - 1u64) {
+        let s: u64 = cuts[ci]
+        let e: u64 = cuts[ci + 1u64]
+        emit_search_piece(run, char_off, sub_hits, score, p0, model.search_threshold, model.trie_empty, s, e, mode, base, mut out)
+    }
+}
+
+priv fn cp_u64(c: u32) -> u64 { c.to_u64() }
+
+priv fn pure_han_cps(cps: Vec<u64>) -> bool {
+    for cp in cps {
+        if cp < 0x4E00u64 || cp > 0x9FFFu64 { return false }
+    }
+    true
+}
+
+fn emit_search_piece(run: str, char_off: Vec<u64>, sub_hits: Vec<u64>, score: Vec<i64>, p0: u64, threshold: i64, empty_model: bool, s: u64, e: u64, mode: McutMode, base: u64, mut out: Vec<McutToken>) {
+    let clen: u64 = e - s
+    if mode is .Precise || clen <= 2u64 {
+        emit_span(run, char_off, s, e, base, mut out)
+        return
+    }
+    let any_sub = false
+    // m2 positions in ascending order, then m3 positions, matching FusedTrie masks.
+    for rel in 0u64..(clen - 1u64) {
+        if (sub_hits[s + rel] & 1u64) != 0u64 {
+            emit_span(run, char_off, s + rel, s + rel + 2u64, base, mut out)
+            any_sub = true
+        }
+    }
+    if clen >= 4u64 {
+        for rel in 0u64..(clen - 2u64) {
+            if (sub_hits[s + rel] & 2u64) != 0u64 {
+                emit_span(run, char_off, s + rel, s + rel + 3u64, base, mut out)
+                any_sub = true
+            }
+        }
+    }
+    if !any_sub && !empty_model && clen <= 24u64 {
+        let sub_start: u64 = s
+        let split_any = false
+        for k in (s + 1u64)..e {
+            // score index for the boundary before global char k is p0 + k.
+            if score[p0 + k] > threshold {
+                emit_span(run, char_off, sub_start, k, base, mut out)
+                sub_start = k
+                split_any = true
+            }
+        }
+        if split_any { emit_span(run, char_off, sub_start, e, base, mut out) }
+    }
+    emit_span(run, char_off, s, e, base, mut out)
+}
+
+priv fn script_group(cp: u64) -> u64 {
+    if is_han_cp(cp.to_u32()) || (cp >= 0x3040u64 && cp <= 0x30FFu64) { return 1u64 }
+    if (cp >= 48u64 && cp <= 57u64) || (cp >= 0xFF10u64 && cp <= 0xFF19u64) { return 2u64 }
+    if (cp >= 65u64 && cp <= 90u64) || (cp >= 97u64 && cp <= 122u64) || (cp >= 0xC0u64 && cp <= 0x24Fu64) || (cp >= 0x400u64 && cp <= 0x52Fu64) { return 3u64 }
+    4u64
+}
+
+priv fn is_cjk_join_connector(cp: u64, prev_g: u64, next_g: u64) -> bool {
+    if next_g != 2u64 && next_g != 3u64 { return false }
+    if cp == 39u64 { return prev_g == 3u64 && next_g == 3u64 }
+    if cp == 45u64 || cp == 95u64 { return (prev_g == 2u64 || prev_g == 3u64) }
+    if cp == 46u64 { return prev_g == 2u64 && next_g == 2u64 }
+    false
+}
+
+pub fn mcut_cut(text: str, model: McutModel, mode: McutMode) -> Vec<McutToken> {
+    let out: Vec<McutToken> = []
+    if text.len() == 0u64 { return out }
+    // Collect character start offsets and scalar values for cheap lookahead.
+    let offs: Vec<u64> = []
+    let cps: Vec<u64> = []
+    let pos = 0u64
+    for ch in text.chars() {
+        let cp: u64 = cp_u64(ch)
+        offs.push(pos)
+        cps.push(cp)
+        pos += byte_off_of(cp)
+    }
+    offs.push(text.len())
+    let n: u64 = cps.len()
+    let i = 0u64
+    while i < n {
+        let g: u64 = script_group(cps[i])
+        if g == 4u64 { i += 1u64; continue }
+        let start_char: u64 = i
+        i += 1u64
+        if g == 1u64 {
+            while i < n && script_group(cps[i]) == 1u64 { i += 1u64 }
+        } else {
+            while i < n {
+                let ng: u64 = script_group(cps[i])
+                if ng == 2u64 || ng == 3u64 { i += 1u64; continue }
+                if ng != 4u64 { break }
+                if i + 1u64 < n && is_cjk_join_connector(cps[i], script_group(cps[i - 1u64]), script_group(cps[i + 1u64])) { i += 1u64; continue }
+                break
+            }
+        }
+        let end_char: u64 = i
+        let s_byte: u64 = offs[start_char]
+        let e_byte: u64 = offs[end_char]
+        if g == 1u64 {
+            cut_cjk(model, text[s_byte..e_byte].clone(), mode, s_byte, mut out)
+        } else {
+            let is_num: bool = g == 2u64
+            out.push(McutToken { start: s_byte, end: e_byte, kind: if is_num { 1u64 } else { 0u64 } })
+            if mode is .Search { emit_word_subwords(text, s_byte, e_byte, mut out) }
+        }
+    }
+    out
+}
+
+fn emit_word_subwords(text: str, start: u64, end: u64, mut out: Vec<McutToken>) {
+    let slice: str = text[start..end].clone()
+    // Connector parts for -, _, and multi-dot / alpha-dot versions.
+    let dot_count: u64 = count_byte(slice, '.')
+    let split_dot: bool = dot_count >= 2u64 || (dot_count == 1u64 && has_ascii_alpha(slice))
+    let has_conn: bool = slice.contains("-") || slice.contains("_") || slice.contains("'") || slice.contains("‑") || slice.contains("‒")
+    if has_conn || split_dot {
+        let part_start: u64 = 0u64
+        let has_open = false
+        for i in 0..slice.len() {
+            let b: u8 = slice.byte(i)
+            let sep: bool = b == '-' || b == '_' || b == '\'' || (split_dot && b == '.')
+            if sep {
+                if has_open && i > part_start && i - part_start > 0u64 {
+                    out.push(McutToken { start: start + part_start, end: start + i, kind: 0u64 })
+                    if is_ascii_alpha_range(part_start, i, slice) { emit_camel_slice(text, start + part_start, start + i, mut out) }
+                }
+                has_open = false
+                part_start = i + 1u64
+            } else { has_open = true }
+        }
+        if has_open && part_start > 0u64 && slice.len() > part_start {
+            out.push(McutToken { start: start + part_start, end, kind: 0u64 })
+        }
+    }
+    emit_camel_slice(text, start, end, mut out)
+}
+
+fn is_ascii_alpha_range(s: u64, e: u64, slice: str) -> bool {
+    for i in s..e { if (slice.byte(i) >= 'a' && slice.byte(i) <= 'z') || (slice.byte(i) >= 'A' && slice.byte(i) <= 'Z') { return true } }
+    false
+}
+
+fn emit_camel_slice(text: str, start: u64, end: u64, mut out: Vec<McutToken>) {
+    if end - start < 4u64 { return }
+    let slice: str = text[start..end].clone()
+    let ok = true
+    for i in 0..slice.len() {
+        let b: u8 = slice.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { ok = false }
+    }
+    if !ok { return }
+    let seg_start = 0u64
+    let splits = 0u64
+    for i in 1u64..slice.len() {
+        let p: u8 = slice.byte(i - 1u64)
+        let c: u8 = slice.byte(i)
+        let nxt: u8 = if i + 1u64 < slice.len() { slice.byte(i + 1u64) } else { (0u64).to_u8() }
+        let l2u: bool = p >= 'a' && p <= 'z' && c >= 'A' && c <= 'Z'
+        let a2w: bool = p >= 'A' && p <= 'Z' && c >= 'A' && c <= 'Z' && nxt >= 'a' && nxt <= 'z'
+        if (l2u || a2w) && i > seg_start {
+            out.push(McutToken { start: start + seg_start, end: start + i, kind: 0u64 })
+            seg_start = i
+            splits += 1u64
+        }
+    }
+    if splits > 0u64 && seg_start < end - start {
+        out.push(McutToken { start: start + seg_start, end, kind: 0u64 })
+    }
+}
+
+priv fn count_byte(s: str, needle: u8) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() { if s.byte(i) == needle { n += 1u64 } }
+    n
+}
+
+priv fn has_ascii_alpha(s: str) -> bool {
+    for i in 0..s.len() { let b: u8 = s.byte(i); if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return true } }
+    false
+}

@@ -1,0 +1,20 @@
+namespace writ.recall
+
+test "lexf normalization, traditional fold, numeric and Porter2 forms" {
+    let s = normalize_surface(" Ｃｕｔｔｉｎｇ ")
+    assert s.text == "cutting"
+    let tc = expand_token("數據庫", true, 6u64)
+    assert tc.len() >= 2u64
+    assert tc[0] == "數據庫"
+    assert tc[1] == "数据库"
+    let cut = expand_token("Cutting", true, 6u64)
+    let has_cut = false
+    for form in cut { if form == "cut" { has_cut = true } }
+    assert has_cut
+    let num = expand_token("1,000.50", false, 6u64)
+    assert std.text.join(num, "|") == "1,000.50|1000.50|1000.5"
+    assert num[1] == "1000.50"
+    assert num[2] == "1000.5"
+    let accent = expand_token("café", false, 6u64)
+    assert accent[1] == "cafe"
+}

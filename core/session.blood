@@ -550,6 +550,8 @@ pub struct SessionInfo {
     pub path: str = "",
     pub messages: u64 = 0u64,
     pub current: bool = false,
+    /// First user prompt, flattened and shortened for session-picker rows and search.
+    pub preview: str = "",
 }
 
 /// Session management seam used by `/sessions`, `/resume`, `/new` and CLI session listing.

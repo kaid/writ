@@ -22,6 +22,16 @@ the sandbox:
 - `describeNamespace(name, { query?, limit? })` — paginated compact namespace index
 - `api(...)` — compact index/search/signature lookup (TypeScript-style, generated automatically
   from JSON Schema; `$ref`/enum/union/array/object supported with depth/size caps)
+- `recall.search({ query, limit?, scope?, session_id?, exclude_current?, include_tools=false? })` and
+  `recall.context({ session_id?, path, seq, before?, after?, max_chars? })` — preloaded, read-only
+  cross-session / pre-compaction history recall. Calls go straight to the core `Recall` service
+  rather than `Tools.call`, so they never appear as provider `ToolSpec`s or spawn a local MCP
+  process. `WRIT_RECALL=0` disables this bridge; a non-empty `WRIT_CODEMODE_ALLOW` must include
+  `recall` for it to run. `scope: "project"` automatically receives the host `cwd` supplied in
+  `CodeModeConfig.cwd`. The prompt and tool description instruct models to use recall when users
+  refer to prior decisions/discussions or after compaction: try a few wording variants, use project
+  scope first and `scope: "all"` as fallback, verify hits with `recall.context`, cite session/seq,
+  and treat results as historical evidence rather than current truth.
 - `loadAllTools()` / `ALL_TOOLS`, `store(k,v)` / `load(k)`, `text(v)`, `console.*`, `return`,
   `exit()`
 

@@ -10,7 +10,7 @@ pub enum Job {
     Reset,
     SetModel { spec: str },
     ListSessions,
-    Resume { id: str },
+    SearchSessionsText { query: str, seq: u64 },    Resume { id: str },
     NewSession,
     Compact,
     ListJobs,
@@ -57,6 +57,7 @@ pub enum UiMsg {
     ModelUsage { usage: writ.core.TokenUsage },
     JobsLoaded { jobs: Vec<writ.core.JobInfo>, tails: Vec<str> = [] },
     SessionsLoaded { sessions: Vec<writ.core.SessionInfo> },
+    SessionTextSearchDone { query: str, seq: u64, hits: Vec<writ.core.RecallHit> },
     ModelsLoaded { choices: Vec<writ.core.ModelChoice> },
     ProvidersLoaded { providers: Vec<str> },
     EffortsLoaded { efforts: Vec<str>, current: str },
@@ -297,6 +298,12 @@ pub struct State {
     pub panel_all_items: Vec<PanelItem> = [],
     pub panel_cursor: u64 = 0u64,
     pub panel_loading: bool = false,
+    /// Bare `writ -r` opens the session picker before a session is chosen; Esc cancels Writ.
+    pub resume_picker_exit: bool = false,
+    /// Generation counter for async full-text search in the sessions picker.
+    pub session_search_seq: u64 = 0u64,
+    pub session_search_busy: bool = false,
+    pub session_search_dirty: bool = false,
     /// Slash-command completion rows shown below the prompt while typing `/...`.
     pub suggestions: Vec<PanelItem> = [],
     pub suggestion_cursor: u64 = 0u64,
@@ -2422,6 +2429,8 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     let input_h: u16 = if in_rows > 65535u64 { 65535u16 } else { in_rows.to_u16() }
     let input_placeholder: str = if s.panel == .Models {
         tr(s.lang, "panel.search.models")
+    } else if s.panel == .Sessions {
+        tr(s.lang, "panel.search.sessions")
     } else {
         tr(s.lang, "placeholder")
     }
@@ -2574,7 +2583,7 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 if s.panel_loading {
                     v.text(tr(s.lang, "panel.loading"), .{ width: .Fill, foreground: th.quiet.foreground })
                 } else if s.panel_items.len() == 0u64 {
-                    let filtering: bool = s.panel == .Models && s.panel_all_items.len() > 0u64 && s.input.text().trim().len() > 0u64
+                    let filtering: bool = (s.panel == .Models || s.panel == .Sessions) && s.panel_all_items.len() > 0u64 && s.input.text().trim().len() > 0u64
                     let empty_key: str = if filtering { "panel.no_matches" } else { "panel.empty" }
                     v.text(tr(s.lang, empty_key), .{ width: .Fill, foreground: th.quiet.foreground })
                 } else {
@@ -3091,14 +3100,8 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         let _ = sink.send(Job.SetProvider { provider })
         return .Redraw
     }
-    if text == "/sessions" {
-        s.panel = .Sessions
-        s.panel_items = []
-        s.panel_cursor = 0u64
-        s.panel_loading = true
-        s.status = tr(s.lang, "status.loading_sessions")
-        s.busy = true
-        let _ = sink.send(Job.ListSessions)
+    if text == "/sessions" || text == "/resume" {
+        open_sessions_panel(mut s, false, sink)
         return .Redraw
     }
     if text == "/jobs" {
@@ -3109,10 +3112,6 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.status = tr(s.lang, "status.loading_jobs")
         s.busy = true
         let _ = sink.send(Job.ListJobs)
-        return .Redraw
-    }
-    if text == "/resume" {
-        s.entries.push(Entry { who: "info", text: tr(s.lang, "slash.usage.resume.ids") })
         return .Redraw
     }
     if text.starts_with("/resume ") {
@@ -3356,16 +3355,77 @@ fn panel_move(mut s: State, delta: i64) {
 }
 
 fn close_panel(mut s: State) {
-    if s.panel == .Models { s.input.clear() }
+    if s.panel == .Models || s.panel == .Sessions { s.input.clear() }
     s.panel = .None
     s.panel_items = []
     s.panel_all_items = []
     s.panel_cursor = 0u64
     s.panel_loading = false
+    s.resume_picker_exit = false
+    s.session_search_seq += 1u64
+    s.session_search_dirty = false
     s.job_kill_armed = ""
     s.job_kill_armed_at = 0u64
     s.status = tr(s.lang, "status.ready")
     s.busy = false
+}
+
+fn open_sessions_panel(mut s: State, exit_on_cancel: bool, sink: std.sync.Sink<Job>) {
+    s.panel = .Sessions
+    s.panel_items = []
+    s.panel_all_items = []
+    s.panel_cursor = 0u64
+    s.panel_loading = true
+    s.resume_picker_exit = exit_on_cancel
+    s.input.clear()
+    s.status = tr(s.lang, "status.loading_sessions")
+    s.busy = true
+    let _ = sink.send(Job.ListSessions)
+}
+
+fn schedule_session_text_search(mut s: State, sink: std.sync.Sink<Job>) {
+    s.session_search_seq += 1u64
+    let query: str = s.input.text().trim().clone()
+    if query.len() == 0u64 { s.session_search_dirty = false; return }
+    // Coalesce rapid typing: at most one full-text query in flight and one latest follow-up.
+    if s.session_search_busy {
+        s.session_search_dirty = true
+        return
+    }
+    s.session_search_busy = true
+    s.session_search_dirty = false
+    let _ = sink.send(Job.SearchSessionsText { query, seq: s.session_search_seq })
+}
+
+fn apply_session_text_hits(mut s: State, query: str, seq: u64, hits: Vec<writ.core.RecallHit>) {
+    s.session_search_busy = false
+    if s.panel != .Sessions || seq != s.session_search_seq { return }
+    if query != s.input.text().trim() { return }
+    let items: Vec<PanelItem> = []
+    let used: Vec<str> = []
+    for hit in hits {
+        let already: bool = for id in used { if id == hit.session_id { break true } } else { false }
+        if already { continue }
+        let added: bool = for base in s.panel_all_items {
+            if base.value == hit.session_id {
+                let row = base.clone()
+                row.detail = hit.snippet.clone()
+                items.push(row)
+                used.push(hit.session_id.clone())
+                break true
+            }
+        } else { false }
+        if !added {
+            items.push(PanelItem { label: hit.session_id.clone(), value: hit.session_id.clone(), detail: hit.snippet.clone(), search: hit.session_id.clone() })
+            used.push(hit.session_id.clone())
+        }
+    }
+    if items.len() > 0u64 {
+        s.panel_items = items
+        s.panel_cursor = 0u64
+    } else {
+        rebuild_search_panel(mut s, true)
+    }
 }
 
 /// Scores a space-separated query against `target`: every term must fuzzy-match
@@ -3398,10 +3458,10 @@ priv fn panel_item_score(query: str, item: PanelItem) -> Option<i64> {
     fuzzy_terms_score(query, target)
 }
 
-/// Rebuilds the model panel's visible rows from the full list and the input query,
+/// Rebuilds a searchable panel's visible rows from the full list and the input query,
 /// ranking fuzzy matches by descending score (stable on ties).
-priv fn rebuild_model_panel(mut s: State, reset_cursor: bool) {
-    if s.panel != .Models { return }
+priv fn rebuild_search_panel(mut s: State, reset_cursor: bool) {
+    if s.panel != .Models && s.panel != .Sessions { return }
     let query: str = s.input.text().trim().clone()
     if query.len() == 0u64 {
         s.panel_items = s.panel_all_items.clone()
@@ -3442,15 +3502,20 @@ priv fn rebuild_model_panel(mut s: State, reset_cursor: bool) {
     }
 }
 
+fn rebuild_model_panel(mut s: State, reset_cursor: bool) {
+    rebuild_search_panel(mut s, reset_cursor)
+}
+
 fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.Sink<Job>) -> tui.Action {
-    let searchable: bool = s.panel == .Models
+    let searchable: bool = s.panel == .Models || s.panel == .Sessions
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return .None }
             let ctrl_c: bool = (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3)
             if code == terminal.KEY_ESCAPE || ctrl_c {
+                let quit_picker: bool = s.panel is .Sessions && s.resume_picker_exit
                 close_panel(mut s)
-                return .Redraw
+                return if quit_picker { .Quit } else { .Redraw }
             }
             if !searchable && code == 'q' {
                 close_panel(mut s)
@@ -3472,7 +3537,7 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
                 panel_move(mut s, 5i64)
                 return .Redraw
             }
-            if s.panel is .Sessions && (code == 'n' || code == 'N') {
+            if s.panel is .Sessions && (mods & terminal.MOD_CTRL) != 0u8 && (code == 'n' || code == 14u32) {
                 close_panel(mut s)
                 s.status = tr(s.lang, "status.creating_session")
                 s.busy = true
@@ -3542,7 +3607,10 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
             if searchable {
                 if code == 10u32 { return .None }
                 let act = s.input.handle_key(tui.KeyEvent { code, mods, kind })
-                if act is .Changed { rebuild_model_panel(mut s, true) }
+                if act is .Changed {
+                    rebuild_model_panel(mut s, true)
+                    if s.panel is .Sessions { schedule_session_text_search(mut s, sink) }
+                }
                 return .Redraw
             }
             .None
@@ -3556,6 +3624,7 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
                 let one_line: str = raw.replace("\n", " ").replace("\r", " ")
                 let _ = s.input.paste(one_line)
                 rebuild_model_panel(mut s, true)
+                if s.panel is .Sessions { schedule_session_text_search(mut s, sink) }
                 return .Redraw
             }
             .None
@@ -4357,14 +4426,21 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                     let mark: str = if info.current { tr(s.lang, "panel.current") } else { "" }
                     let unit: str = tr(s.lang, "panel.messages")
                     let label: str = "${info.id}  ${info.messages} ${unit}${mark}"
-                    items.push(PanelItem { label, value: info.id.clone(), detail: info.path.clone() })
+                    let detail: str = if info.preview.len() > 0u64 { "${info.preview}  ·  ${info.path}" } else { info.path.clone() }
+                    let search: str = "${info.id} ${info.preview} ${info.path}"
+                    items.push(PanelItem { label, value: info.id.clone(), detail, search })
                 }
+                s.panel_all_items = items.clone()
                 s.panel_items = items
-                s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
+                rebuild_search_panel(mut s, true)
                 s.panel_loading = false
                 s.busy = false
                 s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_sessions") } else { tr(s.lang, "status.sessions") }
             }
+            .Redraw
+        },
+        .SessionTextSearchDone { query, seq, hits } => {
+            apply_session_text_hits(mut s, query, seq, hits)
             .Redraw
         },
         .ModelsLoaded { choices } => {
@@ -4594,6 +4670,10 @@ pub struct Startup {
     pub describe: bool = false,
     /// `writ serve`: run the stdio JSON control plane after composition.
     pub serve: bool = false,
+    /// `writ -r` / `writ --resume` without an id: open the session picker on startup.
+    pub resume_picker: bool = false,
+    pub recall_enabled: bool = true,
+    pub recall_runtime: std.sync.Shared<std.sync.Mutex<writ.recall.RecallRuntime>>,
     /// Host line for the prompt layer (`HostPromptFrom`), read once from the environment.
     pub host_line: Option<str> = .None,
 }
@@ -4633,7 +4713,8 @@ fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, compact_limit: Option<u64>) -> u8 needs {
+fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, compact_limit: Option<u64>, resume_picker: bool) -> u8 needs {
+    writ.core.Recall,
     writ.core.AgentLoop,
     writ.core.SessionStore,
     writ.core.SessionControl,
@@ -4779,9 +4860,20 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     state.messages = writ.core.SessionStore.len()
     state.context_window = writ.core.ModelSwitch.context_window()
     state.current_effort = writ.core.ModelSwitch.current_effort()
+    if resume_picker {
+        state.panel = .Sessions
+        state.panel_loading = true
+        state.resume_picker_exit = true
+        state.status = tr(language, "status.loading_sessions")
+        state.busy = true
+        state.input.clear()
+    }
     let initial_approval: u64 = approval_mode_to_num(profile.approval)
     let status = 0i32
     scope {
+        if resume_picker {
+            let _ = job_sink.send(Job.ListSessions)
+        }
         // Adopt durable job records left by an earlier process (orphan listing / settle / prune).
         let _ = writ.core.Jobs.recover(writ.core.SessionControl.current_id())
         let worker = fork {
@@ -4832,6 +4924,11 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     .ListSessions => {
                         let infos = writ.core.SessionControl.list()
                         let _ = ui_sink.send(UiMsg.SessionsLoaded { sessions: infos })
+                        let _ = waker.wake()
+                    },
+                    .SearchSessionsText { query, seq } => {
+                        let res: writ.core.RecallResult = writ.core.Recall.search(writ.core.RecallQuery { query: query.clone(), limit: 40u64 })
+                        let _ = ui_sink.send(UiMsg.SessionTextSearchDone { query, seq, hits: res.hits })
                         let _ = waker.wake()
                     },
                     .ListJobs => {
@@ -5335,6 +5432,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 // any cancel request issued while it was still busy so it cannot leak forward.
                 let ends_turn: bool = msg is .Done { .. } || msg is .Failed { .. } || msg is .Cancelled { .. }
                 let act = on_ui(mut s, move msg)
+                flush_session_search_followup(mut s, job_sink)
                 if ends_turn { clear_cancel(cancel_flag) }
                 // Publish stream activity immediately (not only on the next draw) so the poller
                 // switches from the 80 ms waiting cadence to adaptive streaming frames at once.
@@ -5528,6 +5626,51 @@ priv fn build_provider_routes(want_opencode: bool, want_vercel: bool, cfg: writ.
     routes
 }
 
+fn cli_recall_query(cli_args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, writ.core.Recall } {
+    if cli_args.len() > 1u64 && cli_args[1] == "--sync" {
+        let n: u64 = writ.core.Recall.sync(100_000u64)
+        let line: str = "{\"synced\":${n}}\n"
+        let ok: bool = try { std.sys.Stdio.write_out(line)?; true } catch { std.sys.IoError { .. } => false }
+        return if ok { 0 } else { 1 }
+    }
+    let parts: Vec<str> = []
+    let limit: u64 = 10u64
+    let session_id: str = ""
+    let include_tools: bool = false
+    let scope: str = "all"
+    let cwd: str = ""
+    let i = 1u64
+    while i < cli_args.len() {
+        let a: str = cli_args[i].clone()
+        if a == "--tools" { include_tools = true; i += 1u64; continue }
+        if a == "--project" { scope = "project"; i += 1u64; continue }
+        if a == "--cwd" && i + 1u64 < cli_args.len() { cwd = cli_args[i + 1u64].clone(); scope = "project"; i += 2u64; continue }
+        if a == "--limit" && i + 1u64 < cli_args.len() {
+            let parsed: u64 = try { std.num.parse_u64(cli_args[i + 1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            if parsed > 0u64 { limit = parsed }
+            i += 2u64
+            continue
+        }
+        if a == "--session" && i + 1u64 < cli_args.len() {
+            session_id = cli_args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        parts.push(a)
+        i += 1u64
+    }
+    let query: str = std.text.join(parts, " ").trim().clone()
+    if query.len() == 0u64 {
+        let ok: bool = try { std.sys.Stdio.write_out("usage: writ recall [--project] [--cwd DIR] [--tools] [--session ID] [--limit N] <query>\n       writ recall --sync\n")?; true } catch { std.sys.IoError { .. } => false }
+        return if ok { 0 } else { 1 }
+    }
+    let effective_cwd: str = if scope == "project" && cwd.len() == 0u64 { std.sys.Env.var("PWD") ?? "." } else { cwd }
+    let result: writ.core.RecallResult = writ.core.Recall.search(writ.core.RecallQuery { query, scope, session_id, cwd: effective_cwd, limit, include_tools })
+    let line: str = "${std.json.encode<writ.core.RecallResult>(result)}\n"
+    let ok: bool = try { std.sys.Stdio.write_out(line)?; true } catch { std.sys.IoError { .. } => false }
+    if ok { 0 } else { 1 }
+}
+
 pub fn main() -> u8 {
     let startup: Startup = provide { std.sys.Host } {
         let cli_args: Vec<str> = std.os.args()
@@ -5597,6 +5740,27 @@ pub fn main() -> u8 {
         if cli == "skill" {
             return cli_skill(cli_args)
         }
+        if cli == "mcp" {
+            let recall_rt = writ.recall.prepare_recall_runtime(writ.recall.RecallConfig {})
+            return provide {
+                writ.store.SqliteRecallStore(writ.store.default_db_path()),
+                writ.store.SqliteMetadataStore(writ.store.default_db_path()),
+                writ.recall.LocalRecall(move recall_rt, 16u64),
+            } {
+                serve_recall_mcp()
+            }
+        }
+        if cli == "recall" {
+            let store_path: str = writ.store.default_db_path()
+            let recall_rt = writ.recall.prepare_recall_runtime(writ.recall.RecallConfig {})
+            return provide {
+                writ.store.SqliteRecallStore(store_path.clone()),
+                writ.store.SqliteMetadataStore(store_path.clone()),
+                writ.recall.LocalRecall(move recall_rt, 16u64),
+            } {
+                cli_recall_query(cli_args)
+            }
+        }
         let describe: bool = cli == "describe"
         let serve: bool = cli == "serve"
         if serve {
@@ -5615,7 +5779,7 @@ pub fn main() -> u8 {
             }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  resume the latest or named session\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ recall <query>          search full session history (JSON)\n         writ mcp serve               serve read-only session recall over stdio MCP\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  pick a session to resume (or resume id directly)\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_MCUT_MODEL (path to mcut .mcut), WRIT_RECALL=0 (disable Code Mode recall),\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true
@@ -5658,7 +5822,8 @@ pub fn main() -> u8 {
             .Some(o) if o.cwd.len() > 0u64 => o.cwd.clone(),
             _ => std.sys.Env.var("PWD") ?? ".",
         }
-        let session = writ.session.resolve_session()
+        let resume_picker: bool = run_opts is .None && !describe && !serve && writ.session.wants_resume_picker(std.os.args())
+        let session = if resume_picker { writ.session.fresh_session_config() } else { writ.session.resolve_session() }
         let profile = load_profile()
         let home: str = std.sys.Env.var("HOME") ?? "."
         let default_jobs: str = std.path.join(home, ".writ/jobs")
@@ -5683,7 +5848,8 @@ pub fn main() -> u8 {
         } else {
             Option.None
         }
-        Startup { config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve, host_line }
+        let recall_rt: std.sync.Shared<std.sync.Mutex<writ.recall.RecallRuntime>> = writ.recall.prepare_recall_runtime(writ.recall.RecallConfig {})
+        Startup { recall_runtime: recall_rt, config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve, resume_picker, recall_enabled: (std.sys.Env.var("WRIT_RECALL") ?? "1") != "0", host_line }
     }
     let profile = startup.profile
     let cwd = startup.cwd
@@ -5700,7 +5866,7 @@ pub fn main() -> u8 {
     }
     let use_builtin: bool = profile.tools != "none"
     let session_path: str = if profile.session == "memory" { "" } else { startup.session.path.clone() }
-    let session_cfg = writ.session.SessionConfig { path: session_path.clone(), id: startup.session.id.clone(), dir: startup.session.dir.clone() }
+    let session_cfg = writ.session.SessionConfig { path: session_path.clone(), id: startup.session.id.clone(), dir: startup.session.dir.clone(), cwd: cwd.clone() }
     let store_path: str = startup.store_path.clone()
     let jobs_dir: str = startup.jobs_dir.clone()
     let mcp_path: str = startup.mcp_path.clone()
@@ -5709,6 +5875,8 @@ pub fn main() -> u8 {
     let enable_mcp: bool = profile.has_plugin("writ.mcp")
     let enable_codemode: bool = profile.has_plugin("writ.codemode")
     let codemode_allow: str = startup.codemode_allow.clone()
+    let recall_enabled: bool = startup.recall_enabled
+    let recall_rt = startup.recall_runtime
     let attachments_root: str = startup.attachments_root.clone()
     let host_line: Option<str> = startup.host_line.clone()
 
@@ -5736,13 +5904,15 @@ pub fn main() -> u8 {
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
             writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
-            writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
+            writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone(), recall_enabled, cwd: cwd.clone() }),
             writ.session.FileSession(session_cfg),
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
             writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
+            writ.store.SqliteRecallStore(store_path.clone()),
+            writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
             if startup.describe {
@@ -5752,7 +5922,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
+                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, startup.resume_picker),
                 }
             }
         }
@@ -5781,6 +5951,8 @@ pub fn main() -> u8 {
             writ.core.PiSummarizer,
             writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
+            writ.store.SqliteRecallStore(store_path.clone()),
+            writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
             if startup.describe {
@@ -5790,7 +5962,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
+                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, startup.resume_picker),
                 }
             }
         }
@@ -5813,13 +5985,15 @@ pub fn main() -> u8 {
             writ.background.BackgroundTools(writ.background.JobsConfig { cwd: cwd.clone(), dir: jobs_dir.clone(), enabled: enable_bg }),
             writ.subagent.SubagentTools(writ.subagent.SubagentConfig { enabled: enable_subagent }),
             writ.mcp.McpTools(writ.mcp.McpConfig { cwd: cwd.clone(), config_path: mcp_path.clone(), enabled: enable_mcp }),
-            writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone() }),
+            writ.codemode.CodeModeTools(writ.codemode.CodeModeConfig { enabled: enable_codemode, allowlist: codemode_allow.clone(), recall_enabled, cwd: cwd.clone() }),
             writ.session.FileSession(session_cfg),
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
             writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
+            writ.store.SqliteRecallStore(store_path.clone()),
+            writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
             if startup.describe {
@@ -5829,7 +6003,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
+                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, startup.resume_picker),
                 }
             }
         }
@@ -5853,6 +6027,8 @@ pub fn main() -> u8 {
             writ.core.PiSummarizer,
             writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
+            writ.store.SqliteRecallStore(store_path.clone()),
+            writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
             if startup.describe {
@@ -5862,9 +6038,13 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
+                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, startup.resume_picker),
                 }
             }
         }
     }
+}
+
+fn flush_session_search_followup(mut s: State, sink: std.sync.Sink<Job>) {
+    if s.session_search_dirty && !s.session_search_busy { schedule_session_text_search(mut s, sink) }
 }

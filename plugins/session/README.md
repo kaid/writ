@@ -40,15 +40,18 @@ overrides the directory.
 
 ```sh
 ./writ                        # new session (file appears on first message: sess-<timestamp>.jsonl)
-./writ --resume               # resume the latest session file (-r is an alias)
-./writ --resume <id>          # resume a named session
-./writ -r <id>                # short alias for resume
+./writ --resume               # open the interactive session picker (-r is an alias)
+./writ --resume <id>          # resume a named session directly
+./writ -r <id>                # short alias for direct resume
 ./writ --session <id>         # use a specific session id
 ./writ sessions               # list saved sessions with message counts (CLI)
 ```
 
-In the TUI: `/sessions` lists sessions (current marked), `/resume <id>` switches to a saved
-session and restores its transcript, `/new` starts a fresh session (its file appears on the first message), `/compact` summarizes
+In the TUI: `/sessions` and bare `/resume` open the searchable session picker (current marked,
+with first-prompt previews; type to fuzzy-match id, prompt, or path, `Enter` resumes, `Ctrl+N` starts a new
+session, and `Esc` closes). In the `writ -r` startup picker, `Esc`/`Ctrl-C` cancels and exits.
+`/resume <id>` switches directly to a saved session and restores its transcript, `/new` starts a
+fresh session (its file appears on the first message), `/compact` summarizes
 the conversation, `/clear` empties the current session.
 
 A resumed session restores its projected messages into the transcript on startup. `/clear`

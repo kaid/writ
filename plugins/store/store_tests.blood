@@ -286,3 +286,20 @@ test "job_schema_version only reads: a fresh path reports 0 and is not stamped" 
         assert job_schema_version(db_path) == SCHEMA_VERSION
     }
 }
+
+test "sessions cwd column migrates legacy databases and never overwrites known cwd with empty" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-store-cwd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "legacy.db")
+        let raw = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move raw)
+        let _ = raw.exec("CREATE TABLE sessions(id TEXT PRIMARY KEY, path TEXT NOT NULL, messages INTEGER NOT NULL, tokens INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL)")?
+        upsert_session(db_path, StoredSession { id: "a", path: "/s/a.jsonl", messages: 2u64, cwd: "/work/a" })?
+        upsert_session(db_path, StoredSession { id: "a", path: "/s/a.jsonl", messages: 3u64, cwd: "" })?
+        let rows = list_sessions(db_path)?
+        assert rows.len() == 1u64
+        assert rows[0].cwd == "/work/a"
+        assert rows[0].messages == 3u64
+    }
+}

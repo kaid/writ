@@ -30,6 +30,7 @@ plugins/background/   writ.background background job registry (writ.core.Jobs) +
 plugins/subagent/     writ.subagent one-shot focused subagent tool
 plugins/mcp/          writ.mcp      stdio MCP client tools (mcp__<server>__<tool>)
 plugins/codemode/     writ.codemode Code Mode (crimsonjs sandbox) + lazy tool/MCP catalog
+plugins/recall/       writ.recall  Blood mcut/lexf + cross-session FTS5 recall engine
 plugins/crimsonjs/    crimsonjs      Blood-native JavaScript subset engine (arena heap + bytecode VM)
 tui/                  writ.tui      terminal frontend plugin (entry: writ.tui.main)
 ```
@@ -135,9 +136,13 @@ blood build writ.tui.main -o ./writ
 
 ```sh
 writ sessions     # list saved sessions with message counts
+writ recall "数据库迁移"   # full-text search saved history (JSON; includes compacted-away text)
+writ recall --project "MCP 配置"  # prefer sessions from the current workspace (project scope)
+scripts/install-mcut-model.sh sm  # optional Blood mcut zh model (without it recall uses fallback)
 writ plugins      # table of compiled-in manifests (id/kind/version/provides/requires)
 writ profile      # print the active profile JSON
-writ -r           # resume the latest session (alias: --resume)
+writ -r           # open searchable session picker (alias: --resume)
+writ -r <id>      # resume a named session directly
 writ --help
 ```
 

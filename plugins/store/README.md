@@ -5,8 +5,11 @@ SQLite-backed metadata and cache persistence for writ. This is a shared library 
 remains the canonical conversation truth; `writ.store` owns derived, rebuildable metadata:
 
 - `model_cache_meta` / `model_cache`: provider model catalog snapshots keyed by `(provider, model)`, including label, `context_window` and input modalities.
-- `sessions`: derived session index (`id`, path, message count, token estimate, update time).
+- `sessions`: derived session index (`id`, path, message count, token estimate, update time, workspace `cwd` added via additive migration; empty cwd updates preserve a known cwd).
 - `session_prefs`: per-session provider/model/effort preferences.
+- `recall_sources`, `recall_docs`, `recall_fts`: rebuildable cross-session FTS5 history index
+  (`SqliteRecallStore` implements `writ.core.RecallStore`; document rows have AUTOINCREMENT ids
+  and external-content FTS5 insert/delete triggers).
 
 The default database path is `WRIT_STORE_DB` or `$HOME/.writ/writ.db`. Callers pass an explicit
 path so tests can use an isolated temporary directory. `bsqlite` is a pure-Blood SQLite 3

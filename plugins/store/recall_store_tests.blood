@@ -1,0 +1,35 @@
+namespace writ.store
+
+test "sqlite recall store indexes replaces and queries FTS5 rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-recall-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "recall.db")
+        provide { SqliteRecallStore(db_path) } {
+            let src = writ.core.RecallSource { path: "/s/a.jsonl", session_id: "a", mtime_ns: 10u64, size_bytes: 100u64, last_seq: 2u64 }
+            assert writ.core.RecallStore.replace_source(src, [
+                writ.core.RecallDoc { seq: 1u64, role: "user", text: "数据库 索引 优化", exact_tokens: "数据库 索引 优化", broad_tokens: "数据 数据库 索引 优化" },
+                writ.core.RecallDoc { seq: 2u64, role: "assistant", text: "使用 btree 索引", exact_tokens: "使用 btree 索引", broad_tokens: "使用 btree 索引" },
+            ])
+            let hits = writ.core.RecallStore.search_fts("\"数据库\"", 10u64, "", [])
+            assert hits.len() >= 1u64
+            assert hits[0].session_id == "a"
+            match writ.core.RecallStore.source("/s/a.jsonl") {
+                .Some(v) => assert v.last_seq == 2u64,
+                .None => assert false,
+            }
+            let ctx = writ.core.RecallStore.context_range("/s/a.jsonl", 1u64, 3u64, 10u64)
+            assert ctx.len() == 2u64
+            let src2 = writ.core.RecallSource { path: "/s/a.jsonl", session_id: "a", mtime_ns: 20u64, size_bytes: 120u64, last_seq: 2u64 }
+            assert writ.core.RecallStore.replace_source(src2, [
+                writ.core.RecallDoc { seq: 2u64, role: "user", text: "全新火箭关键词", exact_tokens: "全新 火箭 关键词", broad_tokens: "全新 火箭 关键词" },
+            ])
+            let updated_hits = writ.core.RecallStore.search_fts("\"火箭\"", 10u64, "", [])
+            assert updated_hits.len() == 1u64
+            assert updated_hits[0].seq == 2u64
+            assert writ.core.RecallStore.remove_source("/s/a.jsonl")
+            assert writ.core.RecallStore.search_fts("\"数据库\"", 10u64, "", []).len() == 0u64
+            assert writ.core.RecallStore.source("/s/a.jsonl") is .None
+        }
+    }
+}

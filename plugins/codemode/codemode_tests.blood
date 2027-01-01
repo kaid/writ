@@ -64,7 +64,7 @@ test "crimsonjs sandbox executes async code and basic output" {
 }
 
 test "codemode hides MCP schemas from provider specs and calls base tools through JS" {
-    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { writ.core.NoRecall, writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let specs = writ.core.Tools.specs()
         let has_codemode = false
         for s in specs {
@@ -80,7 +80,7 @@ test "codemode hides MCP schemas from provider specs and calls base tools throug
 }
 
 test "codemode discovers MCP tools lazily with compact signatures" {
-    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { writ.core.NoRecall, writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let hits: str = run_code("const hits = await searchTools('invoices'); return hits.map(h => h.name + '|' + h.signature).join('\\n');")
         assert hits.contains("mcp__virtual__list_invoices")
         assert hits.contains("list_invoices(account_slug: string") || hits.contains("mcp__virtual__list_invoices(account_slug: string")
@@ -101,7 +101,7 @@ test "codemode discovers MCP tools lazily with compact signatures" {
 }
 
 test "codemode host store persists across script calls" {
-    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { writ.core.NoRecall, writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let first: str = run_code("await store('k', {n: 7}); return (await load('k')).n;")
         assert first.contains("7")
         let second: str = run_code("return await load('k');")
@@ -110,7 +110,7 @@ test "codemode host store persists across script calls" {
 }
 
 test "codemode inner-call allowlist blocks unlisted tools while allowing listed ones" {
-    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true, allowlist: "echo,mcp__virtual__get_*" }) } {
+    provide { writ.core.NoRecall, writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, CodeModeTools(CodeModeConfig { enabled: true, allowlist: "echo,mcp__virtual__get_*" }) } {
         let ok: str = run_code("return await tools.echo({text: 'yes'});")
         assert ok.contains("echo:")
         let denied: str = run_code("try { await tools.mcp__virtual__list_invoices({account_slug: 'x'}); return 'unexpected'; } catch (e) { return String(e.message || e); }")
@@ -131,6 +131,7 @@ test "run_in_background queues a data-only task and the runner's foreground path
         TestSessionControl,
         writ.core.DefaultInbox, writ.background.LocalJobs(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-cm-jobs" }),
         writ.background.QueueJobRunner(),
+        writ.core.NoRecall,
         CodeModeTools(CodeModeConfig { enabled: true }),
         writ.background.BackgroundTools(writ.background.JobsConfig { cwd: "/tmp", dir: "/tmp/writ-cm-jobs" }),
     } {
@@ -167,7 +168,7 @@ test "run_in_background queues a data-only task and the runner's foreground path
 }
 
 test "run_in_background is rejected when no job registry or runner is composed" {
-    provide { std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { writ.core.NoRecall, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let res = writ.core.Tools.call(writ.core.ToolCall {
             id: "s",
             name: "codemode",
@@ -194,7 +195,7 @@ layer UnicodeCatalogTools: writ.core.Tools {
 }
 
 test "codemode serializes UTF-8 summaries, notes, and non-ASCII objects without trapping" {
-    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, UnicodeCatalogTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+    provide { writ.core.NoRecall, writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, UnicodeCatalogTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
         let direct = writ.core.Tools.call(writ.core.ToolCall { id: "u0", name: "codemode", arguments: r#"{"code":"return { s: '中文 — … 😀' };"}"# })
         assert !direct.is_error
         assert direct.content.contains("中文 — … 😀")
@@ -206,5 +207,49 @@ test "codemode serializes UTF-8 summaries, notes, and non-ASCII objects without 
         assert desc.contains("Script completed")
         assert desc.contains("搜索查询")
         assert desc.contains("标准")
+    }
+}
+
+layer FakeRecallService: writ.core.Recall {
+    fn search(q: writ.core.RecallQuery) -> writ.core.RecallResult {
+        writ.core.RecallResult {
+            hits: [writ.core.RecallHit { session_id: "old-1", path: "/tmp/old-1.jsonl", seq: 7u64, role: "user", snippet: "found:${q.query}" }],
+            indexed_sessions: 3u64,
+            tokenizer: "fake-mcut",
+        }
+    }
+    fn context(req: writ.core.RecallContextRequest) -> writ.core.RecallContext {
+        writ.core.RecallContext { session_id: req.session_id.clone(), path: req.path.clone(), messages: [writ.core.RecallMessage { seq: req.seq, role: "assistant", text: "surrounding context" }] }
+    }
+    fn sync(max_sessions: u64) -> u64 { let _ = max_sessions; 0u64 }
+}
+
+test "preloaded read-only recall works in Code Mode without provider ToolSpec exposure" {
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, FakeRecallService, CodeModeTools(CodeModeConfig { enabled: true }) } {
+        for s in writ.core.Tools.specs() {
+            assert s.name != "recall" && s.name != "recall_search" && !s.name.starts_with("mcp__writ_recall")
+        }
+        let found: str = run_code("const r = await recall.search({ query: '历史决策', limit: 3 }); const c = await recall.context({ session_id: r.hits[0].session_id, seq: r.hits[0].seq }); return r.tokenizer + '|' + r.hits[0].snippet + '|' + c.messages[0].text;")
+        assert found.contains("fake-mcut|found:历史决策|surrounding context")
+    }
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, FakeRecallService, CodeModeTools(CodeModeConfig { enabled: true, allowlist: "echo" }) } {
+        let denied: str = run_code("try { await recall.search({ query: 'x' }); return 'unexpected'; } catch (e) { return String(e.message || e); }")
+        assert denied.contains("not allowed") || denied.contains("recall")
+        assert denied.contains("recall")
+    }
+}
+
+layer ProjectCwdRecall: writ.core.Recall {
+    fn search(q: writ.core.RecallQuery) -> writ.core.RecallResult {
+        writ.core.RecallResult { hits: [writ.core.RecallHit { session_id: "x", snippet: "${q.scope}|${q.cwd}" }] }
+    }
+    fn context(req: writ.core.RecallContextRequest) -> writ.core.RecallContext { let _ = req; writ.core.RecallContext {} }
+    fn sync(max_sessions: u64) -> u64 { let _ = max_sessions; 0u64 }
+}
+
+test "recall project scope receives host workspace cwd automatically" {
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, FakeBaseTools, ProjectCwdRecall, CodeModeTools(CodeModeConfig { enabled: true, cwd: "/workspace/project-x" }) } {
+        let out: str = run_code("const r = await recall.search({ query: 'x', scope: 'project' }); return r.hits[0].snippet;")
+        assert out.contains("project|/workspace/project-x")
     }
 }

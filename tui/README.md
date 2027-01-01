@@ -146,11 +146,13 @@ before releasing channels and shared flags.
   renders the button/modal and queues `Job.Rewind`.
 - **Slash commands** (whitelist only; any other `/...` text, such as an absolute path, is sent
   as a normal prompt): `/help`, `/info`, `/model`, `/model <id> [effort]`, `/effort`, `/approve`,
-  `/sessions`, `/jobs`, `/resume <id>`, `/new`, `/compact`, `/clear`, `/quit`. `/info` opens a
+  `/sessions`, `/jobs`, `/resume [id]`, `/new`, `/compact`, `/clear`, `/quit`. `/info` opens a
   scrollable session-info panel with the session id, model, context occupancy, message count,
   cwd, approval mode and loaded plugins (the handler no longer prints the session id or plugin
   list in the header). On exit, writ prints a resume hint using the current session id:
-  `resume: writ -r <id>  (or writ --resume <id>)`; `-r` and `--resume` are both accepted.
+  `resume: writ -r <id>  (or writ --resume <id>)`. Passing the id resumes directly; bare
+  `writ -r` / `writ --resume` opens the searchable session picker at startup (cancel with `Esc`
+  or `Ctrl-C` to exit without creating a session file).
 - **Slash completion**: typing `/...` (a command name without arguments) shows a suggestion
   list below the prompt; `↑↓` moves the selection, `Tab` completes it, and `Enter` applies and
   runs the highlighted match (the first match by default) when the command name is unfinished.
@@ -158,8 +160,12 @@ before releasing channels and shared flags.
   normal prompt).
 - **Panels below the prompt**: `/model`, `/effort`, `/sessions` and `/jobs` open a panel directly
   under the input row (pi-style, not a floating overlay) with `↑↓`/`jk` selection (also
-  `PgUp`/`PgDn` and mouse wheel), `Enter` to act, `n` for a new session in the sessions panel,
-  `Esc`/`q` to close. The transcript viewport shrinks accordingly while a panel or suggestion
+  `PgUp`/`PgDn` and mouse wheel), `Enter` to act, `Ctrl+N` for a new session in the searchable sessions panel,
+  `Esc`/`q` to close. The `/sessions` and `/resume` panels instead use the input row as a live
+  search box: local multi-term fuzzy matches over id/first prompt/path appear immediately, and
+  async full-text recall then reorders to matching sessions with the matched message snippet in
+  the detail row (so `j`/`k`/`q` type into the query; navigate with arrow keys/PgUp/PgDn/wheel,
+  close with `Esc`; stale worker responses are ignored by generation/query checks). The transcript viewport shrinks accordingly while a panel or suggestion
   list is visible. The `/jobs` panel lists the current session's jobs with kind, status, elapsed
   time, exit code/detail and label; the focused row shows a bounded tail of the job's output
   under the list. `Enter` is a two-step kill (it arms on the first press, and a second press

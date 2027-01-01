@@ -77,7 +77,7 @@ test "typing and Enter queues the prompt in the inbox, wakes the worker, and the
             .Wake { cwd } => cwd == "/work",
             .Reset => false,
             .SetModel { .. } => false,
-            .ListSessions => false,
+            .ListSessions => false, .SearchSessionsText { .. } => false,
             .Resume { .. } => false,
             .NewSession => false,
             .Compact => false,
@@ -262,7 +262,7 @@ test "worker task runs the core loop from the inbox and reports through the ui c
             .Usage { .. } => false,
             .ModelUsage { .. } => false,
             .JobsLoaded { .. } => false,
-            .SessionsLoaded { .. } => false,
+            .SessionsLoaded { .. } => false, .SessionTextSearchDone { .. } => false,
             .ModelsLoaded { .. } => false,
             .ProvidersLoaded { .. } => false,
             .JobFinished { .. } => false,
@@ -320,9 +320,9 @@ test "slash commands handle help, model, unknown, clear and quit" {
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     // /model, the prompt Wake, and the mid-turn steer (no extra job), then /clear.
     assert queued.len() == 3u64
-    let models = match queued[0] { .ListModels => true, .Wake { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
-    let path_wake = match queued[1] { .Wake { .. } => true, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
-    let has_reset = match queued[2] { .Reset => true, .Wake { .. } => false, .SetModel { .. } => false, .ListSessions => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let models = match queued[0] { .ListModels => true, .Wake { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let path_wake = match queued[1] { .Wake { .. } => true, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let has_reset = match queued[2] { .Reset => true, .Wake { .. } => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
     assert models && path_wake && has_reset
 }
 
@@ -392,7 +392,7 @@ test "/model with arguments queues a switch and ModelChanged updates the header"
         .SetModel { spec } => spec == "deepseek-v4.1-flash high",
         .Wake { .. } => false,
         .Reset => false,
-        .ListSessions => false,
+        .ListSessions => false, .SearchSessionsText { .. } => false,
         .Resume { .. } => false,
         .NewSession => false,
         .Compact => false,
@@ -499,6 +499,113 @@ test "session and compact slash commands queue jobs and UI updates handle them" 
     let j2 = match queued[2] { .NewSession => true, _ => false }
     let j3 = match queued[3] { .Compact => true, _ => false }
     assert j0 && j1 && j2 && j3
+}
+
+test "session picker searches prompts, and startup Esc cancels while slash Esc closes" {
+    let jobs = std.sync.Channel.new<Job>(8)
+    let sink = jobs.sink()
+    let startup = State {
+        cwd: "/work",
+        input: tui.TextInputState.multiline(),
+        panel: .Sessions,
+        panel_loading: true,
+        resume_picker_exit: true,
+    }
+    assert on_ui(mut startup, UiMsg.SessionsLoaded { sessions: [
+        writ.core.SessionInfo { id: "alpha", path: "/data/alpha.jsonl", messages: 2u64, preview: "Fix login redirect" },
+        writ.core.SessionInfo { id: "beta", path: "/data/beta.jsonl", messages: 4u64, preview: "数据库索引优化" },
+        writ.core.SessionInfo { id: "gamma", path: "/work/gamma.jsonl", messages: 1u64, preview: "release notes" },
+    ] }) is .Redraw
+    assert startup.panel_items.len() == 3u64
+    let app = tui.TestApp.new<UiMsg>(80u16, 24u16)
+    app.draw { mut v => draw(mut startup, mut v) }
+    assert app.contains("Search id, prompt or path...")
+
+    startup.input.set_text("数据库")
+    rebuild_search_panel(mut startup, true)
+    assert startup.panel_items.len() == 1u64
+    assert startup.panel_items[0].value == "beta"
+    assert on_event(mut startup, key('q'), b"q", sink) is .Redraw
+    assert startup.panel is .Sessions
+    assert on_event(mut startup, key('n'), b"n", sink) is .Redraw
+    assert startup.panel is .Sessions
+    assert startup.input.text().contains("n")
+    // No match remains, Esc from the startup picker exits rather than exposing a blank chat.
+    assert startup.panel_items.len() == 0u64
+    assert on_event(mut startup, key(terminal.KEY_ESCAPE), b"", sink) is .Quit
+
+    let normal = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    normal.input.set_text("/resume")
+    assert on_event(mut normal, key(terminal.KEY_ENTER), b"", sink) is .Redraw
+    assert normal.panel is .Sessions
+    assert !normal.resume_picker_exit
+    assert on_event(mut normal, key(terminal.KEY_ESCAPE), b"", sink) is .Redraw
+    assert normal.panel is .None
+
+    std.sync.Sink.release(move sink)
+    let _ = std.sync.Channel.into_vec<Job>(move jobs)
+}
+
+test "session panel merges async full-text hits by session and ignores stale responses" {
+    let jobs = std.sync.Channel.new<Job>(4)
+    let sink = jobs.sink()
+    let state = State {
+        cwd: "/work",
+        input: tui.TextInputState.multiline(),
+        panel: .Sessions,
+        panel_all_items: [
+            PanelItem { label: "a 2 messages", value: "a", detail: "/data/a.jsonl" },
+            PanelItem { label: "b 3 messages", value: "b", detail: "/data/b.jsonl" },
+        ],
+    }
+    state.panel_items = state.panel_all_items.clone()
+    state.input.set_text("compaction")
+    schedule_session_text_search(mut state, sink)
+    let seq: u64 = state.session_search_seq
+    // Stale result must not replace current local query rows.
+    assert on_ui(mut state, UiMsg.SessionTextSearchDone {
+        query: "compaction", seq: seq - 1u64,
+        hits: [writ.core.RecallHit { session_id: "a", seq: 2u64, snippet: "stale" }],
+    }) is .Redraw
+    assert state.panel_items[0].detail.contains("a.jsonl")
+    // Full-text results can include a session missing from the cached session list too.
+    assert on_ui(mut state, UiMsg.SessionTextSearchDone {
+        query: "compaction", seq,
+        hits: [
+            writ.core.RecallHit { session_id: "b", seq: 9u64, snippet: "compaction 前保留了根因" },
+            writ.core.RecallHit { session_id: "b", seq: 10u64, snippet: "second chunk from same session" },
+            writ.core.RecallHit { session_id: "external", seq: 4u64, snippet: "external compaction note" },
+        ],
+    }) is .Redraw
+    assert state.panel_items.len() == 2u64
+    assert state.panel_items[0].value == "b"
+    assert state.panel_items[0].detail.contains("根因")
+    assert state.panel_items[1].value == "external"
+    std.sync.Sink.release(move sink)
+    let queued = std.sync.Channel.into_vec<Job>(move jobs)
+    assert queued.len() == 1u64
+    let matched = match queued[0] { .SearchSessionsText { query, seq: qseq } => query == "compaction" && qseq == seq, _ => false }
+    assert matched
+
+    // Rapid follow-up edits coalesce instead of queuing one job per keystroke.
+    let state2 = State { cwd: "/work", input: tui.TextInputState.multiline(), panel: .Sessions }
+    let jobs2 = std.sync.Channel.new<Job>(4)
+    let sink2 = jobs2.sink()
+    state2.input.set_text("one")
+    schedule_session_text_search(mut state2, sink2)
+    state2.input.set_text("two")
+    schedule_session_text_search(mut state2, sink2)
+    state2.input.set_text("three")
+    schedule_session_text_search(mut state2, sink2)
+    assert state2.session_search_dirty
+    assert on_ui(mut state2, UiMsg.SessionTextSearchDone { query: "one", seq: 1u64, hits: [] }) is .Redraw
+    flush_session_search_followup(mut state2, sink2)
+    assert !state2.session_search_dirty && state2.session_search_busy
+    std.sync.Sink.release(move sink2)
+    let q2 = std.sync.Channel.into_vec<Job>(move jobs2)
+    assert q2.len() == 2u64
+    let last_q = match q2[1] { .SearchSessionsText { query, .. } => query, _ => "" }
+    assert last_q == "three"
 }
 
 test "Ctrl-E expands collapsed long tool output" {

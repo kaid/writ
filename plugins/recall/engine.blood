@@ -1,0 +1,519 @@
+namespace writ.recall
+
+pub struct RecallConfig {
+    pub session_dir: str = "",
+    pub model_path: str = "",
+    pub sync_batch: u64 = 16u64,
+}
+
+struct SessionFileInfo {
+    pub path: str = "",
+    pub session_id: str = "",
+    pub mtime_ns: u64 = 0u64,
+    pub size_bytes: u64 = 0u64,
+}
+
+struct ScoredCandidate {
+    pub cand: writ.core.RecallCandidate,
+    pub score: i64 = 0i64,
+    pub strict: bool = false,
+    pub picked: bool = false,
+}
+
+struct SelCount {
+    pub session_id: str = "",
+    pub count: u64 = 0u64,
+}
+
+const INDEX_VERSION: u64 = 5u64;
+
+fn recall_dir(config: RecallConfig) -> str needs { std.sys.Env } {
+    if config.session_dir.len() > 0u64 { return config.session_dir.clone() }
+    if std.sys.Env.var("WRIT_SESSION_DIR") is .Some(d) { return d }
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".writ/sessions")
+}
+
+fn load_segmenter_for(config: RecallConfig) -> SegModel needs { std.sys.Fs, std.sys.Env } { load_segmenter(config.model_path) }
+
+fn load_segmenter(model_path: str) -> SegModel needs { std.sys.Fs, std.sys.Env } {
+    let explicit: str = if model_path.len() > 0u64 { model_path } else { std.sys.Env.var("WRIT_MCUT_MODEL") ?? "" }
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    let candidates: Vec<str> = if explicit.len() > 0u64 {
+        [explicit]
+    } else {
+        [
+            std.path.join(home, ".writ/models/mcut_zh.mcut"),
+            std.path.join(home, ".writ/models/mcut_zh_sm.mcut"),
+            std.path.join(home, ".writ/share/mcut/model.mcut"),
+        ]
+    }
+    for path in candidates {
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let loaded: Option<McutModel> = try {
+            let raw = std.sys.Fs.read(path)?
+            Option.Some(mcut_load(move raw)?)
+        } catch {
+            err => { let _ = err; Option.None }
+        }
+        if loaded is .Some(_) {
+            let model: McutModel = match loaded { .Some(m) => m, .None => McutModel { raw: [] } }
+            return SegModel { ready: true, model }
+        }
+    }
+    empty_seg_model()
+}
+
+fn file_mtime_and_size(path: str) -> (u64, u64) needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return (0u64, 0u64),
+    }
+    let ns: i64 = st.modified.ns
+    (if ns > 0i64 { ns.to_u64() } else { 0u64 }, st.len)
+}
+
+fn sort_files_desc(mut files: Vec<SessionFileInfo>) {
+    let i = 1u64
+    while i < files.len() {
+        let item: SessionFileInfo = files[i].clone()
+        let j = i
+        while j > 0u64 && files[j - 1u64].mtime_ns < item.mtime_ns {
+            files[j] = files[j - 1u64].clone()
+            j -= 1u64
+        }
+        files[j] = item.clone()
+        i += 1u64
+    }
+}
+
+fn list_session_files(dir: str) -> Vec<SessionFileInfo> needs { std.sys.Fs } {
+    let out: Vec<SessionFileInfo> = []
+    if dir.len() == 0u64 { return out }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for e in entries {
+        if !e.name.ends_with(".jsonl") { continue }
+        let path: str = std.path.join(dir, e.name)
+        let stats = file_mtime_and_size(path)
+        let stem: str = e.name[0u64..e.name.len() - 6u64].clone()
+        out.push(SessionFileInfo { path, session_id: stem, mtime_ns: stats.0, size_bytes: stats.1 })
+    }
+    sort_files_desc(mut out)
+    out
+}
+
+fn find_source(rows: Vec<writ.core.RecallSource>, path: str) -> Option<writ.core.RecallSource> {
+    for row in rows { if row.path == path { return Option.Some(row.clone()) } }
+    Option.None
+}
+
+fn has_file(files: Vec<SessionFileInfo>, path: str) -> bool {
+    for f in files { if f.path == path { return true } }
+    false
+}
+
+fn clean_index_text(text: str, max_bytes: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == 0u32 { continue }
+        if cp == 13u32 { continue }
+        let one: str = cp_text(cp)
+        if out.len() + one.len() > max_bytes { break }
+        out.push_str(one)
+    }
+    out.into_str_lossy()
+}
+
+fn cp_text(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp)
+    b.into_str_lossy()
+}
+
+fn role_name(role: writ.core.Role) -> str {
+    match role { .User => "user", .Assistant => "assistant", .Tool => "tool", .System => "system" }
+}
+
+fn cwd_tag(cwd: str) -> str {
+    if cwd.len() == 0u64 { return "zzcwdunknown" }
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let hash = fnv_cwd(cwd, 0u64, h)
+    let digits: str = "0123456789abcdef"
+    let bytes: Vec<u8> = []
+    for shift in 0..16u64 {
+        let nibble: u64 = (hash >> ((15u64 - shift) * 4u64)) & 15u64
+        bytes.push(digits.byte(nibble))
+    }
+    let hex: str = std.text.from_utf8_lossy(bytes.view_of())
+    "zzcwd${hex}"
+}
+
+fn fnv_cwd(text: str, at: u64, acc: u64) -> u64 {
+    if at >= text.len() { return acc }
+    fnv_cwd(text, at + 1u64, (acc ^ text.byte(at).to_u64()).wrapping_mul(0x100_0000_01B3u64))
+}
+
+fn build_docs(path: str, cwd: str, seg: SegModel, max_doc_bytes: u64) -> (Vec<writ.core.RecallDoc>, u64) needs { std.sys.Fs } {
+    let out: Vec<writ.core.RecallDoc> = []
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return (out, 0u64),
+        std.Malformed { .. } => return (out, 0u64),
+    }
+    let last_seq = 0u64
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        let ev: writ.core.SessionEvent = try {
+            std.json.decode<writ.core.SessionEvent>(trimmed)?
+        } catch {
+            std.json.Bad { .. } => continue,
+        }
+        if ev.seq > last_seq { last_seq = ev.seq }
+        if ev.kind != writ.core.EVENT_MESSAGE { continue }
+        match ev.message {
+            .None => (),
+            .Some(m) => {
+                let role: str = role_name(m.role)
+                if role == "system" { continue }
+                // Background completion notices are injected with role=User, source=job; their
+                // verbose machine envelopes otherwise masquerade as human-authored prompts.
+                if m.source == "job" { continue }
+                if m.content.trim().len() == 0u64 { continue }
+                let cap: u64 = if role == "tool" { std.num.min<u64>(max_doc_bytes, 8192u64) } else { max_doc_bytes }
+                let body: str = clean_index_text(m.content, cap)
+                if body.trim().len() == 0u64 { continue }
+                let streams: TokenStreams = token_streams(body, seg)
+                if streams.exact.len() == 0u64 && streams.broad.len() == 0u64 { continue }
+                let role_tag: str = if role == "tool" { "zztoolonly" } else { "zzkeep" }
+                let ctag: str = cwd_tag(cwd)
+                out.push(writ.core.RecallDoc { seq: ev.seq, role, text: body, exact_tokens: "${streams.exact} ${role_tag} ${ctag}", broad_tokens: "${streams.broad} ${role_tag} ${ctag}" })
+            },
+        }
+    }
+    (out, last_seq)
+}
+
+fn session_cwd_for(path: str) -> str needs { writ.core.SessionMetadata } {
+    for entry in writ.core.SessionMetadata.list() { if entry.path == path && entry.cwd.len() > 0u64 { return entry.cwd.clone() } }
+    ""
+}
+
+fn index_source_now(file: SessionFileInfo, seg: SegModel) -> bool needs { writ.core.RecallStore, writ.core.SessionMetadata, std.sys.Fs } {
+    let built = build_docs(file.path, session_cwd_for(file.path), seg, 16384u64)
+    let source = writ.core.RecallSource {
+        path: file.path.clone(), session_id: file.session_id.clone(), mtime_ns: file.mtime_ns,
+        size_bytes: file.size_bytes, last_seq: built.1, version: INDEX_VERSION,
+    }
+    writ.core.RecallStore.replace_source(source, built.0)
+}
+
+fn source_stale(file: SessionFileInfo, old: Option<writ.core.RecallSource>) -> bool {
+    match old {
+        .None => true,
+        .Some(c) => c.version != INDEX_VERSION || c.mtime_ns != file.mtime_ns || c.size_bytes != file.size_bytes,
+    }
+}
+
+fn sync_sources(dir: str, seg: SegModel, max_sessions: u64, prune: bool) -> (u64, u64) needs { writ.core.RecallStore, writ.core.SessionMetadata, std.sys.Fs } {
+    let files: Vec<SessionFileInfo> = list_session_files(dir)
+    if prune {
+        let old_sources: Vec<writ.core.RecallSource> = writ.core.RecallStore.sources()
+        for old in old_sources {
+            if !has_file(files, old.path) { let _ = writ.core.RecallStore.remove_source(old.path) }
+        }
+    }
+    let old_sources: Vec<writ.core.RecallSource> = writ.core.RecallStore.sources()
+    let dirty: Vec<SessionFileInfo> = []
+    for f in files {
+        if source_stale(f, find_source(old_sources, f.path)) { dirty.push(f.clone()) }
+    }
+    let cap: u64 = if max_sessions == 0u64 { 64u64 } else { max_sessions }
+    let rebuilt = 0u64
+    for i in 0..dirty.len() {
+        if i >= cap { break }
+        if index_source_now(dirty[i].clone(), seg) { rebuilt += 1u64 }
+    }
+    let pending: u64 = if rebuilt >= dirty.len() { 0u64 } else { dirty.len() - rebuilt }
+    (rebuilt, pending)
+}
+
+fn find_substr(text: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 { return Option.None }
+    try {
+        Option.Some(text.find(needle)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+fn clip_boundary(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let end: u64 = text.floor_char_boundary(max_bytes)
+    "${text[0u64..end]}…"
+}
+
+fn make_snippet(text: str, literal: str) -> str {
+    let flat: str = text.replace("\n", " ").replace("\r", " ")
+    let lower_text: str = std.text.ascii_lower_str(flat)
+    let lower_needle: str = std.text.ascii_lower_str(literal)
+    let pos_opt: Option<u64> = find_substr(lower_text, lower_needle)
+    if pos_opt is .Some(_) {
+        let pos: u64 = match pos_opt { .Some(v) => v, .None => 0u64 }
+        let start: u64 = if pos > 120u64 { text.floor_char_boundary(pos - 120u64) } else { 0u64 }
+        let end: u64 = text.floor_char_boundary(std.num.min<u64>(flat.len(), start + 420u64))
+        let body: str = flat[start..end].clone()
+        let pre: str = if start > 0u64 { "…" } else { "" }; let suffix: str = if end < flat.len() { "…" } else { "" }; return "${pre}${body}${suffix}"
+    }
+    clip_boundary(flat, 300u64)
+}
+
+fn candidate_score(c: writ.core.RecallCandidate, strict_hit: bool, literal: str, terms: Vec<str>, bonus: i64) -> i64 {
+    let norm_text: str = std.text.ascii_lower_str(c.text)
+    let norm_q: str = std.text.ascii_lower_str(literal)
+    let coverage = 0u64
+    for term in terms { if term.len() > 0u64 && norm_text.contains(std.text.ascii_lower_str(term)) { coverage += 1u64 } }
+    let tier: i64 = (coverage.to_i64() * 5000i64) + (if strict_hit { 1200i64 } else { 0i64 })
+    if norm_q.len() > 0u64 && norm_text.contains(norm_q) { tier += 14000i64 }
+    let role_boost: i64 = if c.role == "user" { 900i64 } else if c.role == "assistant" { 300i64 } else { 0i64 }
+    let bm: i64 = ((0.0 - c.bm25) * 40.0).to_i64()
+    tier + role_boost + bm + bonus
+}
+
+fn add_merged(mut list: Vec<ScoredCandidate>, cands: Vec<writ.core.RecallCandidate>, is_strict: bool, literal: str, terms: Vec<str>, bonus: i64) {
+    for c in cands {
+        let sc: i64 = candidate_score(c, is_strict, literal, terms, bonus)
+        let found: bool = for i in 0..list.len() {
+            if list[i].cand.path == c.path && list[i].cand.seq == c.seq {
+                if is_strict { list[i].strict = true }
+                if sc > list[i].score { list[i].score = sc }
+                break true
+            }
+        } else { false }
+        if !found {
+            list.push(ScoredCandidate { score: sc, cand: c.clone(), strict: is_strict })
+        }
+    }
+}
+
+fn sort_scored(mut list: Vec<ScoredCandidate>) {
+    let i = 1u64
+    while i < list.len() {
+        let item: ScoredCandidate = list[i].clone()
+        let j = i
+        while j > 0u64 {
+            let a: i64 = list[j - 1u64].score
+            if a > item.score { break }
+            if a == item.score && list[j - 1u64].cand.updated_at_ns >= item.cand.updated_at_ns { break }
+            list[j] = list[j - 1u64].clone()
+            j -= 1u64
+        }
+        list[j] = item.clone()
+        i += 1u64
+    }
+}
+
+fn quote_match(text: str) -> str {
+    let clean: str = text.replace("\"", "").trim().clone()
+    if clean.len() == 0u64 { return "" }
+    "\"${clean}\""
+}
+
+fn find_or_index_session_id(dir: str, session_id: str, seg: SegModel) -> str needs { writ.core.RecallStore, writ.core.SessionMetadata, std.sys.Fs } {
+    if session_id.len() == 0u64 { return "" }
+    let files: Vec<SessionFileInfo> = list_session_files(dir)
+    for f in files {
+        if f.session_id == session_id {
+            let old: Option<writ.core.RecallSource> = writ.core.RecallStore.source(f.path)
+            if source_stale(f, old) { let _ = index_source_now(f, seg) }
+            return f.path.clone()
+        }
+    }
+    ""
+}
+
+fn collect_scored(strict_expr: str, plan: QueryPlan, query: writ.core.RecallQuery, target_session: str, cand_limit: u64, limit: u64, tags: Vec<str>, bonus: i64, mut merged: Vec<ScoredCandidate>) needs { writ.core.RecallStore } {
+    let strict_cands: Vec<writ.core.RecallCandidate> = writ.core.RecallStore.search_fts(strict_expr, cand_limit, target_session, tags)
+    add_merged(mut merged, strict_cands, true, plan.literal, plan.terms, bonus)
+    let tried: u64 = 0u64
+    for bq in plan.broad {
+        if tried >= 5u64 { break }
+        tried += 1u64
+        if bq == strict_expr { continue }
+        let broad_cands: Vec<writ.core.RecallCandidate> = writ.core.RecallStore.search_fts(bq, cand_limit, target_session, tags)
+        add_merged(mut merged, broad_cands, false, plan.literal, plan.terms, bonus)
+    }
+    if merged.len() == 0u64 && plan.bigram.len() > 0u64 {
+        let bg_cands: Vec<writ.core.RecallCandidate> = writ.core.RecallStore.search_fts(plan.bigram, cand_limit, target_session, tags)
+        add_merged(mut merged, bg_cands, false, plan.literal, plan.terms, bonus)
+    }
+}
+
+fn local_recall_search(dir: str, seg: SegModel, sync_cap: u64, query: writ.core.RecallQuery) -> writ.core.RecallResult needs { writ.core.RecallStore, writ.core.SessionMetadata, std.sys.Fs } {
+    let synced = sync_sources(dir, seg, sync_cap, true)
+    let limit: u64 = if query.limit == 0u64 { 8u64 } else { std.num.min<u64>(query.limit, 50u64) }
+    let target_session: str = if query.session_id.len() > 0u64 { query.session_id.clone() } else { "" }
+    let plan: QueryPlan = build_query_plan(query.query, seg)
+    let strict_expr: str = if plan.strict.len() > 0u64 { plan.strict } else { quote_match(canonical_form(query.query)) }
+    if strict_expr.len() == 0u64 {
+        return writ.core.RecallResult { indexed_sessions: synced.0, pending_sessions: synced.1, tokenizer: if seg.ready { "mcut" } else { "fallback-cjk" } }
+    }
+    let cand_limit: u64 = std.num.min<u64>(512u64, limit * 8u64 + 48u64)
+    let merged: Vec<ScoredCandidate> = []
+    if query.scope == "project" && query.cwd.len() > 0u64 {
+        let exact_tags: Vec<str> = if query.include_tools { [cwd_tag(query.cwd)] } else { [cwd_tag(query.cwd), "zzkeep"] }
+        collect_scored(strict_expr, plan, query, target_session, cand_limit, limit, exact_tags, 5000i64, mut merged)
+        if merged.len() < limit * 2u64 {
+            let legacy_tags: Vec<str> = if query.include_tools { ["zzcwdunknown"] } else { ["zzcwdunknown", "zzkeep"] }
+            collect_scored(strict_expr, plan, query, target_session, cand_limit, limit, legacy_tags, 0i64, mut merged)
+        }
+    } else {
+        let base_tags: Vec<str> = if query.include_tools { [] } else { ["zzkeep"] }
+        collect_scored(strict_expr, plan, query, target_session, cand_limit, limit, base_tags, 0i64, mut merged)
+    }
+    let ranked: Vec<ScoredCandidate> = merged
+    let filtered: Vec<ScoredCandidate> = []
+    for item in ranked {
+        if !query.include_tools && item.cand.role == "tool" { continue }
+        if query.exclude_current && query.exclude_session_id.len() > 0u64 && item.cand.session_id == query.exclude_session_id { continue }
+        filtered.push(item.clone())
+    }
+    sort_scored(mut filtered)
+    let hits: Vec<writ.core.RecallHit> = []
+    let counts: Vec<SelCount> = []
+    for pass in 0..2u64 {
+        for i in 0..filtered.len() {
+            if hits.len() >= limit { break }
+            if filtered[i].picked { continue }
+            if pass == 0u64 {
+                let sid: str = filtered[i].cand.session_id.clone()
+                if session_count(counts, sid) >= 1u64 { continue }
+                bump_session_count(mut counts, sid)
+            }
+            filtered[i].picked = true
+            hits.push(writ.core.RecallHit {
+                session_id: filtered[i].cand.session_id.clone(), path: filtered[i].cand.path.clone(),
+                seq: filtered[i].cand.seq, role: filtered[i].cand.role.clone(),
+                snippet: make_snippet(filtered[i].cand.text, plan.literal), score: filtered[i].score,
+                updated_at_ns: filtered[i].cand.updated_at_ns,
+            })
+        }
+    }
+    writ.core.RecallResult {
+        hits, indexed_sessions: synced.0, pending_sessions: synced.1,
+        tokenizer: if seg.ready { "mcut" } else { "fallback-cjk" },
+    }
+}
+
+fn local_recall_context(dir: str, seg: SegModel, req: writ.core.RecallContextRequest) -> writ.core.RecallContext needs { writ.core.RecallStore, writ.core.SessionMetadata, std.sys.Fs } {
+
+    let path: str = req.path.clone()
+    if path.len() == 0u64 { path = find_or_index_session_id(dir, req.session_id, seg) }
+    if path.len() == 0u64 { return writ.core.RecallContext {} }
+    // Ensure the requested source is indexed and fresh enough for context reads.
+    let file_match: Option<SessionFileInfo> = Option.None
+    for f in list_session_files(dir) { if f.path == path { file_match = Option.Some(f.clone()); break } }
+    if file_match is .Some(_) {
+        let f: SessionFileInfo = match file_match { .Some(v) => v, .None => SessionFileInfo {} }
+        if source_stale(f, writ.core.RecallStore.source(path)) { let _ = index_source_now(f, seg) }
+    }
+    let before_n: u64 = std.num.min<u64>(req.before, 30u64)
+    let after_n: u64 = std.num.min<u64>(req.after, 60u64)
+    let span: u64 = std.num.max<u64>(before_n, after_n) * 8u64 + 64u64
+    let min_seq: u64 = if req.seq > span { req.seq - span } else { 0u64 }
+    let max_seq: u64 = req.seq + span
+    let rows: Vec<writ.core.RecallMessage> = writ.core.RecallStore.context_range(path, min_seq, max_seq, 1024u64)
+    if rows.len() == 0u64 { return writ.core.RecallContext { session_id: req.session_id.clone(), path } }
+    let center = 0u64
+    for i in 0..rows.len() { if rows[i].seq <= req.seq { center = i } }
+    let max_chars: u64 = if req.max_chars == 0u64 { 12000u64 } else { std.num.min<u64>(req.max_chars, 32768u64) }
+    let used = 0u64
+    let truncated = false
+    let picked: Vec<writ.core.RecallMessage> = []
+    push_context_row(rows, center, max_chars, mut used, mut truncated, mut picked)
+    let radius = 1u64
+    while radius <= std.num.max<u64>(before_n, after_n) {
+        if radius <= before_n && center >= radius {
+            push_context_row(rows, center - radius, max_chars, mut used, mut truncated, mut picked)
+        }
+        if radius <= after_n && center + radius < rows.len() {
+            push_context_row(rows, center + radius, max_chars, mut used, mut truncated, mut picked)
+        }
+        radius += 1u64
+    }
+    sort_context(mut picked)
+    writ.core.RecallContext { session_id: req.session_id.clone(), path, messages: picked, truncated }
+    
+}
+
+pub struct RecallRuntime {
+    pub dir: str = "",
+    pub seg: SegModel,
+}
+
+pub layer LocalRecall(move rt: std.sync.Shared<std.sync.Mutex<RecallRuntime>>, sync_cap: u64): writ.core.Recall needs { writ.core.RecallStore, writ.core.SessionMetadata, std.sys.Fs } {
+    defer release_recall_rt(move rt);
+
+    fn sync(max_sessions: u64) -> u64 {
+        std.sync.Shared.with_mutex(rt, { st => sync_sources(st.dir, st.seg, max_sessions, true).0 })
+    }
+
+    fn search(query: writ.core.RecallQuery) -> writ.core.RecallResult {
+        std.sync.Shared.with_mutex(rt, { st => local_recall_search(st.dir, st.seg, sync_cap, query) })
+    }
+
+    fn context(req: writ.core.RecallContextRequest) -> writ.core.RecallContext {
+        std.sync.Shared.with_mutex(rt, { st => local_recall_context(st.dir, st.seg, req) })
+    }
+}
+
+fn recall_sync_cap(config: RecallConfig) -> u64 { if config.sync_batch == 0u64 { 16u64 } else { config.sync_batch } }
+
+fn session_count(counts: Vec<SelCount>, sid: str) -> u64 {
+    for c in counts { if c.session_id == sid { return c.count } }
+    0u64
+}
+
+fn bump_session_count(mut counts: Vec<SelCount>, sid: str) {
+    for i in 0..counts.len() { if counts[i].session_id == sid { counts[i].count += 1u64; return } }
+    counts.push(SelCount { session_id: sid.clone(), count: 1u64 })
+}
+
+fn push_context_row(rows: Vec<writ.core.RecallMessage>, idx: u64, max_chars: u64, mut used: u64, mut truncated: bool, mut out: Vec<writ.core.RecallMessage>) {
+    if idx >= rows.len() { return }
+    let text: str = rows[idx].text.replace("\r", "")
+    if used >= max_chars { truncated = true; return }
+    let remaining: u64 = max_chars - used
+    let clipped: str = clip_boundary(text, remaining)
+    if clipped.len() < text.len() { truncated = true }
+    used += clipped.len()
+    out.push(writ.core.RecallMessage { seq: rows[idx].seq, role: rows[idx].role.clone(), text: clipped })
+}
+
+fn sort_context(mut list: Vec<writ.core.RecallMessage>) {
+    let i = 1u64
+    while i < list.len() {
+        let item: writ.core.RecallMessage = list[i].clone()
+        let j = i
+        while j > 0u64 && list[j - 1u64].seq > item.seq {
+            list[j] = list[j - 1u64].clone()
+            j -= 1u64
+        }
+        list[j] = item.clone()
+        i += 1u64
+    }
+}
+
+pub fn prepare_recall_runtime(config: RecallConfig) -> std.sync.Shared<std.sync.Mutex<RecallRuntime>> needs { std.sys.Fs, std.sys.Env } {
+    std.sync.Shared.new_mutex<RecallRuntime>(RecallRuntime { dir: recall_dir(config), seg: load_segmenter_for(config) })
+}
+
+fn release_recall_rt(move rt: std.sync.Shared<std.sync.Mutex<RecallRuntime>>) { std.sync.Shared.release_mutex(move rt) }

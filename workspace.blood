@@ -2,7 +2,7 @@
 /// `core` holds the seams and minimal defaults, `tui` is the terminal frontend plugin, and
 /// `plugins/opencode` is the first real model provider plugin.
 Workspace {
-    members: ["core", "tui", "plugins/store", "plugins/openai", "plugins/opencode", "plugins/vercel", "plugins/attachment", "plugins/tools", "plugins/session", "plugins/background", "plugins/subagent", "plugins/mcp", "plugins/codemode", "plugins/crimsonjs"]
+    members: ["core", "tui", "plugins/store", "plugins/openai", "plugins/opencode", "plugins/vercel", "plugins/attachment", "plugins/tools", "plugins/session", "plugins/background", "plugins/subagent", "plugins/mcp", "plugins/codemode", "plugins/crimsonjs", "plugins/recall"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
