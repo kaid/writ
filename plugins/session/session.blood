@@ -383,6 +383,8 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
     let written: std.sync.Shared<std.sync.Mutex<bool>> = init_written(initial)
     let cfg_state: std.sync.Shared<std.sync.Mutex<SessionConfig>> = config_state(initial_config)
     let rev: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let write_gate: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    defer release_file_rev(move write_gate);
     defer release_file_state(move state);
     defer release_file_written(move written);
     defer release_file_config(move cfg_state);
@@ -397,48 +399,61 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
     }
 
     fn append(msg: writ.core.Message) {
-        let conversation: bool = is_conversation_role(msg.role)
-        let seq: u64 = std.sync.Shared.with_mutex(state, { log => writ.core.next_event_seq(log) })
-        let stored: writ.core.SessionEvent = writ.core.event_with_seq(
-            writ.core.message_event(seq, msg), seq)
-        std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
-        writ.core.bump_rev(rev)
-        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        record_event(cfg.path, written, state, stored, conversation)
-        maybe_index_session(cfg, state, written)
+        // write_gate serializes seq assignment, in-memory push, and file append across the
+        // worker thread (messages/claims) and background job/poller threads (job/inbox events).
+        std.sync.Shared.with_mutex(write_gate, { _gate =>
+            let conversation: bool = is_conversation_role(msg.role)
+            let stored: writ.core.SessionEvent = std.sync.Shared.with_mutex(state, { mut log =>
+                let seq: u64 = writ.core.next_event_seq(log)
+                let s: writ.core.SessionEvent = writ.core.event_with_seq(writ.core.message_event(seq, msg), seq)
+                log.push(s.clone())
+                s
+            })
+            writ.core.bump_rev(rev)
+            let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+            record_event(cfg.path, written, state, stored, conversation)
+            maybe_index_session(cfg, state, written)
+        })
     }
 
     fn append_event(event: writ.core.SessionEvent) {
-        let seq: u64 = std.sync.Shared.with_mutex(state, { log => writ.core.next_event_seq(log) })
-        let stored: writ.core.SessionEvent = writ.core.event_with_seq(event, seq)
-        std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
-        writ.core.bump_rev(rev)
-        let conversation: bool = std.sync.Shared.with_mutex(state, { log => events_have_conversation(log) })
-        let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-        record_event(cfg.path, written, state, stored, conversation)
-        maybe_index_session(cfg, state, written)
+        std.sync.Shared.with_mutex(write_gate, { _gate =>
+            let stored: writ.core.SessionEvent = std.sync.Shared.with_mutex(state, { mut log =>
+                let seq: u64 = writ.core.next_event_seq(log)
+                let s: writ.core.SessionEvent = writ.core.event_with_seq(event, seq)
+                log.push(s.clone())
+                s
+            })
+            writ.core.bump_rev(rev)
+            let conversation: bool = std.sync.Shared.with_mutex(state, { log => events_have_conversation(log) })
+            let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+            record_event(cfg.path, written, state, stored, conversation)
+            maybe_index_session(cfg, state, written)
+        })
     }
 
     fn clear() {
-        let last: Option<u64> = std.sync.Shared.with_mutex(state, { log => writ.core.max_event_seq(log) })
-        let seq: u64 = match last {
-            .Some(m) => m + 1u64,
-            .None => 0u64,
-        }
-        if last is .Some(last_seq) {
-            let stored: writ.core.SessionEvent = writ.core.event_with_seq(
-                writ.core.shadow_event(seq, writ.core.ShadowMark {
-                    from_seq: 0u64,
-                    through_seq: last_seq,
-                    reason: "clear",
-                }), seq)
-            std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
-            writ.core.bump_rev(rev)
-            // Clear never creates an empty session file; if a log already exists it gets the marker.
-            let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
-            record_event(cfg.path, written, state, stored, false)
-            maybe_index_session(cfg, state, written)
-        }
+        std.sync.Shared.with_mutex(write_gate, { _gate =>
+            let last: Option<u64> = std.sync.Shared.with_mutex(state, { log => writ.core.max_event_seq(log) })
+            if last is .Some(last_seq) {
+                let seq: u64 = last_seq + 1u64
+                let stored: writ.core.SessionEvent = std.sync.Shared.with_mutex(state, { mut log =>
+                    let s: writ.core.SessionEvent = writ.core.event_with_seq(
+                        writ.core.shadow_event(seq, writ.core.ShadowMark {
+                            from_seq: 0u64,
+                            through_seq: last_seq,
+                            reason: "clear",
+                        }), seq)
+                    log.push(s.clone())
+                    s
+                })
+                writ.core.bump_rev(rev)
+                // Clear never creates an empty session file; if a log already exists it gets the marker.
+                let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
+                record_event(cfg.path, written, state, stored, false)
+                maybe_index_session(cfg, state, written)
+            }
+        })
     }
 
     fn len() -> u64 {

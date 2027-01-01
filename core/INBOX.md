@@ -227,8 +227,10 @@ turn loop:
   terminal (pump, `settle`, `recover`) and stores the returned inbox id on the slot. `awaited`
   (foreground) settlements skip the notice; a terminal `job_output` read withdraws the pending
   notice by id and returns the held inline output if the notice had not been claimed yet. The
-  idle wake decision is the TUI poller's: it wakes only when an idle session has a job-origin
-  `next-turn` row and the budget allows it.
+  idle wake decision is the TUI poller's: it wakes when an idle session has a job-origin row in
+  either lane (`next-turn` or `next-step`) and the budget allows it; the TUI worker then promotes
+  one pending `next-step` job notice via `promote_job_notice` into a `next-turn` wakeup turn, just
+  like headless `writ run` and `writ serve`.
 - Any future producer (schedule/cron, hooks, subagent continuation) is just
   `Inbox.deliver(.NextStep, Message { role: .User, content, source: "schedule" })` and optionally
   `wake()`; no changes to the loop or the TUI.
@@ -253,9 +255,14 @@ turn loop:
 
 - **Rollback returns claims without `return_claim`**: `run_loop` records the baseline event seq
   *before* the turn's claims (including the `run_next` turn-boundary claim). The failure path
-  appends a `ShadowMark` over the turn, and `fold_inbox` ignores splices hidden by a shadow —
-  so every claimed item reappears in `next-turn`/`next-step` automatically. `return_claim` and
-  `repair()` cover only a hard process crash between the claim splice and the `user/message`.
+  appends a `ShadowMark` over the turn, and `fold_inbox` hides claim splices in a `rollback` shadow
+  — so every claimed item reappears in its original `next-turn`/`next-step` lane automatically.
+  Non-claim inbox splices (`deliver`/`replace`/`canceled`) inside that span stay visible so
+  concurrent user/job deliveries landing during the failing model call are never swallowed.
+  On failure the TUI rebuilds transcript bubbles from the projected log and, when the restored
+  prompt is already in the queue dock, leaves it only in the queue (not duplicated into the input
+  box or one-shot Retry state). `return_claim` and `repair()` cover only a hard process crash
+  between the claim splice and the `user/message`; `repair()` restores original target lanes.
 - **Claim splices carry `removed` messages** so `repair()` can restore them without a separate
   admitting projection.
 - **UI operations go through `InboxRequest` closures** (`Prompt`, `Steer`, `Replace`,

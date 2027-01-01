@@ -2383,3 +2383,65 @@ test "width changes keep the scrolled transcript anchored to the same content ro
     app.draw { mut v => draw(mut state, mut v) }
     assert state.scroll.to_u64() == target
 }
+
+test "queue dock labels job notices as job rather than steer and idle poller sees them" {
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut state, UiMsg.InboxLoaded { rows: [
+        PendingRow { id: "inbox-job", target: "next-step", text: "background job bash-47 finished", source: "job" },
+    ] }) is .Redraw
+    assert has_job_turn(state.pending_rows)
+    let app = tui.TestApp.new<UiMsg>(100u16, 24u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert app.contains("job: background job")
+    assert !app.contains("steer: background job")
+}
+
+test "failed turn with prompt already returned to queue does not duplicate it into input" {
+    let state = State {
+        cwd: "/work",
+        input: tui.TextInputState.multiline(),
+        inflight_prompt: "retry me once",
+        busy: true,
+    }
+    state.entries.push(Entry { who: "you", text: "retry me once", msg_index: 0 })
+    assert on_ui(mut state, UiMsg.SessionLoaded { id: "s", messages: [] }) is .Redraw
+    assert state.entries.len() == 0u64
+    assert on_ui(mut state, UiMsg.InboxLoaded { rows: [
+        PendingRow { id: "inbox-q", target: "next-turn", text: "retry me once", source: "" },
+    ] }) is .Redraw
+    assert on_ui(mut state, UiMsg.Failed { message: "HTTP 429", kind: writ.core.ModelErrorKind.Quota }) is .Redraw
+    assert state.input.text() == ""
+    assert state.failed_prompt == ""
+    assert state.inflight_prompt == ""
+    assert state.status.contains("queue")
+    assert state.entries.len() == 1u64
+    assert state.entries[0].who == "error"
+
+    // Fallback when the inbox did not retain the prompt: restore to input as before.
+    let s2 = State {
+        cwd: "/work",
+        input: tui.TextInputState.multiline(),
+        inflight_prompt: "not queued",
+        busy: true,
+    }
+    assert on_ui(mut s2, UiMsg.Failed { message: "offline" }) is .Redraw
+    assert s2.input.text() == "not queued"
+    assert s2.failed_prompt == "not queued"
+}
+
+test "promote_job_notice moves an idle next-step job notice to a wakeup next-turn prompt" {
+    provide { writ.core.MemorySession, writ.core.DefaultInbox } {
+        let _ = writ.core.Inbox.deliver(.NextStep, writ.core.Message {
+            role: .User,
+            content: "background job bash-9 finished",
+            source: "job",
+        })
+        assert promote_job_notice(0u64, 0u64)
+        let st = writ.core.Inbox.state()
+        assert st.next_step.len() == 0u64
+        assert st.next_turn.len() == 1u64
+        assert st.next_turn[0u64].message.source == "job"
+        assert st.next_turn[0u64].message.content == "background job bash-9 finished"
+        assert !promote_job_notice(0u64, 0u64)
+    }
+}

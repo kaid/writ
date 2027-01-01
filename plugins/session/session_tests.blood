@@ -501,3 +501,71 @@ test "job lifecycle records persist as non-message events and never disturb the 
         }
     }
 }
+
+test "mixed append and append_event keep strictly monotonic seqs in memory and on disk" {
+    provide { std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/seq-gate.jsonl", id: "seq-gate" }
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
+            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "open" })
+            for i in 0..100u64 {
+                writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord { job_id: "j${i}", event: "registered" }))
+                writ.core.SessionStore.append(writ.core.Message { role: .User, content: "m${i}" })
+            }
+            let events = writ.core.SessionStore.events()
+            for i in 1..events.len() {
+                assert events[i].seq > events[i - 1u64].seq
+            }
+            let lines = std.sys.Fs.read_text("/data/seq-gate.jsonl")?.lines()
+            assert lines.len() == events.len()
+            for i in 0..events.len() {
+                assert lines[i].contains("\"seq\":${events[i].seq},")
+            }
+        }
+    }
+}
+
+test "concurrent forked append and append_event never duplicate or reorder seqs" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cfg = SessionConfig { path: "/data/seq-race.jsonl", id: "seq-race" }
+        provide { writ.core.NoMetadataStore, FileSession(cfg) } {
+            scope {
+                let t1 = fork {
+                    for i in 0..40u64 {
+                        if i % 2u64 == 0u64 { writ.core.SessionStore.append(writ.core.Message { role: .User, content: "w1-${i}" }) }
+                        else { writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord { job_id: "w1-${i}", event: "registered" })) }
+                    }
+                }
+                let t2 = fork {
+                    for i in 0..40u64 {
+                        if i % 2u64 == 0u64 { writ.core.SessionStore.append(writ.core.Message { role: .User, content: "w2-${i}" }) }
+                        else { writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord { job_id: "w2-${i}", event: "registered" })) }
+                    }
+                }
+                let t3 = fork {
+                    for i in 0..40u64 {
+                        writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord { job_id: "w3-${i}", event: "registered" }))
+                    }
+                }
+                let t4 = fork {
+                    for i in 0..40u64 {
+                        writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord { job_id: "w4-${i}", event: "registered" }))
+                    }
+                }
+                std.tasks.Task.join_ok(move t1)
+                std.tasks.Task.join_ok(move t2)
+                std.tasks.Task.join_ok(move t3)
+                std.tasks.Task.join_ok(move t4)
+            }
+            let events = writ.core.SessionStore.events()
+            assert events.len() == 161u64
+            for i in 1..events.len() {
+                assert events[i].seq > events[i - 1u64].seq
+            }
+            let lines = std.sys.Fs.read_text("/data/seq-race.jsonl")?.lines()
+            assert lines.len() == events.len()
+            for i in 0..events.len() {
+                assert lines[i].contains("\"seq\":${events[i].seq},")
+            }
+        }
+    }
+}

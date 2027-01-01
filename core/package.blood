@@ -4,4 +4,5 @@ Package {
     name: "writ.core"
     version: "0.1.0"
     caps: [.Clock]
+    test_caps: [.Clock, .Scheduler]
 }

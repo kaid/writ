@@ -30,9 +30,15 @@ priv fn shadow_ranges(events: Vec<SessionEvent>) -> Vec<ShadowMark> {
     out
 }
 
-priv fn inbox_seq_hidden(seq: u64, ranges: Vec<ShadowMark>) -> bool {
+/// Rollback shadows undo the loop's own claim splices, but must NOT swallow unrelated inbox
+/// deliveries/cancellations from UI or background-job threads that landed between the claim and
+/// the failed model call. Rewind/clear shadows hide every inbox splice in range.
+priv fn inbox_seq_hidden(seq: u64, ranges: Vec<ShadowMark>, is_claim: bool) -> bool {
     for r in ranges {
-        if seq >= r.from_seq && seq <= r.through_seq { return true }
+        if seq >= r.from_seq && seq <= r.through_seq {
+            if r.reason == "rollback" && !is_claim { continue }
+            return true
+        }
     }
     false
 }
@@ -111,9 +117,9 @@ pub fn fold_inbox(events: Vec<SessionEvent>) -> InboxState {
     let next_turn: Vec<PendingInput> = []
     for ev in events {
         if ev.kind != EVENT_INBOX { continue }
-        if inbox_seq_hidden(ev.seq, ranges) { continue }
         match ev.inbox {
             .Some(sp) => {
+                if inbox_seq_hidden(ev.seq, ranges, sp.outcome == "claim") { continue }
                 if sp.target == "next-step" {
                     next_step = splice_inbox_list(next_step, sp, ev.seq)
                 } else {
@@ -240,9 +246,14 @@ priv struct InboxCache {
     pub rev: u64 = 0u64,
     pub valid: bool = false,
     pub state: InboxState = InboxState {},
+    pub serial: u64 = 0u64,
 }
 
 priv fn release_inbox_cache(move c: std.sync.Shared<std.sync.Mutex<InboxCache>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+priv fn release_inbox_lock(move c: std.sync.Shared<std.sync.Mutex<u64>>) {
     std.sync.Shared.release_mutex(move c)
 }
 
@@ -268,37 +279,45 @@ priv fn inbox_cached_state(cache: std.sync.Shared<std.sync.Mutex<InboxCache>>) -
 /// splice through `SessionStore.append_event`; reads fold those splices.
 pub layer DefaultInbox: Inbox needs { SessionStore } {
     let cache: std.sync.Shared<std.sync.Mutex<InboxCache>> = std.sync.Shared.new_mutex<InboxCache>(InboxCache {})
+    // Serializes read-modify-splice operations across worker, UI and job threads so positional
+    // splices and minted ids are computed from a state no concurrent writer can interleave with.
+    let mut_lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer release_inbox_cache(move cache);
+    defer release_inbox_lock(move mut_lock);
 
     fn deliver(target: InputTarget, message: Message) -> str {
-        let events: Vec<SessionEvent> = SessionStore.events()
-        let seq: u64 = next_event_seq(events)
-        let st: InboxState = fold_inbox(events)
-        let len: u64 = if target is .NextStep { st.next_step.len() } else { st.next_turn.len() }
-        let id: str = "inbox-${seq}-0"
-        let msg: Message = with_inbox_id(message, seq, 0u64)
-        let msg: Message = Message {
-            id: id.clone(),
-            role: msg.role,
-            content: msg.content.clone(),
-            tool_calls: msg.tool_calls.clone(),
-            tool_call_id: msg.tool_call_id.clone(),
-            name: msg.name.clone(),
-            effort: msg.effort.clone(),
-            reasoning: msg.reasoning.clone(),
-            provider: msg.provider.clone(),
-            images: msg.images.clone(),
-            source: msg.source.clone(),
-        }
-        SessionStore.append_event(inbox_event(0u64, InboxSplice {
-            target: target_name(target),
-            start: len,
-            removed_count: 0u64,
-            inserted: [msg],
-            outcome: "",
-            turn: Option.None,
-        }))
-        id
+        std.sync.Shared.with_mutex(mut_lock, { _guard =>
+            let events: Vec<SessionEvent> = SessionStore.events()
+            let seq: u64 = next_event_seq(events)
+            let st: InboxState = fold_inbox(events)
+            let len: u64 = if target is .NextStep { st.next_step.len() } else { st.next_turn.len() }
+            let nonce: u64 = std.perf.now_ns()
+            let serial: u64 = std.sync.Shared.with_mutex(cache, { mut c => c.serial += 1u64; c.serial })
+            let id: str = "inbox-${seq}-${nonce}-${serial}"
+            let msg: Message = with_inbox_id(message, seq, 0u64)
+            let msg: Message = Message {
+                id: id.clone(),
+                role: msg.role,
+                content: msg.content.clone(),
+                tool_calls: msg.tool_calls.clone(),
+                tool_call_id: msg.tool_call_id.clone(),
+                name: msg.name.clone(),
+                effort: msg.effort.clone(),
+                reasoning: msg.reasoning.clone(),
+                provider: msg.provider.clone(),
+                images: msg.images.clone(),
+                source: msg.source.clone(),
+            }
+            SessionStore.append_event(inbox_event(0u64, InboxSplice {
+                target: target_name(target),
+                start: len,
+                removed_count: 0u64,
+                inserted: [msg],
+                outcome: "",
+                turn: Option.None,
+            }))
+            id
+        })
     }
 
     fn state() -> InboxState {
@@ -306,6 +325,7 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
     }
 
     fn claim(target: InputTarget, turn: u64) -> Vec<PendingInput> {
+        std.sync.Shared.with_mutex(mut_lock, { _guard =>
         let st: InboxState = inbox_cached_state(cache)
         let items: Vec<PendingInput> = []
         let n_step: u64 = st.next_step.len()
@@ -336,9 +356,11 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
             items.push(first)
         }
         items
+        })
     }
 
     fn return_claim(items: Vec<PendingInput>) {
+        std.sync.Shared.with_mutex(mut_lock, { _guard =>
         if items.len() == 0u64 { return }
         let st: InboxState = inbox_cached_state(cache)
         let fresh: Vec<Message> = []
@@ -356,9 +378,11 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
             outcome: "returned",
             turn: Option.None,
         }))
+        })
     }
 
     fn replace(id: str, message: Message) -> bool {
+        std.sync.Shared.with_mutex(mut_lock, { _guard =>
         let st: InboxState = inbox_cached_state(cache)
         match find_pending(st, id) {
             .Some(found) => {
@@ -377,9 +401,11 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
             },
             .None => false,
         }
+        })
     }
 
     fn remove(id: str) -> bool {
+        std.sync.Shared.with_mutex(mut_lock, { _guard =>
         let st: InboxState = inbox_cached_state(cache)
         match find_pending(st, id) {
             .Some(found) => {
@@ -396,64 +422,88 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
             },
             .None => false,
         }
+        })
     }
 
     fn take_all() -> Vec<PendingInput> {
+        std.sync.Shared.with_mutex(mut_lock, { _guard =>
         let st: InboxState = inbox_cached_state(cache)
         let items: Vec<PendingInput> = []
         for it in st.next_step { items.push(it.clone()) }
         for it in st.next_turn { items.push(it.clone()) }
         clear_lists(st)
         items
+        })
     }
 
     fn clear() {
+        std.sync.Shared.with_mutex(mut_lock, { _guard =>
         let st: InboxState = inbox_cached_state(cache)
         clear_lists(st)
+        })
     }
 
     fn repair() -> u64 {
+        std.sync.Shared.with_mutex(mut_lock, { _guard =>
         let events: Vec<SessionEvent> = SessionStore.events()
         let ranges: Vec<ShadowMark> = shadow_ranges(events)
         let st: InboxState = fold_inbox(events)
         let scan: Vec<SessionEvent> = events.clone()
-        let returned: Vec<PendingInput> = []
+        let returned_steps: Vec<PendingInput> = []
+        let returned_turns: Vec<PendingInput> = []
         for ev in scan {
             if ev.kind != EVENT_INBOX { continue }
-            if inbox_seq_hidden(ev.seq, ranges) { continue }
+            if inbox_seq_hidden(ev.seq, ranges, true) { continue }
             match ev.inbox {
                 .Some(sp) => {
                     if sp.outcome != "claim" { continue }
                     for m in sp.removed {
                         if m.id.len() == 0u64 { continue }
                         if inbox_has_id(st.next_step, m.id) || inbox_has_id(st.next_turn, m.id) { continue }
-                        if inbox_has_id(returned, m.id) { continue }
-                        if !admitted_after(events, ev.seq, m.id) {
-                            returned.push(PendingInput { id: m.id.clone(), message: m.clone() })
+                        if inbox_has_id(returned_steps, m.id) || inbox_has_id(returned_turns, m.id) { continue }
+                        if !admitted_after(events, ev.seq, m.id, ranges) {
+                            if sp.target == "next-step" {
+                                returned_steps.push(PendingInput { id: m.id.clone(), message: m.clone() })
+                            } else {
+                                returned_turns.push(PendingInput { id: m.id.clone(), message: m.clone() })
+                            }
                         }
                     }
                 },
                 .None => (),
             }
         }
-        if returned.len() == 0u64 { return 0u64 }
-        let count: u64 = returned.len()
-        SessionStore.append_event(inbox_event(0u64, InboxSplice {
-            target: "next-turn",
-            start: 0u64,
-            removed_count: 0u64,
-            inserted: messages_of(returned),
-            outcome: "returned",
-            turn: Option.None,
-        }))
+        let count: u64 = returned_steps.len() + returned_turns.len()
+        if returned_steps.len() > 0u64 {
+            SessionStore.append_event(inbox_event(0u64, InboxSplice {
+                target: "next-step",
+                start: 0u64,
+                removed_count: 0u64,
+                inserted: messages_of(returned_steps),
+                outcome: "returned",
+                turn: Option.None,
+            }))
+        }
+        if returned_turns.len() > 0u64 {
+            SessionStore.append_event(inbox_event(0u64, InboxSplice {
+                target: "next-turn",
+                start: 0u64,
+                removed_count: 0u64,
+                inserted: messages_of(returned_turns),
+                outcome: "returned",
+                turn: Option.None,
+            }))
+        }
         count
+        })
     }
 }
 
 /// True when a message event with `id` appears after `after_seq` (the claim was admitted).
-priv fn admitted_after(events: Vec<SessionEvent>, after_seq: u64, id: str) -> bool {
+priv fn admitted_after(events: Vec<SessionEvent>, after_seq: u64, id: str, ranges: Vec<ShadowMark>) -> bool {
     for later in events {
         if later.seq <= after_seq { continue }
+        if inbox_seq_hidden(later.seq, ranges, true) { continue }
         if later.kind == EVENT_MESSAGE && later.message is .Some(lm) {
             if lm.id == id { return true }
         }

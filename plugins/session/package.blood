@@ -3,7 +3,7 @@ Package {
     name: "writ.session"
     version: "0.1.0"
     caps: [.Env, .Fs, .Clock]
-    test_caps: [.Env, .Fs, .Clock, .Random, .Stdio, .Process]
+    test_caps: [.Env, .Fs, .Clock, .Random, .Stdio, .Process, .Scheduler]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
     ]

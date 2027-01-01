@@ -36,6 +36,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "status.steering" { return pick(zh, "message queued for the next step...", "消息已排队，将在下一步处理...") }
     if key == "queue.steering" { return pick(zh, "steer", "插话") }
     if key == "queue.followup" { return pick(zh, "queued", "排队") }
+    if key == "queue.job" { return pick(zh, "job", "任务") }
     if key == "queue.hint" { return pick(zh, "Alt+↑↓ select · Enter edit · Alt+S steer · Alt+X remove · Alt+Q to editor", "Alt+↑↓ 选择 · Enter 编辑 · Alt+S 插话 · Alt+X 删除 · Alt+Q 放回输入框") }
     if key == "queue.editing" { return pick(zh, "editing queued message — Enter save · Esc cancel", "正在编辑排队消息 — Enter 保存 · Esc 取消") }
     if key == "queue.more" { return pick(zh, "+{1} more queued", "还有 {1} 条") }
@@ -161,6 +162,8 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "failure.cancelled" { return pick(zh, "cancelled", "已取消") }
     if key == "failure.prompt_restored" { return pick(zh, "prompt restored", "已恢复输入") }
     if key == "failure.see_history" { return pick(zh, "see input history", "可在输入历史中查看") }
+    if key == "failure.prompt_queued" { return pick(zh, "prompt kept in queue", "消息已保留在队列") }
+    if key == "failure.note.queued" { return pick(zh, "not added to conversation history; message kept in the message queue (Alt+Up/Down to select, Enter to edit and resubmit)", "未加入会话历史；消息已保留在消息队列中（Alt+↑↓ 选择，Enter 编辑并重新提交）") }
     if key == "failure.note.restored" { return pick(zh, "not added to conversation history; prompt restored to input for retry", "未加入会话历史；已恢复到输入框以便重试") }
     if key == "failure.note.history" { return pick(zh, "not added to conversation history; prompt kept in input history (Up/Ctrl+R)", "未加入会话历史；原提示保留在输入历史中（Up/Ctrl+R）") }
     key.clone()

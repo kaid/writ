@@ -1849,3 +1849,147 @@ test "projection collapses consecutive identical job notices without touching th
     // The raw log still holds every original event.
     assert raw_messages(events).len() == 6u64
 }
+
+test "inbox repair preserves original target lane and ids" {
+    provide { MemorySession, DefaultInbox } {
+        let steer_id: str = Inbox.deliver(.NextStep, Message { role: .User, content: "steer after crash", source: "steer" })
+        let turn_id: str = Inbox.deliver(.NextTurn, Message { role: .User, content: "turn after crash" })
+        let claimed = Inbox.claim(.NextTurn, 7u64)
+        assert claimed.len() == 2u64
+        assert Inbox.repair() == 2u64
+        let st = Inbox.state()
+        assert st.next_step.len() == 1u64
+        assert st.next_turn.len() == 1u64
+        assert st.next_step[0u64].id == steer_id
+        assert st.next_step[0u64].message.source == "steer"
+        assert st.next_turn[0u64].id == turn_id
+        assert Inbox.repair() == 0u64
+    }
+}
+
+test "inbox mints distinct ids across many delivers and splices by id without cross-removal" {
+    provide { MemorySession, DefaultInbox } {
+        let ids: Vec<str> = []
+        for i in 0..40u64 {
+            let target: InputTarget = if i % 3u64 == 0u64 { .NextStep } else { .NextTurn }
+            let id = Inbox.deliver(target, Message { role: .User, content: "msg-${i}", source: if target is .NextStep { "job" } else { "" } })
+            for prev in ids { assert prev != id }
+            ids.push(id)
+        }
+        let st0 = Inbox.state()
+        assert st0.next_step.len() + st0.next_turn.len() == 40u64
+        // Remove from the middle and a late claim+deliver interleave: nothing but the target moves.
+        let middle = ids[21u64]
+        assert Inbox.remove(middle)
+        assert !Inbox.remove(middle)
+        let claimed = Inbox.claim(.NextStep, 3u64)
+        for c in claimed {
+            
+            assert c.id != middle
+        }
+        let after = Inbox.state()
+        assert after.next_step.len() + after.next_turn.len() + claimed.len() == 39u64
+        for item in after.next_turn {
+            assert item.id != middle
+        }
+    }
+}
+
+test "rolled back run_next prompt returns to inbox once and is hidden from history" {
+    provide { NoJobs, MemorySession, NoTools, MinimalPrompt, FailingModel, PiCompactionStrategy, PiSummarizer, DefaultLoop, DefaultInbox, AllowAllInput, NoTurnStopping, NoToolPruner, std.sys.Clock = std.sys.Clock.Live } {
+        let id: str = Inbox.deliver(.NextTurn, Message { role: .User, content: "retry me once" })
+        let failed: bool = try {
+            let _ = AgentLoop.run_next("/work", { _ev => () }, { => false }, { _req => true })?
+            false
+        } catch {
+            LoopError { .. } => true,
+        }
+        assert failed
+        assert SessionStore.messages().len() == 0u64
+        let st = Inbox.state()
+        assert st.next_step.len() == 0u64
+        assert st.next_turn.len() == 1u64
+        assert st.next_turn[0u64].id == id
+        assert st.next_turn[0u64].message.content == "retry me once"
+        assert Inbox.repair() == 0u64
+        assert Inbox.state().next_turn.len() == 1u64
+    }
+}
+
+test "rollback shadow restores claims without swallowing concurrent inbox deliveries" {
+    let events: Vec<SessionEvent> = [
+        meta_event(0u64),
+        inbox_event(1u64, InboxSplice {
+            target: "next-turn", start: 0u64, removed_count: 0u64,
+            inserted: [Message { id: "a", role: .User, content: "opening prompt" }], outcome: "", turn: Option.None,
+        }),
+        inbox_event(2u64, InboxSplice {
+            target: "next-turn", start: 0u64, removed_count: 1u64,
+            removed: [Message { id: "a", role: .User, content: "opening prompt" }], inserted: [], outcome: "claim", turn: Option.Some(1u64),
+        }),
+        // While the first model call is in flight, a background job notice and a user steer arrive.
+        inbox_event(3u64, InboxSplice {
+            target: "next-step", start: 0u64, removed_count: 0u64,
+            inserted: [Message { id: "b", role: .User, content: "job notice during model call", source: "job" }], outcome: "", turn: Option.None,
+        }),
+        inbox_event(4u64, InboxSplice {
+            target: "next-step", start: 1u64, removed_count: 0u64,
+            inserted: [Message { id: "c", role: .User, content: "user typed during model call", source: "steer" }], outcome: "", turn: Option.None,
+        }),
+        message_event(5u64, Message { id: "a", role: .User, content: "opening prompt" }),
+        shadow_event(6u64, ShadowMark { from_seq: 2u64, through_seq: 5u64, reason: "rollback" }),
+    ]
+    let st = fold_inbox(events)
+    assert st.next_turn.len() == 1u64
+    assert st.next_turn[0u64].id == "a"
+    assert st.next_step.len() == 2u64
+    assert st.next_step[0u64].id == "b"
+    assert st.next_step[1u64].id == "c"
+}
+
+test "concurrent forked inbox delivers mint unique ids and lose no messages" {
+    provide { std.tasks.PoolTasks } {
+        provide { MemorySession, DefaultInbox } {
+            let shared_ids: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            scope {
+                let t1 = fork {
+                    for i in 0..20u64 {
+                        let id = Inbox.deliver(.NextTurn, Message { role: .User, content: "a-${i}" })
+                        std.sync.Shared.with_mutex(shared_ids, { mut v => v.push(id) })
+                    }
+                }
+                let t2 = fork {
+                    for i in 0..20u64 {
+                        let id = Inbox.deliver(.NextTurn, Message { role: .User, content: "b-${i}" })
+                        std.sync.Shared.with_mutex(shared_ids, { mut v => v.push(id) })
+                    }
+                }
+                let t3 = fork {
+                    for i in 0..20u64 {
+                        let id = Inbox.deliver(.NextTurn, Message { role: .User, content: "c-${i}" })
+                        std.sync.Shared.with_mutex(shared_ids, { mut v => v.push(id) })
+                    }
+                }
+                let t4 = fork {
+                    for i in 0..20u64 {
+                        let id = Inbox.deliver(.NextTurn, Message { role: .User, content: "d-${i}" })
+                        std.sync.Shared.with_mutex(shared_ids, { mut v => v.push(id) })
+                    }
+                }
+                std.tasks.Task.join_ok(move t1)
+                std.tasks.Task.join_ok(move t2)
+                std.tasks.Task.join_ok(move t3)
+                std.tasks.Task.join_ok(move t4)
+            }
+            std.sync.Shared.release_mutex_with(move shared_ids) { move ids =>
+                assert ids.len() == 80u64
+                for i in 0..ids.len() {
+                    for j in (i + 1u64)..ids.len() {
+                        assert ids[i] != ids[j]
+                    }
+                }
+            }
+            assert Inbox.state().next_turn.len() == 80u64
+        }
+    }
+}

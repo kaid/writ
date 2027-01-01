@@ -121,9 +121,12 @@ fn inbox_ui_rows() -> Vec<PendingRow> needs { writ.core.Inbox } {
     out
 }
 
+/// True when a background-job completion notice is waiting in either inbox lane. Job notices
+/// arrive on `next-step` (for active step boundaries) but an idle session must still wake and
+/// promote them into a wakeup turn instead of leaving them parked in the queue dock.
 fn has_job_turn(rows: Vec<PendingRow>) -> bool {
     for r in rows {
-        if r.target == "next-turn" && r.source == "job" { return true }
+        if r.source == "job" { return true }
     }
     false
 }
@@ -2494,7 +2497,7 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 let end: u64 = std.num.min<u64>(s.pending_rows.len(), start + visible)
                 for i in start..end {
                     let r = s.pending_rows[i]
-                    let tag: str = if r.target == "next-step" { tr(s.lang, "queue.steering") } else { tr(s.lang, "queue.followup") }
+                    let tag: str = if r.source == "job" { tr(s.lang, "queue.job") } else if r.target == "next-step" { tr(s.lang, "queue.steering") } else { tr(s.lang, "queue.followup") }
                     let one: str = clip_line(r.text.replace("\n", " "), 72u64)
                     let selected: bool = i == std.num.min<u64>(s.queue_cursor, s.pending_rows.len() - 1u64)
                     let editing: bool = s.queue_edit_id.len() > 0u64 && r.id == s.queue_edit_id
@@ -3179,24 +3182,31 @@ fn failure_kind(lang: str, kind: writ.core.ModelErrorKind) -> str {
     }
 }
 
-fn failure_note(lang: str, kind: writ.core.ModelErrorKind, restored: bool) -> str {
+@derive(Copy)
+priv enum FailurePromptDisposition { None, InputRestored, QueueKept }
+
+fn failure_note(lang: str, kind: writ.core.ModelErrorKind, disposition: FailurePromptDisposition) -> str {
     let label: str = failure_kind(lang, kind)
     if label.len() == 0u64 { return "" }
-    let where: str = if restored {
-        tr(lang, "failure.note.restored")
-    } else {
-        tr(lang, "failure.note.history")
+    let where: str = match disposition {
+        .QueueKept => tr(lang, "failure.note.queued"),
+        .InputRestored => tr(lang, "failure.note.restored"),
+        .None => tr(lang, "failure.note.history"),
     }
     return "\n[${label} — ${where}]"
 }
 
-fn failure_status(lang: str, kind: writ.core.ModelErrorKind, restored: bool) -> str {
+fn failure_status(lang: str, kind: writ.core.ModelErrorKind, disposition: FailurePromptDisposition) -> str {
     let label: str = failure_kind(lang, kind)
-    let suffix: str = if restored { tr(lang, "failure.prompt_restored") } else { tr(lang, "failure.see_history") }
+    let suffix: str = match disposition {
+        .QueueKept => tr(lang, "failure.prompt_queued"),
+        .InputRestored => tr(lang, "failure.prompt_restored"),
+        .None => tr(lang, "failure.see_history"),
+    }
     if label.len() > 0u64 {
         "error: ${label}; ${suffix}"
-    } else if restored {
-        "error; prompt restored"
+    } else if !(disposition is .None) {
+        "error; ${suffix}"
     } else {
         "error"
     }
@@ -4170,21 +4180,37 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
         .Failed { message, kind, retryable: _ } => {
             clear_streaming(mut s)
             let prompt: str = s.inflight_prompt.clone()
-            let restored: bool = prompt.len() > 0u64 && s.input.is_empty()
+            // A rolled-back turn's claim was already restored to the inbox (queue dock) by
+            // fold_inbox. Do not also copy it into the input box or keep a one-shot retry copy,
+            // which would submit the same prompt twice when the user hits Enter/Retry.
+            let in_queue: bool = false
+            if prompt.len() > 0u64 {
+                for r in s.pending_rows {
+                    if r.text.trim() == prompt { in_queue = true }
+                }
+            }
+            let restored: bool = prompt.len() > 0u64 && s.input.is_empty() && !in_queue
             if restored {
                 s.input.set_text(prompt.clone())
                 s.history_ix = -1i64
                 s.history_draft = ""
                 rl_reset_kill(mut s)
             }
-            s.failed_prompt = prompt
+            let disposition: FailurePromptDisposition = if in_queue {
+                .QueueKept
+            } else if restored {
+                .InputRestored
+            } else {
+                .None
+            }
+            s.failed_prompt = if in_queue { "" } else { prompt }
             s.inflight_prompt = ""
             s.turn_effort = ""
-            let note: str = failure_note(s.lang, kind, restored)
+            let note: str = failure_note(s.lang, kind, disposition)
             s.entries.push(Entry { who: "error", text: "${message}${note}" })
             s.run_result = "error"
             s.run_error = clip_line(message, 180u64)
-            s.status = failure_status(s.lang, kind, restored)
+            s.status = failure_status(s.lang, kind, disposition)
             s.busy = false
             .Redraw
         },
@@ -4966,8 +4992,15 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     .Wake { cwd: job_cwd } => {
                         let keep_going = true
                         let run_cwd: str = job_cwd.clone()
+                        // At most one idle next-step job notice is promoted to a wakeup turn per
+                        // Wake command; remaining notices are handled by subsequent budgeted wakes.
+                        let promoted_idle_job = false
                         while keep_going {
-                            if !writ.core.AgentLoop.has_pending_turn() { break }
+                            if !writ.core.AgentLoop.has_pending_turn() {
+                                if promoted_idle_job { break }
+                                promoted_idle_job = promote_job_notice(0u64, 0u64)
+                                if !promoted_idle_job { break }
+                            }
                             busy_set(worker_busy, true)
                             let outcome: Result<Option<writ.core.TurnReport>, writ.core.LoopError> = try {
                                 Result.Ok(writ.core.AgentLoop.run_next(
@@ -5062,6 +5095,15 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                                     }
                                 },
                                 .Err(err) => {
+                                    // Rebuild transcript entries from the durable projection before
+                                    // reporting failure/cancel so bubbles from a rolled-back prompt are
+                                    // removed, and load restored inbox rows before .Failed decides
+                                    // whether to refill the input box.
+                                    let _ = ui_sink.send(UiMsg.SessionLoaded {
+                                        id: writ.core.SessionControl.current_id(),
+                                        messages: writ.core.SessionStore.messages(),
+                                    })
+                                    let _ = ui_sink.send(UiMsg.InboxLoaded { rows: inbox_ui_rows() })
                                     if err.cancelled {
                                         let _ = ui_sink.send(UiMsg.Cancelled { message: tr(lang, "notice.turn_cancelled") })
                                     } else {

@@ -620,16 +620,18 @@ pub layer MemorySession: SessionStore {
     }
 
     fn append(msg: Message) {
-        let seq: u64 = std.sync.Shared.with_mutex(state, { log => next_event_seq(log) })
-        let stored: SessionEvent = event_with_seq(message_event(seq, msg), seq)
-        std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        std.sync.Shared.with_mutex(state, { mut log =>
+            let seq: u64 = next_event_seq(log)
+            log.push(event_with_seq(message_event(seq, msg), seq))
+        })
         bump_rev(rev)
     }
 
     fn append_event(event: SessionEvent) {
-        let seq: u64 = std.sync.Shared.with_mutex(state, { log => next_event_seq(log) })
-        let stored: SessionEvent = event_with_seq(event, seq)
-        std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        std.sync.Shared.with_mutex(state, { mut log =>
+            let seq: u64 = next_event_seq(log)
+            log.push(event_with_seq(event, seq))
+        })
         bump_rev(rev)
     }
 

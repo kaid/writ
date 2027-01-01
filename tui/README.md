@@ -38,13 +38,17 @@ before releasing channels and shared flags.
   effort and restores it on resume/restart.
 - **Pending-input queue dock (conditional)**: while the session inbox (`writ.core.Inbox`) holds
   pending input, a dock appears directly above the prompt and disappears when nothing is queued.
-  Rows are tagged `steer:` (`next-step`) or `queued` (`next-turn`); up to 3 are shown with a hint
+  Rows are tagged `steer:` (`next-step` human/input), `job:` (`source == "job"` notices), or
+  `queued:` (`next-turn` prompts); up to 3 are shown with a hint
   line. `Alt+↑`/`Alt+↓` select, `Enter` on an empty prompt edits the selected row in place
   (`Enter` saves, `Esc` cancels), `Alt+S` moves a `next-turn` row to `next-step`, `Alt+X` removes
   it, and `Alt+Q` returns every pending row to the editor. Queued prompts are not echoed into the
   transcript until the loop admits them (`LoopEvent.UserMessage`), so the transcript always
   matches the durable log; a `source: "job"` notice renders as a dim `⚙` context block rather
-  than a user bubble and has no undo control.
+  than a user bubble and has no undo control. Idle `next-step` job notices wake the worker and
+  are promoted to a `next-turn` wakeup turn instead of sitting in the dock. When a first-call
+  failure/cancel rolls a prompt back into the inbox, the queue holds the single copy (it is not
+  also restored into the input box or retry button while transient bubbles are rebuilt from the log).
 - **Scrolling**: the transcript follows the newest entry; `PgUp` / `PgDn` scroll manually.
 - **Streaming**: assistant text appears as `● writ (writing)` while deltas arrive; each model
   step emits `AssistantEnd` so a streamed block closes before its tool cards appear, and the
