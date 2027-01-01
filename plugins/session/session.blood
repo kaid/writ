@@ -221,8 +221,7 @@ priv fn index_session(cfg: SessionConfig, events: Vec<writ.core.SessionEvent>) n
 priv fn maybe_index_session(cfg: SessionConfig, state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>>, written: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Fs, writ.core.SessionMetadata } {
     let materialized: bool = std.sync.Shared.with_mutex(written, { w => w })
     if !materialized { return }
-    let events: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-    index_session(cfg, events)
+    std.sync.Shared.with_mutex(state, { log => index_session(cfg, log) })
 }
 
 priv fn scan_sessions(dir: str, current_id: str) -> Vec<writ.core.SessionInfo> needs { std.sys.Fs, writ.core.SessionMetadata } {
@@ -346,6 +345,10 @@ priv fn release_file_state(move s: std.sync.Shared<std.sync.Mutex<Vec<writ.core.
     std.sync.Shared.release_mutex(move s)
 }
 
+priv fn release_file_rev(move r: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex(move r)
+}
+
 priv fn release_file_config(move s: std.sync.Shared<std.sync.Mutex<SessionConfig>>) {
     std.sync.Shared.release_mutex(move s)
 }
@@ -370,8 +373,7 @@ priv fn record_event(
         return
     }
     if !conversation { return }
-    let all: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-    write_log(path, all)
+    std.sync.Shared.with_mutex(state, { log => write_log(path, log) })
     std.sync.Shared.with_mutex(written, { mut w => w = true })
 }
 
@@ -380,13 +382,14 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
     let state: std.sync.Shared<std.sync.Mutex<Vec<writ.core.SessionEvent>>> = init_events(initial)
     let written: std.sync.Shared<std.sync.Mutex<bool>> = init_written(initial)
     let cfg_state: std.sync.Shared<std.sync.Mutex<SessionConfig>> = config_state(initial_config)
+    let rev: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer release_file_state(move state);
     defer release_file_written(move written);
     defer release_file_config(move cfg_state);
+    defer release_file_rev(move rev);
 
     fn messages() -> Vec<writ.core.Message> {
-        let events: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        writ.core.project_messages(events)
+        std.sync.Shared.with_mutex(state, { log => writ.core.project_messages(log) })
     }
 
     fn events() -> Vec<writ.core.SessionEvent> {
@@ -395,21 +398,21 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
 
     fn append(msg: writ.core.Message) {
         let conversation: bool = is_conversation_role(msg.role)
-        let current: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        let seq: u64 = writ.core.next_event_seq(current)
+        let seq: u64 = std.sync.Shared.with_mutex(state, { log => writ.core.next_event_seq(log) })
         let stored: writ.core.SessionEvent = writ.core.event_with_seq(
             writ.core.message_event(seq, msg), seq)
         std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        writ.core.bump_rev(rev)
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
         record_event(cfg.path, written, state, stored, conversation)
         maybe_index_session(cfg, state, written)
     }
 
     fn append_event(event: writ.core.SessionEvent) {
-        let current: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        let seq: u64 = writ.core.next_event_seq(current)
+        let seq: u64 = std.sync.Shared.with_mutex(state, { log => writ.core.next_event_seq(log) })
         let stored: writ.core.SessionEvent = writ.core.event_with_seq(event, seq)
         std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        writ.core.bump_rev(rev)
         let conversation: bool = std.sync.Shared.with_mutex(state, { log => events_have_conversation(log) })
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
         record_event(cfg.path, written, state, stored, conversation)
@@ -417,9 +420,12 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
     }
 
     fn clear() {
-        let current: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        let seq: u64 = writ.core.next_event_seq(current.clone())
-        if writ.core.max_event_seq(current) is .Some(last_seq) {
+        let last: Option<u64> = std.sync.Shared.with_mutex(state, { log => writ.core.max_event_seq(log) })
+        let seq: u64 = match last {
+            .Some(m) => m + 1u64,
+            .None => 0u64,
+        }
+        if last is .Some(last_seq) {
             let stored: writ.core.SessionEvent = writ.core.event_with_seq(
                 writ.core.shadow_event(seq, writ.core.ShadowMark {
                     from_seq: 0u64,
@@ -427,6 +433,7 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
                     reason: "clear",
                 }), seq)
             std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+            writ.core.bump_rev(rev)
             // Clear never creates an empty session file; if a log already exists it gets the marker.
             let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
             record_event(cfg.path, written, state, stored, false)
@@ -435,8 +442,11 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
     }
 
     fn len() -> u64 {
-        let events: Vec<writ.core.SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        writ.core.project_messages(events).len()
+        std.sync.Shared.with_mutex(state, { log => writ.core.project_messages(log).len() })
+    }
+
+    fn revision() -> u64 {
+        writ.core.read_rev(rev)
     }
 
     fn current_id() -> str {
@@ -470,6 +480,7 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
             loaded
         }
         std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in move events { log.push(ev.clone()) } } })
+        writ.core.bump_rev(rev)
         std.sync.Shared.with_mutex(written, { mut w => w = materialized })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()
@@ -487,6 +498,7 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         let path: str = std.path.join(dir, "${id}.jsonl")
         let fresh: Vec<writ.core.SessionEvent> = [writ.core.meta_event(0u64)]
         std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in fresh.clone() { log.push(ev.clone()) } } })
+        writ.core.bump_rev(rev)
         std.sync.Shared.with_mutex(written, { mut w => w = false })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()
@@ -526,6 +538,7 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
             let _ = saved_prefs
         }
         std.sync.Shared.with_mutex(state, { mut log => { log.clear(); for ev in prefix.clone() { log.push(ev.clone()) } } })
+        writ.core.bump_rev(rev)
         std.sync.Shared.with_mutex(written, { mut w => w = materialized })
         std.sync.Shared.with_mutex(cfg_state, { mut c =>
             c.path = path.clone()

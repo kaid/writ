@@ -3,8 +3,8 @@
 namespace writ.tui
 
 test "host_context_of names Rex and Herdr and stays silent otherwise" {
-    assert host_context_of("", "", "", "", "") is .None
-    match host_context_of("block:abc", "unix:///tmp/rex.sock", "", "", "") {
+    assert host_context_of(HostEnv {}) is .None
+    match host_context_of(HostEnv { rex_block: "block:abc", rex_server: "unix:///tmp/rex.sock" }) {
         .Some(line) => {
             assert line.contains("Rex")
             assert line.contains("block:abc")
@@ -13,7 +13,7 @@ test "host_context_of names Rex and Herdr and stays silent otherwise" {
         },
         .None => assert false,
     }
-    match host_context_of("", "", "", "1", "pane-7") {
+    match host_context_of(HostEnv { herdr_env: "1", herdr_pane: "pane-7" }) {
         .Some(line) => {
             assert line.contains("Herdr")
             assert line.contains("pane-7")
@@ -22,27 +22,27 @@ test "host_context_of names Rex and Herdr and stays silent otherwise" {
         .None => assert false,
     }
     // A server-only Rex environment (no block) still names Rex.
-    match host_context_of("", "unix:///x", "", "", "") {
+    match host_context_of(HostEnv { rex_server: "unix:///x" }) {
         .Some(line) => assert line.contains("Rex"),
         .None => assert false,
     }
     // Rex wins over Herdr when both are present (writ inside a Rex terminal inside Herdr).
-    match host_context_of("block:1", "", "", "1", "p") {
+    match host_context_of(HostEnv { rex_block: "block:1", herdr_env: "1", herdr_pane: "p" }) {
         .Some(line) => assert line.contains("Rex"),
         .None => assert false,
     }
     // An unrelated HERDR_ENV value is not a host.
-    assert host_context_of("", "", "", "0", "") is .None
+    assert host_context_of(HostEnv { herdr_env: "0" }) is .None
 }
 
 test "HostPromptFrom appends the host line to the minimal prompt" {
     let input = writ.core.PromptInput { cwd: "/work", tools: [] }
-    let plain: str = writ.core.minimal_prompt_text(input.clone())
+    let plain: str = writ.core.minimal_prompt_text(input)
     provide { HostPromptFrom(Option.Some("Host: you are inside a test terminal.")) } {
-        assert writ.core.Prompt.build(input.clone()) == "${plain}\n\nHost: you are inside a test terminal."
+        assert writ.core.Prompt.build(input) == "${plain}\n\nHost: you are inside a test terminal."
     }
     provide { HostPromptFrom(Option.None) } {
-        assert writ.core.Prompt.build(input.clone()) == plain
+        assert writ.core.Prompt.build(input) == plain
     }
 }
 

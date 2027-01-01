@@ -217,6 +217,10 @@ pub service JobRunner {
     fn submit(task: JobTask) -> bool
     /// Pop the next queued task (marks it started). None when the queue is empty.
     fn next() -> Option<JobTask>
+    /// Block up to `timeout_ms` for the next queued task (marks it started), waking as soon as
+    /// one is submitted. None on timeout, cancellation, or when the queue stays empty. Hosts
+    /// run their runner loop on this instead of polling `next` on a timer.
+    fn next_wait(timeout_ms: u64) -> Option<JobTask>
     /// Clear the started mark for `id`.
     fn finish(id: str)
     /// Drop a task that has not started yet; false when unknown or already started.
@@ -228,6 +232,7 @@ pub layer NoJobRunner: JobRunner {
     fn available() -> bool { false }
     fn submit(task: JobTask) -> bool { let _ = task; false }
     fn next() -> Option<JobTask> { Option.None }
+    fn next_wait(timeout_ms: u64) -> Option<JobTask> { let _ = timeout_ms; Option.None }
     fn finish(id: str) { let _ = id }
     fn cancel(id: str) -> bool { let _ = id; false }
 }

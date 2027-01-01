@@ -59,15 +59,15 @@ test "writ run approval policy matches the TUI: off asks nothing, dangerous risk
     let bash_plain = writ.core.ToolRequest { id: "2", name: "bash", arguments: r#"{"command":"ls"}"# }
     let write = writ.core.ToolRequest { id: "3", name: "write", arguments: r#"{"path":"a.ts"}"# }
     let read = writ.core.ToolRequest { id: "4", name: "read", arguments: r#"{"path":"a.ts"}"# }
-    assert !approval_required(bash_danger.clone(), "off")
-    assert !approval_required(write.clone(), "off")
-    assert approval_required(bash_danger.clone(), "dangerous")
-    assert !approval_required(bash_plain.clone(), "dangerous")
-    assert !approval_required(write.clone(), "dangerous")
-    assert approval_required(bash_plain.clone(), "all")
-    assert approval_required(bash_danger.clone(), "all")
-    assert approval_required(write.clone(), "all")
-    assert !approval_required(read.clone(), "all")
+    assert !approval_required(bash_danger, "off")
+    assert !approval_required(write, "off")
+    assert approval_required(bash_danger, "dangerous")
+    assert !approval_required(bash_plain, "dangerous")
+    assert !approval_required(write, "dangerous")
+    assert approval_required(bash_plain, "all")
+    assert approval_required(bash_danger, "all")
+    assert approval_required(write, "all")
+    assert !approval_required(read, "all")
 }
 
 test "writ run executes one headless Echo turn, streams ndjson into --events and returns the run record" {
@@ -78,8 +78,8 @@ test "writ run executes one headless Echo turn, streams ndjson into --events and
         let events_path: str = std.path.join(dir, "events.ndjson")
         let prompt_path: str = std.path.join(dir, "prompt.md")
         let brief_path: str = std.path.join(dir, "brief.md")
-        std.sys.write_text(prompt_path.clone(), "hello")?
-        std.sys.write_text(brief_path.clone(), "acceptance: be brief")?
+        std.sys.write_text(prompt_path, "hello")?
+        std.sys.write_text(brief_path, "acceptance: be brief")?
         provide {
             std.tasks.Tasks = std.tasks.PoolTasks,
             std.sys.Clock = std.sys.Clock.Live,
@@ -109,7 +109,7 @@ test "writ run executes one headless Echo turn, streams ndjson into --events and
             }
             let code: u8 = run_headless(opts, writ.core.default_profile(), "")
             assert code == 0u8
-            let text: str = std.sys.Fs.read_text(events_path.clone())?
+            let text: str = std.sys.Fs.read_text(events_path)?
             assert text.contains("\"type\":\"started\"")
             assert text.contains("\"session\":\"run-echo\"")
             assert text.contains("\"type\":\"user_message\"")
@@ -280,7 +280,7 @@ test "writ run auto-allows tools under approval off, records the files touched a
             let opts = RunOptions { prompt: "use the tools", cwd: dir.clone(), json: true, events: events_path.clone() }
             let code: u8 = run_headless(opts, writ.core.default_profile(), "")
             assert code == RUN_EXIT_OK
-            let text: str = std.sys.Fs.read_text(events_path.clone())?
+            let text: str = std.sys.Fs.read_text(events_path)?
             assert text.contains("\"type\":\"tool_start\"")
             assert text.contains("\"type\":\"tool_end\"")
             assert !text.contains("\"type\":\"approval_request\"")
@@ -332,7 +332,7 @@ test "writ run denies approval-gated tools headlessly (exit 2)" {
             let deny_opts = RunOptions { prompt: "use the tools", cwd: dir.clone(), json: true, approval: "all", approval_policy: "deny", events: deny_path.clone() }
             let deny_code: u8 = run_headless(deny_opts, writ.core.default_profile(), "")
             assert deny_code == RUN_EXIT_APPROVAL
-            let deny_text: str = std.sys.Fs.read_text(deny_path.clone())?
+            let deny_text: str = std.sys.Fs.read_text(deny_path)?
             assert deny_text.contains("\"type\":\"approval_request\"")
             assert deny_text.contains("\"decision\":\"deny\"")
             assert deny_text.contains("\"exitReason\":\"approval_denied\"")
@@ -386,7 +386,7 @@ test "writ run --approval-policy allow answers the gate itself and exits 0" {
             let allow_opts = RunOptions { prompt: "use the tools", cwd: dir.clone(), json: true, approval: "all", approval_policy: "allow", events: allow_path.clone() }
             let allow_code: u8 = run_headless(allow_opts, writ.core.default_profile(), "")
             assert allow_code == RUN_EXIT_OK
-            let allow_text: str = std.sys.Fs.read_text(allow_path.clone())?
+            let allow_text: str = std.sys.Fs.read_text(allow_path)?
             assert allow_text.contains("\"decision\":\"allow\"")
             assert !allow_text.contains("tool call denied by user")
             let last: str = ""

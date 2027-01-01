@@ -988,13 +988,19 @@ test "mouse drag selects transcript text and queues clipboard copy" {
     let _ = on_ui(mut state, UiMsg.Done { text: "hello world\nsecond line" })
     let app = tui.TestApp.new<UiMsg>(60u16, 16u16)
     app.draw { mut v => draw(mut state, mut v) }
-    assert state.transcript_lines.len() == state.transcript_content_h
     let row1 = -1i64
     let row2 = -1i64
-    for i in 0..state.transcript_lines.len() {
-        if state.transcript_lines[i] == "  hello world" { row1 = i.to_i64() }
-        if state.transcript_lines[i] == "  second line" { row2 = i.to_i64() }
+    let row = 0u64
+    for i in 0..state.transcript_blocks.len() {
+        let block = state.transcript_blocks[i]
+        for line in block {
+            if line == "  hello world" { row1 = row.to_i64() }
+            if line == "  second line" { row2 = row.to_i64() }
+            row += 1u64
+        }
+        if i + 1u64 < state.transcript_blocks.len() { row += 1u64 }
     }
+    assert row == state.transcript_content_h
     assert row1 >= 0i64 && row2 >= 0i64
     let r1 = state.transcript_top + (row1.to_u64() - state.scroll.to_u64())
     let r2 = state.transcript_top + (row2.to_u64() - state.scroll.to_u64())
@@ -1997,11 +2003,12 @@ test "resume hint names both -r and --resume" {
 
 test "busy tick redraws are throttled while waiting and full-rate while streaming" {
     let state = State { cwd: "/work", input: tui.TextInputState.multiline(), busy: true }
-    // Default phase starts at the wrap point, so the first pulse redraws immediately.
+    // The first pulse redraws immediately, then waits out the 300 ms spinner throttle.
     assert on_ui(mut state, UiMsg.Tick) is .Redraw
     assert on_ui(mut state, UiMsg.Tick) is .None
     assert on_ui(mut state, UiMsg.Tick) is .None
-    assert on_ui(mut state, UiMsg.Tick) is .None
+    // Simulate 300 ms elapsing since the last spinner redraw.
+    state.last_spin_ns = 1u64
     assert on_ui(mut state, UiMsg.Tick) is .Redraw
     state.streaming = true
     assert on_ui(mut state, UiMsg.Tick) is .Redraw
@@ -2077,12 +2084,12 @@ test "transcript layout cache reuses projection and invalidates on state or size
     assert state.transcript_cache_valid
     assert state.undo_hits.len() == 1u64
     let fp0: u64 = state.transcript_cache_fp
-    let lines0: u64 = state.transcript_lines.len()
+    let blocks0: u64 = state.transcript_blocks.len()
     let rows0: u64 = state.transcript_content_h
     // Same inputs: cache is reused (fingerprint unchanged) and undo hits are preserved.
     app.draw { mut v => draw(mut state, mut v) }
     assert state.transcript_cache_fp == fp0
-    assert state.transcript_lines.len() == lines0
+    assert state.transcript_blocks.len() == blocks0
     assert state.transcript_content_h == rows0
     assert state.undo_hits.len() == 1u64
 
@@ -2294,4 +2301,85 @@ test "queue dock keys select, edit, steer, remove and dequeue pending inbox rows
         std.sync.Sink.release(move sink)
         std.sync.Channel.release(jobs)
     }
+}
+
+test "adaptive frame pacing uses twice the median frame cost clamped to 16..100 ms" {
+    let fast = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert frame_pace_record(mut fast, 2_000_000u64) == 16_000_000u64
+    let mid = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert frame_pace_record(mut mid, 30_000_000u64) == 60_000_000u64
+    let slow = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert frame_pace_record(mut slow, 80_000_000u64) == 100_000_000u64
+    // Five-sample median: sorted [10, 10, 20, 40, 100] ms -> 20 ms * 2 = 40 ms.
+    let win = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let _ = frame_pace_record(mut win, 10_000_000u64)
+    let _ = frame_pace_record(mut win, 10_000_000u64)
+    let _ = frame_pace_record(mut win, 20_000_000u64)
+    let _ = frame_pace_record(mut win, 40_000_000u64)
+    assert frame_pace_record(mut win, 100_000_000u64) == 40_000_000u64
+}
+
+test "streaming assistant block cache matches a fresh full layout across chunks" {
+    let chunks: Vec<str> = [
+        "# Title\n\nfirst paragraph with several words that should wrap across the column width when long enough\n\n- item one\n- item two\n\n",
+        "Here is a table:\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n",
+        "```blood\nfn main() {\n  let x = 1\n",
+        "}\n```\n\ntail paragraph that keeps streaming",
+    ]
+    let streamed = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    let app = tui.TestApp.new<UiMsg>(46u16, 18u16)
+    for chunk in chunks {
+        assert on_ui(mut streamed, UiMsg.Delta { text: chunk.clone() }) is .None
+        app.draw { mut v => draw(mut streamed, mut v) }
+    }
+    // Completed Markdown blocks were baked into the stable prefix and reused across deltas.
+    assert streamed.stream_src_len[0u64] > 0u64
+    assert streamed.stream_stable_rows[0u64] > 0u64
+    let full_text: str = ""
+    for chunk in chunks { full_text.push(chunk) }
+    let full = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert on_ui(mut full, UiMsg.Delta { text: full_text }) is .None
+    let app2 = tui.TestApp.new<UiMsg>(46u16, 18u16)
+    app2.draw { mut v => draw(mut full, mut v) }
+    assert streamed.transcript_blocks.len() == full.transcript_blocks.len()
+    for i in 0..streamed.transcript_blocks.len() {
+        assert streamed.transcript_blocks[i].len() == full.transcript_blocks[i].len()
+        for j in 0..streamed.transcript_blocks[i].len() {
+            assert streamed.transcript_blocks[i][j] == full.transcript_blocks[i][j]
+        }
+    }
+}
+
+test "width changes keep the scrolled transcript anchored to the same content row" {
+    let para: str = ""
+    for i in 0..80 {
+        para.push("word${i} ")
+    }
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.entries.push(Entry { who: "you", text: "first question", msg_index: 0i64 })
+    state.entries.push(Entry { who: "writ", text: para.clone() })
+    state.entries.push(Entry { who: "you", text: "second question", msg_index: 1i64 })
+    state.entries.push(Entry { who: "writ", text: para.clone() })
+    let app = tui.TestApp.new<UiMsg>(70u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.transcript_content_h > 30u64
+    // Scroll to a text row inside the first long answer, not on its header/separator.
+    let target: u64 = state.transcript_starts[1u64] + 3u64
+    state.follow_tail = false
+    state.scroll = target.to_u32()
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.scroll.to_u64() == target
+
+    // Narrowing rewraps the paragraph; the anchor keeps the same entry/character position.
+    app.resize(40u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    let narrow_row: u64 = state.scroll.to_u64()
+    assert narrow_row >= state.transcript_starts[1u64]
+    assert narrow_row < state.transcript_starts[1u64] + state.transcript_blocks[1u64].len()
+    assert transcript_entry_at_row(state, narrow_row) == 1u64
+
+    // Widening back returns to the original row because the stored anchor is reused.
+    app.resize(70u16, 18u16)
+    app.draw { mut v => draw(mut state, mut v) }
+    assert state.scroll.to_u64() == target
 }

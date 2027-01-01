@@ -236,9 +236,40 @@ pub layer NoInbox: Inbox {
     fn repair() -> u64 { 0u64 }
 }
 
+priv struct InboxCache {
+    pub rev: u64 = 0u64,
+    pub valid: bool = false,
+    pub state: InboxState = InboxState {},
+}
+
+priv fn release_inbox_cache(move c: std.sync.Shared<std.sync.Mutex<InboxCache>>) {
+    std.sync.Shared.release_mutex(move c)
+}
+
+/// Folded pending state, cached against the session log's mutation revision. Folding the log
+/// requires `SessionStore.events()`, which copies every event (message text included); the UI
+/// poller asks for the inbox once a second, so cache hits keep an idle session I/O-free.
+priv fn inbox_cached_state(cache: std.sync.Shared<std.sync.Mutex<InboxCache>>) -> InboxState needs { SessionStore } {
+    let rev: u64 = SessionStore.revision()
+    let hit: bool = std.sync.Shared.with_mutex(cache, { c => c.valid && c.rev == rev })
+    if hit {
+        return std.sync.Shared.with_mutex(cache, { c => c.state.clone() })
+    }
+    let st: InboxState = fold_inbox(SessionStore.events())
+    std.sync.Shared.with_mutex(cache, { mut c =>
+        c.rev = rev
+        c.state = st.clone()
+        c.valid = true
+    })
+    st
+}
+
 /// Default inbox over the canonical session log: every mutation appends one `EVENT_INBOX`
 /// splice through `SessionStore.append_event`; reads fold those splices.
 pub layer DefaultInbox: Inbox needs { SessionStore } {
+    let cache: std.sync.Shared<std.sync.Mutex<InboxCache>> = std.sync.Shared.new_mutex<InboxCache>(InboxCache {})
+    defer release_inbox_cache(move cache);
+
     fn deliver(target: InputTarget, message: Message) -> str {
         let events: Vec<SessionEvent> = SessionStore.events()
         let seq: u64 = next_event_seq(events)
@@ -271,11 +302,11 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
     }
 
     fn state() -> InboxState {
-        fold_inbox(SessionStore.events())
+        inbox_cached_state(cache)
     }
 
     fn claim(target: InputTarget, turn: u64) -> Vec<PendingInput> {
-        let st: InboxState = fold_inbox(SessionStore.events())
+        let st: InboxState = inbox_cached_state(cache)
         let items: Vec<PendingInput> = []
         let n_step: u64 = st.next_step.len()
         if n_step > 0u64 {
@@ -309,7 +340,7 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
 
     fn return_claim(items: Vec<PendingInput>) {
         if items.len() == 0u64 { return }
-        let st: InboxState = fold_inbox(SessionStore.events())
+        let st: InboxState = inbox_cached_state(cache)
         let fresh: Vec<Message> = []
         for it in items {
             if !inbox_has_id(st.next_step, it.id) && !inbox_has_id(st.next_turn, it.id) {
@@ -328,7 +359,7 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
     }
 
     fn replace(id: str, message: Message) -> bool {
-        let st: InboxState = fold_inbox(SessionStore.events())
+        let st: InboxState = inbox_cached_state(cache)
         match find_pending(st, id) {
             .Some(found) => {
                 let mut_msg: Message = message.clone()
@@ -349,7 +380,7 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
     }
 
     fn remove(id: str) -> bool {
-        let st: InboxState = fold_inbox(SessionStore.events())
+        let st: InboxState = inbox_cached_state(cache)
         match find_pending(st, id) {
             .Some(found) => {
                 SessionStore.append_event(inbox_event(0u64, InboxSplice {
@@ -368,7 +399,7 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
     }
 
     fn take_all() -> Vec<PendingInput> {
-        let st: InboxState = fold_inbox(SessionStore.events())
+        let st: InboxState = inbox_cached_state(cache)
         let items: Vec<PendingInput> = []
         for it in st.next_step { items.push(it.clone()) }
         for it in st.next_turn { items.push(it.clone()) }
@@ -377,7 +408,7 @@ pub layer DefaultInbox: Inbox needs { SessionStore } {
     }
 
     fn clear() {
-        let st: InboxState = fold_inbox(SessionStore.events())
+        let st: InboxState = inbox_cached_state(cache)
         clear_lists(st)
     }
 

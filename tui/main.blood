@@ -249,8 +249,14 @@ pub struct State {
     pub tick: u64 = 0u64,
     /// Whether the last assistant entry is receiving streamed deltas.
     pub streaming: bool = false,
-    /// Tick phase used to throttle busy/idle spinner redraws when no text is streaming.
-    pub tick_phase: u8 = 3u8,
+    /// Last busy spinner redraw timestamp (ns): waiting-for-reply frames are throttled by time
+    /// rather than tick count so adaptive frame pacing does not speed up the spinner.
+    pub last_spin_ns: u64 = 0u64,
+    /// Recent draw-builder durations (ns) for adaptive frame pacing: a 5-sample window whose
+    /// median x2 sets the busy frame interval, clamped to [16 ms, 100 ms] (pi-style).
+    pub frame_costs: Vec<u64> = [],
+    pub frame_cost_ix: u64 = 0u64,
+    pub frame_interval_ns: u64 = 80_000_000u64,
     /// Prompt history, newest last; Up/Down browse it from the first/last input line.
     pub history: Vec<str> = [],
     pub history_ix: i64 = -1i64,
@@ -308,17 +314,42 @@ pub struct State {
     pub scrollbar_hover: bool = false,
     pub scrollbar_dragging: bool = false,
     pub scrollbar_drag_offset: u64 = 0u64,
-    /// Rendered transcript lines in content coordinates, rebuilt by draw for selection/copy.
-    pub transcript_lines: Vec<str> = [],
+    /// Rendered transcript text, one block of lines per entry (no separator row), in content
+    /// coordinates. A block is rebuilt only when its own fingerprint changes (e.g. the entry is
+    /// streaming) or the content width changes, so a redraw re-wraps nothing unchanged.
+    pub transcript_blocks: Vec<Vec<str>> = [],
+    /// Per-entry fingerprint each cached block was built for.
+    pub transcript_block_fp: Vec<u64> = [],
+    /// Content row where entry `i`'s block starts; separator rows sit at `starts[i] - 1`.
+    pub transcript_starts: Vec<u64> = [],
     pub transcript_w: u64 = 0u64,
     pub transcript_content_w: u64 = 0u64,
     pub transcript_wm: ui.tokens.WidthMethod = .Unicode,
+    /// Streaming-assistant prefix cache, parallel to `transcript_blocks`: the byte length of
+    /// entry `i`'s text already rendered into the stable part of its block, how many rows that
+    /// stable prefix occupies, and the header/context fingerprint it was built for. Each delta
+    /// appends only newly finished Markdown blocks instead of re-wrapping the whole entry.
+    pub stream_src_len: Vec<u64> = [],
+    pub stream_stable_rows: Vec<u64> = [],
+    pub stream_key: Vec<u64> = [],
     /// Render-layout cache key: a cheap fingerprint of everything the transcript projection
     /// depends on, plus the column/viewport size it was built for.
     pub transcript_cache_fp: u64 = 0u64,
     pub transcript_cache_cols: u64 = 0u64,
     pub transcript_cache_rows: u64 = 0u64,
     pub transcript_cache_valid: bool = false,
+    /// Rewrap scroll anchor: entry/text position at the top before a width change, kept across
+    /// consecutive width changes until the user scrolls or the transcript content changes.
+    pub resize_anchor_valid: bool = false,
+    pub resize_anchor_entry: u64 = 0u64,
+    pub resize_anchor_text: u64 = 0u64,
+    pub resize_anchor_blank: bool = false,
+    pub resize_anchor_blank_above: u64 = 0u64,
+    pub resize_anchor_sep: bool = false,
+    pub resize_anchor_proj_fp: u64 = 0u64,
+    /// Scroll at the end of the last draw, so a manual scroll between draws drops the anchor.
+    pub last_draw_scroll: u32 = 0u32,
+    pub last_draw_valid: bool = false,
     /// Mouse text selection: anchor/focus are inclusive cells in content coordinates.
     pub sel_active: bool = false,
     pub sel_valid: bool = false,
@@ -427,8 +458,9 @@ fn clip_text(text: str, max: u64) -> str {
     "${text[0..cut]}\n[... truncated for display ...]"
 }
 
-fn clean_markdown_line(line: str) -> str {
-    let trimmed: str = line.trim()
+fn clean_markdown_line(line: view str) -> str {
+    let text: str = line.to_owned()
+    let trimmed: str = text.trim()
     if trimmed.starts_with("#") {
         let i = 0u64
         while i < trimmed.len() && trimmed.byte(i) == '#' {
@@ -442,7 +474,7 @@ fn clean_markdown_line(line: str) -> str {
     if trimmed.starts_with("- ") {
         return "• ${trimmed[2..trimmed.len()]}"
     }
-    let cleaned: str = line.replace("**", "").replace("__", "").replace("`", "")
+    let cleaned: str = text.replace("**", "").replace("__", "").replace("`", "")
     cleaned
 }
 
@@ -489,7 +521,7 @@ priv fn table_is_row(line: str) -> bool {
     t.len() > 0u64 && t.contains("|")
 }
 
-priv fn table_starts_at(lines: Vec<str>, i: u64) -> bool {
+priv fn table_starts_at(lines: Vec<view str>, i: u64) -> bool {
     if i + 1u64 >= lines.len() { return false }
     if !table_is_row(lines[i]) { return false }
     table_separator_align(lines[i + 1u64]) is .Some(_)
@@ -590,12 +622,12 @@ fn is_table_border_line(line: str) -> bool {
 
 fn draw_assistant_text(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, table_width: u64, method: ui.tokens.WidthMethod) {
     let in_code = false
-    let lines: Vec<str> = text.lines()
+    let lines: Vec<view str> = text.lines_views()
     let count: u64 = lines.len()
     let i = 0u64
     while i < count {
-        let raw: str = lines[i]
-        let trimmed: str = raw.trim()
+        let raw: view str = lines[i]
+        let trimmed: view str = raw.trim_view()
         if trimmed.starts_with("```") {
             in_code = !in_code
             i += 1u64
@@ -603,8 +635,8 @@ fn draw_assistant_text(mut v: tui.View<UiMsg>, text: str, th: tui.Theme, table_w
         }
         if !in_code && table_starts_at(lines, i) {
             let rows: Vec<str> = []
-            while i < count && table_is_row(lines[i]) && !lines[i].trim().starts_with("```") {
-                rows.push(lines[i].clone())
+            while i < count && table_is_row(lines[i]) && !lines[i].trim_view().starts_with("```") {
+                rows.push(lines[i].to_owned())
                 i += 1u64
             }
             let rendered: Vec<str> = render_markdown_table(rows, table_width, method)
@@ -713,32 +745,79 @@ priv fn fit_line(text: str, width: u64, method: ui.tokens.WidthMethod) -> str {
     "${text[0u64..tr.head]}…"
 }
 
-/// Append the actual wrapped lines of `text` (same wrapping engine as the TUI renderer).
-priv fn push_wrapped_lines(mut out: Vec<str>, text: str, width: u64, method: ui.tokens.WidthMethod) {
+/// Append the actual wrapped lines of `text` (same wrapping engine as the TUI renderer), each
+/// prefixed with `prefix` in one allocation.
+priv fn push_wrapped_with_prefix(mut out: Vec<str>, text: str, prefix: str, width: u64, method: ui.tokens.WidthMethod) {
     let w: u64 = if width < 1u64 { 1u64 } else { width }
     let at = 0u64
     while at <= text.len() {
         let line = ui.tokens.next_wrapped_line_with(text, w, mut at, method)
-        out.push(text[line.start..line.end].clone())
+        if prefix.len() == 0u64 {
+            out.push(text[line.start..line.end].clone())
+        } else {
+            out.push("${prefix}${text[line.start..line.end]}")
+        }
     }
 }
 
 priv fn push_wrapped_prefixed(mut out: Vec<str>, text: str, width: u64, method: ui.tokens.WidthMethod) {
-    let wrapped: Vec<str> = []
-    push_wrapped_lines(mut wrapped, text, width, method)
-    for line in wrapped {
-        out.push("  ${line}")
+    push_wrapped_with_prefix(mut out, text, "  ", width, method)
+}
+
+/// Header rows of a writ (assistant) entry: leading blank, label, and optional reasoning block.
+/// Shared by the full builder and the streaming block cache so the stable prefix keeps its header.
+priv fn push_writ_header(mut out: Vec<str>, s: State, e: Entry, w: u64, method: ui.tokens.WidthMethod) {
+    out.push("")
+    let label: str = if e.streaming { tr(s.lang, "writ.writing") } else { "● writ" }
+    out.push("  ${fit_line(label, w, method)}")
+    if e.reasoning.len() > 0u64 {
+        let rlen: str = "${e.reasoning.len()}"
+        let tlabel: str = if e.show_reasoning {
+            tf1(s.lang, "thinking.hide", rlen)
+        } else {
+            tf1(s.lang, "thinking.show", rlen)
+        }
+        out.push("  ${fit_line(tlabel, w, method)}")
+        if e.show_reasoning {
+            push_wrapped_prefixed(mut out, e.reasoning, w, method)
+        }
     }
+}
+
+/// Nearest byte offset past a blank line outside a fenced code block: the end of the last
+/// completed Markdown block in a streaming assistant text (0 when no block is complete yet).
+/// Text before this boundary renders identically on its own, so its lines can be cached.
+priv fn assistant_stable_prefix_len(text: str, from: u64) -> u64 {
+    let n: u64 = text.len()
+    if from >= n { return from }
+    let hay: [u8] = text
+    let i = from
+    let in_code = false
+    let stable = from
+    while i < n {
+        let nl: u64 = std.bytes.find_byte(hay, i, n, 10u8)
+        if nl >= n { break }
+        let end: u64 = if nl > i && hay[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let line: view str = text[i..end]
+        let trimmed: view str = line.trim_view()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+        } else if !in_code && trimmed.len() == 0u64 {
+            stable = nl + 1u64
+        }
+        i = nl + 1u64
+    }
+    stable
 }
 
 priv fn push_assistant_lines(mut out: Vec<str>, text: str, width: u64, method: ui.tokens.WidthMethod) {
     let in_code = false
-    let lines: Vec<str> = text.lines()
+    let lines: Vec<view str> = text.lines_views()
     let count: u64 = lines.len()
     let i = 0u64
     while i < count {
-        let raw: str = lines[i]
-        let trimmed: str = raw.trim()
+        let raw: view str = lines[i]
+        let trimmed: view str = raw.trim_view()
         if trimmed.starts_with("```") {
             in_code = !in_code
             i += 1u64
@@ -746,8 +825,8 @@ priv fn push_assistant_lines(mut out: Vec<str>, text: str, width: u64, method: u
         }
         if !in_code && table_starts_at(lines, i) {
             let rows: Vec<str> = []
-            while i < count && table_is_row(lines[i]) && !lines[i].trim().starts_with("```") {
-                rows.push(lines[i].clone())
+            while i < count && table_is_row(lines[i]) && !lines[i].trim_view().starts_with("```") {
+                rows.push(lines[i].to_owned())
                 i += 1u64
             }
             let table_w: u64 = if width > 4u64 { width - 4u64 } else { 1u64 }
@@ -784,6 +863,58 @@ priv fn layout_fp_mix(h: u64, v: u64) -> u64 {
     (h * 131u64 + (v % 1_000_000_007u64)) % 1_000_000_007u64
 }
 
+/// Cheap per-entry scalar fingerprint of the layout inputs: text/title/reasoning lengths, status
+/// flags, toggles, images. Lengths suffice because streams and tool results only grow, flags flip
+/// in place, and toggles flip bits.
+priv fn entry_layout_fp(e: Entry) -> u64 {
+    let f: u64 = (if e.running { 1u64 } else { 0u64 })
+        + (if e.is_error { 2u64 } else { 0u64 })
+        + (if e.streaming { 4u64 } else { 0u64 })
+        + (if e.show_reasoning { 8u64 } else { 0u64 })
+        + (if e.expand_override > 0i8 { 16u64 } else if e.expand_override < 0i8 { 32u64 } else { 0u64 })
+    let mi: u64 = if e.msg_index >= 0i64 { e.msg_index.to_u64() } else { 0u64 }
+    let h: u64 = layout_fp_mix(e.who.len(), e.text.len())
+    let h1: u64 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h, e.id.len()), e.title.len()), e.reasoning.len()), mi), f)
+    let h2: u64 = layout_fp_mix(layout_fp_mix(h1, e.images.len()), e.effort.len())
+    let h3 = h2
+    for img in e.images {
+        h3 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h3, img.id.len()), img.name.len()), img.width), img.height), img.bytes), img.media_type.len())
+    }
+    h3
+}
+
+/// Per-entry fingerprint of everything except the streaming assistant text length; combined
+/// with the width/context fingerprint to validate a streaming prefix cache.
+priv fn entry_stream_key_fp(e: Entry) -> u64 {
+    let f: u64 = (if e.running { 1u64 } else { 0u64 })
+        + (if e.is_error { 2u64 } else { 0u64 })
+        + (if e.streaming { 4u64 } else { 0u64 })
+        + (if e.show_reasoning { 8u64 } else { 0u64 })
+        + (if e.expand_override > 0i8 { 16u64 } else if e.expand_override < 0i8 { 32u64 } else { 0u64 })
+    let mi: u64 = if e.msg_index >= 0i64 { e.msg_index.to_u64() } else { 0u64 }
+    let h: u64 = layout_fp_mix(e.who.len(), e.reasoning.len())
+    let h1: u64 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h, e.id.len()), e.title.len()), mi), f), e.effort.len())
+    let h2: u64 = layout_fp_mix(h1, e.images.len())
+    let h3 = h2
+    for img in e.images {
+        h3 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h3, img.id.len()), img.name.len()), img.width), img.height), img.bytes), img.media_type.len())
+    }
+    h3
+}
+
+/// Fingerprint of the projection inputs shared by every entry at width `w`: toggles, language,
+/// shown image sizes, and the wrapping width/method.
+priv fn transcript_ctx_fp(s: State, w: u64, method: ui.tokens.WidthMethod) -> u64 {
+    let h: u64 = 17u64
+    let h0: u64 = layout_fp_mix(layout_fp_mix(layout_fp_mix(h, w), if s.expand_tools { 1u64 } else { 0u64 }), if s.lang == "zh" { 1u64 } else { 0u64 })
+    let h1: u64 = layout_fp_mix(layout_fp_mix(h0, if method == ui.tokens.WidthMethod.Unicode { 0u64 } else { 1u64 }), s.shown_images.len())
+    let h2 = h1
+    for img in s.shown_images {
+        h2 = layout_fp_mix(layout_fp_mix(layout_fp_mix(h2, img.id.len()), img.cols), img.rows)
+    }
+    h2
+}
+
 /// Cheap scalar fingerprint of the transcript's layout inputs. Avoids copying or scanning large
 /// text: streams and tool results grow in length, flags change in place, and toggles flip bits.
 priv fn transcript_fingerprint(s: State, cols: u64, viewport: u64) -> u64 {
@@ -791,107 +922,202 @@ priv fn transcript_fingerprint(s: State, cols: u64, viewport: u64) -> u64 {
     let h0: u64 = layout_fp_mix(layout_fp_mix(layout_fp_mix(h, cols), viewport), s.entries.len())
     let h1: u64 = layout_fp_mix(layout_fp_mix(h0, if s.expand_tools { 1u64 } else { 0u64 }), if s.lang == "zh" { 1u64 } else { 0u64 })
     let h2: u64 = layout_fp_mix(h1, s.shown_images.len())
-    let h3: u64 = h2
+    let h3 = h2
     for img in s.shown_images {
         h3 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h3, img.id.len()), img.cols), img.rows), img.id.len())
     }
-    let h4: u64 = h3
+    let h4 = h3
     for e in s.entries {
-        let f: u64 = (if e.running { 1u64 } else { 0u64 })
-            + (if e.is_error { 2u64 } else { 0u64 })
-            + (if e.streaming { 4u64 } else { 0u64 })
-            + (if e.show_reasoning { 8u64 } else { 0u64 })
-            + (if e.expand_override > 0i8 { 16u64 } else if e.expand_override < 0i8 { 32u64 } else { 0u64 })
-        let mi: u64 = if e.msg_index >= 0i64 { e.msg_index.to_u64() } else { 0u64 }
-        h4 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h4, e.who.len()), e.text.len()), e.id.len()), e.title.len()), e.reasoning.len())
-        h4 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h4, mi), f), e.images.len()), e.effort.len())
-        for img in e.images {
-            h4 = layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(layout_fp_mix(h4, img.id.len()), img.name.len()), img.width), img.height), img.bytes), img.media_type.len())
-        }
+        h4 = layout_fp_mix(layout_fp_mix(h4, entry_layout_fp(e)), e.text.len())
     }
     h4
 }
 
-/// Builds the screen-text projection of the transcript (including 2-cell left padding, entry
-/// padding/gap rows, and scrollbar-reserved width already excluded from `content_w`).
-priv fn build_transcript_lines(s: State, content_w: u64, method: ui.tokens.WidthMethod, mut hits: Vec<UndoHit>) -> Vec<str> {
+/// Screen-text projection of one entry (2-cell left padding, entry padding rows included, no
+/// separator row). This is the text half of the entry widget; draw paints the widget half.
+priv fn build_entry_lines(s: State, e: Entry, w_in: u64, method: ui.tokens.WidthMethod) -> Vec<str> {
     let out: Vec<str> = []
-    let w: u64 = if content_w < 1u64 { 1u64 } else { content_w }
-    for i in 0..s.entries.len() {
-        let e = s.entries[i]
-        if i > 0u64 { out.push("") }
-        if e.who == "you" {
-            if e.msg_index >= 0i64 {
-                hits.push(UndoHit { entry_index: i, msg_index: e.msg_index, content_row: out.len() })
-            }
-            out.push("")
-            push_wrapped_prefixed(mut out, "› ${e.text}", w, method)
-            for img in e.images {
-                push_image_text_lines(mut out, s, img, w, method)
-            }
-            out.push("")
-        } else if e.who == "job" {
-            out.push("")
-            push_wrapped_prefixed(mut out, "⚙ ${e.text}", w, method)
-            out.push("")
-        } else if e.who == "tool" {
-            let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
-            let state_word: str = if e.running { tr(s.lang, "tool.running") } else if e.is_error { tr(s.lang, "tool.failed") } else { tr(s.lang, "tool.done") }
-            let head: str = "${running_marker} ${e.title}  [${state_word}]"
-            out.push("")
-            push_wrapped_prefixed(mut out, head, w, method)
-            let lines: Vec<str> = e.text.lines()
-            let total: u64 = lines.len()
-            let expanded: bool = entry_tools_expanded(s, e)
-            let limit: u64 = if !expanded && total > 8u64 { 8u64 } else { total }
-            for k in 0..limit {
-                let raw: str = lines[k]
-                let body: str = if raw.len() == 0u64 { " " } else { raw.clone() }
-                out.push("  ${fit_line(body, w, method)}")
-            }
-            if limit < total {
-                let hidden: u64 = total - limit
-                let hidden_txt: str = "${hidden}"
-                out.push("  ${fit_line(tf1(s.lang, "tool.more", hidden_txt), w, method)}")
-            } else if expanded && total > 8u64 {
-                out.push("  ${fit_line(tr(s.lang, "tool.collapse"), w, method)}")
-            }
-            for img in e.images {
-                push_image_text_lines(mut out, s, img, w, method)
-            }
-            out.push("")
-        } else if e.who == "error" {
-            out.push("")
-            out.push("  ${fit_line(tr(s.lang, "error.label"), w, method)}")
-            push_wrapped_prefixed(mut out, e.text, w, method)
-            out.push("")
-        } else if e.who == "info" {
-            out.push("")
-            push_wrapped_prefixed(mut out, e.text, w, method)
-            out.push("")
-        } else {
-            out.push("")
-            let label: str = if e.streaming { tr(s.lang, "writ.writing") } else { "● writ" }
-            out.push("  ${fit_line(label, w, method)}")
-            if e.reasoning.len() > 0u64 {
-                let rlen: str = "${e.reasoning.len()}"
-                let tlabel: str = if e.show_reasoning {
-                    tf1(s.lang, "thinking.hide", rlen)
-                } else {
-                    tf1(s.lang, "thinking.show", rlen)
-                }
-                out.push("  ${fit_line(tlabel, w, method)}")
-                if e.show_reasoning {
-                    push_wrapped_prefixed(mut out, e.reasoning, w, method)
-                }
-            }
-            if e.text.len() > 0u64 {
-                push_assistant_lines(mut out, e.text, w, method)
-            }
-            out.push("")
+    let w: u64 = if w_in < 1u64 { 1u64 } else { w_in }
+    if e.who == "you" {
+        out.push("")
+        push_wrapped_prefixed(mut out, "› ${e.text}", w, method)
+        for img in e.images {
+            push_image_text_lines(mut out, s, img, w, method)
         }
+        out.push("")
+    } else if e.who == "job" {
+        out.push("")
+        push_wrapped_prefixed(mut out, "⚙ ${e.text}", w, method)
+        out.push("")
+    } else if e.who == "tool" {
+        let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
+        let state_word: str = if e.running { tr(s.lang, "tool.running") } else if e.is_error { tr(s.lang, "tool.failed") } else { tr(s.lang, "tool.done") }
+        let head: str = "${running_marker} ${e.title}  [${state_word}]"
+        out.push("")
+        push_wrapped_prefixed(mut out, head, w, method)
+        let lines: Vec<str> = e.text.lines()
+        let total: u64 = lines.len()
+        let expanded: bool = entry_tools_expanded(s, e)
+        let limit: u64 = if !expanded && total > 8u64 { 8u64 } else { total }
+        for k in 0..limit {
+            let raw: str = lines[k]
+            let body: str = if raw.len() == 0u64 { " " } else { raw.clone() }
+            out.push("  ${fit_line(body, w, method)}")
+        }
+        if limit < total {
+            let hidden: u64 = total - limit
+            let hidden_txt: str = "${hidden}"
+            out.push("  ${fit_line(tf1(s.lang, "tool.more", hidden_txt), w, method)}")
+        } else if expanded && total > 8u64 {
+            out.push("  ${fit_line(tr(s.lang, "tool.collapse"), w, method)}")
+        }
+        for img in e.images {
+            push_image_text_lines(mut out, s, img, w, method)
+        }
+        out.push("")
+    } else if e.who == "error" {
+        out.push("")
+        out.push("  ${fit_line(tr(s.lang, "error.label"), w, method)}")
+        push_wrapped_prefixed(mut out, e.text, w, method)
+        out.push("")
+    } else if e.who == "info" {
+        out.push("")
+        push_wrapped_prefixed(mut out, e.text, w, method)
+        out.push("")
+    } else {
+        push_writ_header(mut out, s, e, w, method)
+        if e.text.len() > 0u64 {
+            push_assistant_lines(mut out, e.text, w, method)
+        }
+        out.push("")
     }
     out
+}
+
+/// Brings the per-entry projection cache up to date for content width `w`: only entries whose
+/// fingerprint changed are re-wrapped; then the row index, undo anchors and total height update.
+priv fn refresh_transcript_blocks(mut s: State, w: u64, method: ui.tokens.WidthMethod) {
+    let n: u64 = s.entries.len()
+    let ctxp: u64 = transcript_ctx_fp(s, w, method)
+    if s.transcript_blocks.len() > n { std.Vec.truncate(mut s.transcript_blocks, n) }
+    if s.transcript_block_fp.len() > n { std.Vec.truncate(mut s.transcript_block_fp, n) }
+    if s.stream_src_len.len() > n { std.Vec.truncate(mut s.stream_src_len, n) }
+    if s.stream_stable_rows.len() > n { std.Vec.truncate(mut s.stream_stable_rows, n) }
+    if s.stream_key.len() > n { std.Vec.truncate(mut s.stream_key, n) }
+    while s.transcript_blocks.len() < n {
+        let empty: Vec<str> = []
+        s.transcript_blocks.push(empty)
+        s.transcript_block_fp.push(0u64)
+        s.stream_src_len.push(0u64)
+        s.stream_stable_rows.push(0u64)
+        s.stream_key.push(0u64)
+    }
+    let i = 0u64
+    while i < n {
+        let e = s.entries[i]
+        let fp: u64 = layout_fp_mix(ctxp, entry_layout_fp(e))
+        if s.transcript_block_fp[i] != fp {
+            let streaming_writ: bool = e.who == "writ" && e.streaming
+            if streaming_writ {
+                let skey: u64 = layout_fp_mix(ctxp, entry_stream_key_fp(e)) + 1u64
+                let can_reuse: bool = s.stream_key[i] == skey
+                    && s.stream_src_len[i] <= e.text.len()
+                    && s.stream_stable_rows[i] <= s.transcript_blocks[i].len()
+                let blk: Vec<str> = if can_reuse {
+                    let old: Vec<str> = std.mem.take(mut s.transcript_blocks[i])
+                    std.Vec.truncate(mut old, s.stream_stable_rows[i])
+                    let old_src: u64 = s.stream_src_len[i]
+                    let new_src: u64 = assistant_stable_prefix_len(e.text, old_src)
+                    if new_src > old_src {
+                        let chunk: str = e.text[old_src..new_src].clone()
+                        push_assistant_lines(mut old, chunk, w, method)
+                        s.stream_src_len[i] = new_src
+                        s.stream_stable_rows[i] = old.len()
+                    }
+                    let tail_from: u64 = s.stream_src_len[i]
+                    if tail_from < e.text.len() {
+                        let tail: str = e.text[tail_from..e.text.len()].clone()
+                        push_assistant_lines(mut old, tail, w, method)
+                    }
+                    old.push("")
+                    old
+                } else {
+                    let next: Vec<str> = []
+                    push_writ_header(mut next, s, e, w, method)
+                    let stable_src: u64 = assistant_stable_prefix_len(e.text, 0u64)
+                    if stable_src > 0u64 {
+                        let head_text: str = e.text[0u64..stable_src].clone()
+                        push_assistant_lines(mut next, head_text, w, method)
+                    }
+                    s.stream_stable_rows[i] = next.len()
+                    s.stream_src_len[i] = stable_src
+                    s.stream_key[i] = skey
+                    if stable_src < e.text.len() {
+                        let tail: str = e.text[stable_src..e.text.len()].clone()
+                        push_assistant_lines(mut next, tail, w, method)
+                    }
+                    next.push("")
+                    next
+                }
+                s.transcript_blocks[i] = blk
+            } else {
+                let blk: Vec<str> = build_entry_lines(s, e, w, method)
+                s.transcript_blocks[i] = blk
+                s.stream_key[i] = 0u64
+                s.stream_src_len[i] = 0u64
+                s.stream_stable_rows[i] = 0u64
+            }
+            s.transcript_block_fp[i] = fp
+        }
+        i += 1u64
+    }
+    std.Vec.clear(mut s.transcript_starts)
+    std.Vec.clear(mut s.undo_hits)
+    let row = 0u64
+    let k = 0u64
+    while k < n {
+        if k > 0u64 { row += 1u64 }
+        s.transcript_starts.push(row)
+        let e = s.entries[k]
+        if e.who == "you" && e.msg_index >= 0i64 {
+            s.undo_hits.push(UndoHit { entry_index: k, msg_index: e.msg_index, content_row: row })
+        }
+        row += s.transcript_blocks[k].len()
+        k += 1u64
+    }
+    s.transcript_content_w = w
+    s.transcript_content_h = row
+}
+
+/// Screen-text content row `row` of the cached projection (`""` for a separator row or past the
+/// end).
+priv fn transcript_row(s: State, row: u64) -> view str {
+    let n: u64 = s.transcript_starts.len()
+    if n == 0u64 { return "" }
+    let lo = 0u64
+    let hi = n
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.transcript_starts[mid] <= row { lo = mid } else { hi = mid }
+    }
+    let base: u64 = s.transcript_starts[lo]
+    let idx: u64 = row - base
+    let block = s.transcript_blocks[lo]
+    if idx < block.len() { return block[idx] }
+    ""
+}
+
+/// First entry whose block has a row at or after `row` (skips entries scrolled above the top).
+priv fn transcript_entry_at_row(s: State, row: u64) -> u64 {
+    let n: u64 = s.transcript_blocks.len()
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let end: u64 = s.transcript_starts[mid] + s.transcript_blocks[mid].len()
+        if end <= row { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
 }
 
 priv fn slice_line_cols(line: str, start: u64, end: u64, method: ui.tokens.WidthMethod) -> str {
@@ -931,12 +1157,11 @@ priv fn selection_text(s: State) -> str {
         .Some(v) => v,
         .None => return "",
     }
-    let lines = s.transcript_lines
-    if lines.len() == 0u64 || r.start_row >= lines.len() { return "" }
-    let end_row: u64 = std.num.min<u64>(r.end_row, lines.len() - 1u64)
+    if s.transcript_content_h == 0u64 || r.start_row >= s.transcript_content_h { return "" }
+    let end_row: u64 = std.num.min<u64>(r.end_row, s.transcript_content_h - 1u64)
     let out: str = ""
     for row in r.start_row..end_row + 1u64 {
-        let line: str = lines[row]
+        let line: view str = transcript_row(s, row)
         let line_w: u64 = ui.tokens.str_width_with(line, s.transcript_wm)
         let c0: u64 = if row == r.start_row { std.num.min<u64>(r.start_col, line_w) } else { 0u64 }
         let c1: u64 = if row == end_row { std.num.min<u64>(r.end_col + 1u64, line_w) } else { line_w }
@@ -976,9 +1201,8 @@ priv fn sel_cells(line: str, method: ui.tokens.WidthMethod) -> Vec<SelCell> {
 }
 
 priv fn word_range_at(s: State, row: u64, col: u64) -> Option<SelRange> {
-    let lines = s.transcript_lines
-    if row >= lines.len() { return Option.None }
-    let cells: Vec<SelCell> = sel_cells(lines[row], s.transcript_wm)
+    if row >= s.transcript_content_h { return Option.None }
+    let cells: Vec<SelCell> = sel_cells(transcript_row(s, row), s.transcript_wm)
     if cells.len() == 0u64 { return Option.None }
     let clicked: i64 = -1i64
     for i in 0..cells.len() {
@@ -1008,9 +1232,8 @@ priv fn word_range_at(s: State, row: u64, col: u64) -> Option<SelRange> {
 }
 
 priv fn line_range_at(s: State, row: u64) -> Option<SelRange> {
-    let lines = s.transcript_lines
-    if row >= lines.len() { return Option.None }
-    let w: u64 = ui.tokens.str_width_with(lines[row], s.transcript_wm)
+    if row >= s.transcript_content_h { return Option.None }
+    let w: u64 = ui.tokens.str_width_with(transcript_row(s, row), s.transcript_wm)
     Option.Some(SelRange {
         start_row: row,
         start_col: 0u64,
@@ -1020,7 +1243,7 @@ priv fn line_range_at(s: State, row: u64) -> Option<SelRange> {
 }
 
 priv fn point_in_transcript(s: State, screen_row: u32, screen_col: u32) -> bool {
-    if s.transcript_w == 0u64 || s.transcript_rows == 0u64 || s.transcript_lines.len() == 0u64 { return false }
+    if s.transcript_w == 0u64 || s.transcript_rows == 0u64 || s.transcript_content_h == 0u64 { return false }
     let r = screen_row.to_u64()
     if r < s.transcript_top || r >= s.transcript_top + s.transcript_rows { return false }
     screen_col.to_u64() < s.transcript_w
@@ -1028,7 +1251,7 @@ priv fn point_in_transcript(s: State, screen_row: u32, screen_col: u32) -> bool 
 
 /// Maps a screen cell to a content selection point (clamped to visible transcript content).
 priv fn screen_selection_point(s: State, screen_row: u32, screen_col: u32) -> SelRange {
-    if s.transcript_rows == 0u64 || s.transcript_lines.len() == 0u64 {
+    if s.transcript_rows == 0u64 || s.transcript_content_h == 0u64 {
         return SelRange {}
     }
     let top = s.transcript_top
@@ -1036,7 +1259,7 @@ priv fn screen_selection_point(s: State, screen_row: u32, screen_col: u32) -> Se
     let r = screen_row.to_u64()
     let clamped_r: u64 = if r < top { top } else if r >= bottom { bottom - 1u64 } else { r }
     let vis: u64 = if clamped_r >= top { clamped_r - top } else { 0u64 }
-    let crow: u64 = std.num.min<u64>(s.scroll.to_u64() + vis, s.transcript_lines.len() - 1u64)
+    let crow: u64 = std.num.min<u64>(s.scroll.to_u64() + vis, s.transcript_content_h - 1u64)
     let col: u64 = std.num.min<u64>(screen_col.to_u64(), s.transcript_w.saturating_sub(1u64))
     SelRange { start_row: crow, start_col: col, end_row: crow, end_col: col }
 }
@@ -1157,14 +1380,13 @@ fn draw_selection(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
     let br = selection_bounds(s)
     if br is .None { return }
     let r: SelRange = match br { .Some(val) => val, .None => return }
-    let lines = s.transcript_lines
-    if lines.len() == 0u64 || s.transcript_rows == 0u64 || s.transcript_w == 0u64 { return }
+    if s.transcript_content_h == 0u64 || s.transcript_rows == 0u64 || s.transcript_w == 0u64 { return }
     let vis_start: u64 = s.scroll.to_u64()
     let vis_end: u64 = vis_start + s.transcript_rows
     let from_row: u64 = std.num.max<u64>(r.start_row, vis_start)
-    let to_row: u64 = std.num.min<u64>(r.end_row + 1u64, std.num.min<u64>(lines.len(), vis_end))
+    let to_row: u64 = std.num.min<u64>(r.end_row + 1u64, std.num.min<u64>(s.transcript_content_h, vis_end))
     for crow in from_row..to_row {
-        let line: str = lines[crow]
+        let line: view str = transcript_row(s, crow)
         let line_w: u64 = ui.tokens.str_width_with(line, s.transcript_wm)
         let c0: u64 = if crow == r.start_row { std.num.min<u64>(r.start_col, line_w) } else { 0u64 }
         let c1: u64 = if crow == r.end_row { std.num.min<u64>(r.end_col + 1u64, line_w) } else { line_w }
@@ -1364,63 +1586,83 @@ fn draw_transcript(mut v: tui.View<UiMsg>, s: State, th: tui.Theme) {
                 v.text(tr(s.lang, "empty.hint"), .{ wrap: true, width: .Fill, foreground: th.faint.foreground, attributes: th.faint.attributes })
             }
         }
-        for i in 0..s.entries.len() {
-            let e = s.entries[i]
-            let eth = effort_theme(th, entry_effort(s, e))
-            if e.who == "you" {
-                v.col_keyed("entry-$i", width: .Fill, background: eth.selected, padding: .xy(2, 1)) { v =>
-                    v.text_untrusted("› ${e.text}", .{ wrap: true, width: .Fill, foreground: eth.text.foreground })
-                    if e.images.len() > 0u64 {
-                        draw_entry_images(mut v, s, e, eth)
-                    }
+        // Only entries intersecting the viewport become children; a leading spacer keeps their
+        // content rows identical to the cached projection (`starts[i]`, with the 1-row scroll
+        // gap standing in for each separator row), so paint clipping, hit testing and the
+        // scrollbar all read the same coordinates as before.
+        let n: u64 = s.transcript_blocks.len()
+        if n > 0u64 && s.transcript_rows > 0u64 {
+            let vis_start: u64 = s.scroll.to_u64()
+            let vis_end: u64 = vis_start + s.transcript_rows
+            let first: u64 = transcript_entry_at_row(s, vis_start)
+            if first < n {
+                let top: u64 = if first > 0u64 { s.transcript_starts[first] } else { 0u64 }
+                if top >= 2u64 {
+                    let gap_h: u64 = top - 1u64
+                    let gap16: u16 = if gap_h > 65535u64 { 65535u16 } else { gap_h.to_u16() }
+                    v.spacer(.Fill, .fixed(gap16))
                 }
-            } else if e.who == "job" {
-                v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
-                    v.text_untrusted("⚙ ${e.text}", .{ wrap: true, width: .Fill, foreground: th.quiet.foreground, dim: true })
-                }
-            } else if e.who == "tool" {
-                let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
-                let marker_fg = if e.running { eth.accent.foreground } else if e.is_error { eth.danger.foreground } else { eth.ok.foreground }
-                let state_word: str = if e.running { tr(s.lang, "tool.running") } else if e.is_error { tr(s.lang, "tool.failed") } else { tr(s.lang, "tool.done") }
-                let head: str = "${running_marker} ${e.title}  [${state_word}]"
-                v.col_keyed("entry-$i", width: .Fill, background: eth.raised, padding: .xy(2, 1)) { v =>
-                    v.text_untrusted(head, .{ width: .Fill, foreground: marker_fg, bold: true, wrap: true })
-                    if e.text.len() > 0u64 {
-                        draw_tool_body(mut v, e.text, eth, entry_tools_expanded(s, e), s.lang, i)
-                    }
-                    if e.images.len() > 0u64 {
-                        draw_entry_images(mut v, s, e, eth)
-                    }
-                }
-            } else if e.who == "error" {
-                v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
-                    v.text(tr(s.lang, "error.label"), foreground: th.danger.foreground, attributes: th.danger.attributes, bold: true)
-                    v.text_untrusted(e.text, .{ wrap: true, width: .Fill, foreground: th.danger.foreground })
-                }
-            } else if e.who == "info" {
-                v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
-                    v.text_untrusted(e.text, .{ wrap: true, width: .Fill, foreground: th.quiet.foreground, dim: true })
-                }
-            } else {
-                v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
-                    let label: str = if e.streaming { tr(s.lang, "writ.writing") } else { "● writ" }
-                    v.text(label, foreground: eth.accent.foreground, attributes: eth.accent.attributes, bold: true)
-                    if e.reasoning.len() > 0u64 {
-                        let rlen: str = "${e.reasoning.len()}"
-                        let tlabel: str = if e.show_reasoning {
-                            tf1(s.lang, "thinking.hide", rlen)
-                        } else {
-                            tf1(s.lang, "thinking.show", rlen)
+                let last_excl: u64 = std.num.min<u64>(s.transcript_blocks.len(), s.entries.len())
+                for i in first..last_excl {
+                    if i > first && s.transcript_starts[i] >= vis_end { break }
+                    let e = s.entries[i]
+                    let eth = effort_theme(th, entry_effort(s, e))
+                    if e.who == "you" {
+                        v.col_keyed("entry-$i", width: .Fill, background: eth.selected, padding: .xy(2, 1)) { v =>
+                            v.text_untrusted("› ${e.text}", .{ wrap: true, width: .Fill, foreground: eth.text.foreground })
+                            if e.images.len() > 0u64 {
+                                draw_entry_images(mut v, s, e, eth)
+                            }
                         }
-                        v.text_untrusted(tlabel, .{ width: .Fill, foreground: eth.quiet.foreground, dim: true })
-                        v.on_click(UiMsg.ToggleThinking { index: i })
-                        if e.show_reasoning {
-                            v.text_untrusted(e.reasoning, .{ wrap: true, width: .Fill, foreground: eth.faint.foreground, attributes: eth.faint.attributes })
+                    } else if e.who == "job" {
+                        v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
+                            v.text_untrusted("⚙ ${e.text}", .{ wrap: true, width: .Fill, foreground: th.quiet.foreground, dim: true })
                         }
-                    }
-                    if e.text.len() > 0u64 {
-                        let table_w: u64 = if s.transcript_content_w > 4u64 { s.transcript_content_w - 4u64 } else { 1u64 }
-                        draw_assistant_text(mut v, e.text, eth, table_w, s.transcript_wm)
+                    } else if e.who == "tool" {
+                        let running_marker: str = if e.running { "…" } else if e.is_error { "✗" } else { "✓" }
+                        let marker_fg = if e.running { eth.accent.foreground } else if e.is_error { eth.danger.foreground } else { eth.ok.foreground }
+                        let state_word: str = if e.running { tr(s.lang, "tool.running") } else if e.is_error { tr(s.lang, "tool.failed") } else { tr(s.lang, "tool.done") }
+                        let head: str = "${running_marker} ${e.title}  [${state_word}]"
+                        v.col_keyed("entry-$i", width: .Fill, background: eth.raised, padding: .xy(2, 1)) { v =>
+                            v.text_untrusted(head, .{ width: .Fill, foreground: marker_fg, bold: true, wrap: true })
+                            if e.text.len() > 0u64 {
+                                draw_tool_body(mut v, e.text, eth, entry_tools_expanded(s, e), s.lang, i)
+                            }
+                            if e.images.len() > 0u64 {
+                                draw_entry_images(mut v, s, e, eth)
+                            }
+                        }
+                    } else if e.who == "error" {
+                        v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
+                            v.text(tr(s.lang, "error.label"), foreground: th.danger.foreground, attributes: th.danger.attributes, bold: true)
+                            v.text_untrusted(e.text, .{ wrap: true, width: .Fill, foreground: th.danger.foreground })
+                        }
+                    } else if e.who == "info" {
+                        v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
+                            v.text_untrusted(e.text, .{ wrap: true, width: .Fill, foreground: th.quiet.foreground, dim: true })
+                        }
+                    } else {
+                        v.col_keyed("entry-$i", width: .Fill, background: th.base, padding: .xy(2, 1)) { v =>
+                            let label: str = if e.streaming { tr(s.lang, "writ.writing") } else { "● writ" }
+                            v.text(label, foreground: eth.accent.foreground, attributes: eth.accent.attributes, bold: true)
+                            if e.reasoning.len() > 0u64 {
+                                let rlen: str = "${e.reasoning.len()}"
+                                let tlabel: str = if e.show_reasoning {
+                                    tf1(s.lang, "thinking.hide", rlen)
+                                } else {
+                                    tf1(s.lang, "thinking.show", rlen)
+                                }
+                                v.text_untrusted(tlabel, .{ width: .Fill, foreground: eth.quiet.foreground, dim: true })
+                                v.on_click(UiMsg.ToggleThinking { index: i })
+                                if e.show_reasoning {
+                                    v.text_untrusted(e.reasoning, .{ wrap: true, width: .Fill, foreground: eth.faint.foreground, attributes: eth.faint.attributes })
+                                }
+                            }
+                            if e.text.len() > 0u64 {
+                                let table_w: u64 = if s.transcript_content_w > 4u64 { s.transcript_content_w - 4u64 } else { 1u64 }
+                                draw_assistant_text(mut v, e.text, eth, table_w, s.transcript_wm)
+                            }
+                        }
                     }
                 }
             }
@@ -1677,6 +1919,45 @@ fn job_tails(jobs: Vec<writ.core.JobInfo>) -> Vec<str> needs { writ.core.Jobs } 
     out
 }
 
+/// Count of jobs that have not reached a terminal state.
+fn jobs_running_count(jobs: Vec<writ.core.JobInfo>) -> u64 {
+    let n = 0u64
+    for j in jobs {
+        if !writ.background.is_terminal(j.status) { n += 1u64 }
+    }
+    n
+}
+
+/// Order-sensitive fingerprint of the job roster (identity, status, timing, sizes) used by the
+/// poller to skip roster sends and redraws when nothing changed.
+fn roster_sig(jobs: Vec<writ.core.JobInfo>) -> u64 {
+    let h: u64 = 17u64
+    for j in jobs {
+        let st: u64 = match j.status {
+            .Running => 1u64,
+            .Stopping => 2u64,
+            .Completed => 3u64,
+            .Failed => 4u64,
+            .Killed => 5u64,
+        }
+        let code: u64 = match j.exit_code {
+            .Some(c) => c.to_u64() + 1u64,
+            .None => 0u64,
+        }
+        let flags: u64 = st | (code << 8) | (if j.finished_at > 0u64 { 1u64 << 40 } else { 0u64 })
+        h = layout_fp_mix(h, j.id.len())
+        h = layout_fp_mix(h, j.kind.len())
+        h = layout_fp_mix(h, j.label.len())
+        h = layout_fp_mix(h, j.detail.len())
+        h = layout_fp_mix(h, j.progress.len())
+        h = layout_fp_mix(h, j.started_at)
+        h = layout_fp_mix(h, j.finished_at)
+        h = layout_fp_mix(h, j.output_total)
+        h = layout_fp_mix(h, flags)
+    }
+    layout_fp_mix(h, jobs.len())
+}
+
 /// Effort palette accent: low mint, medium blue, high violet, max coral.
 fn effort_accent(effort: str) -> ui.tokens.PackedColor {
     let ef: str = std.text.lower(effort)
@@ -1896,6 +2177,151 @@ fn resume_hint(session_id: str) -> str {
     "resume: writ -r ${session_id}  (or writ --resume ${session_id})"
 }
 
+/// Visible text characters on a rendered line: ignores ANSI escapes, whitespace/control bytes
+/// and box-drawing/block characters (table borders, the code-block bar), like pi's anchor count.
+fn count_anchor_text(line: str) -> u64 {
+    let n: u64 = line.len()
+    let hay: [u8] = line
+    let count = 0u64
+    let i = 0u64
+    while i < n {
+        let b: u8 = hay[i]
+        if b == 27u8 {
+            i += 1u64
+            if i < n && hay[i] == 91u8 {
+                i += 1u64
+                while i < n && (hay[i] < 64u8 || hay[i] > 126u8) { i += 1u64 }
+                if i < n { i += 1u64 }
+            }
+            continue
+        }
+        if b <= 32u8 || b == 127u8 { i += 1u64; continue }
+        if b == 226u8 && i + 3u64 <= n {
+            let b1: u8 = hay[i + 1u64]
+            let b2: u8 = hay[i + 2u64]
+            let box_94: bool = b1 == 148u8 && b2 >= 128u8 && b2 <= 191u8
+            let box_96: bool = b1 == 150u8 && b2 >= 128u8 && b2 <= 159u8
+            if box_94 || box_96 { i += 3u64; continue }
+        }
+        if (b & 192u8) != 128u8 { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+@derive(Copy, std.Eq)
+priv struct ResizeAnchor {
+    pub entry: u64 = 0u64,
+    pub text: u64 = 0u64,
+    pub blank: bool = false,
+    pub blank_above: u64 = 0u64,
+    pub sep: bool = false,
+}
+
+/// Logical fingerprint of the transcript entry list (layout inputs only; width excluded).
+priv fn transcript_entries_fp(s: State) -> u64 {
+    let h: u64 = layout_fp_mix(17u64, s.entries.len())
+    let h2 = h
+    for e in s.entries {
+        h2 = layout_fp_mix(h2, entry_layout_fp(e))
+    }
+    h2
+}
+
+/// Anchor for content row `row`: the entry index plus visible text above the row (or the blank
+/// run separator), which survives rewrapping at another width.
+priv fn resize_anchor_at(s: State, row: u64) -> Option<ResizeAnchor> {
+    let n: u64 = s.transcript_blocks.len()
+    if n == 0u64 || s.transcript_starts.len() != n { return Option.None }
+    let clamped: u64 = if row >= s.transcript_content_h {
+        if s.transcript_content_h > 0u64 { s.transcript_content_h - 1u64 } else { 0u64 }
+    } else {
+        row
+    }
+    let i: u64 = transcript_entry_at_row(s, clamped)
+    if i >= n { return Option.None }
+    let start: u64 = s.transcript_starts[i]
+    let blen: u64 = s.transcript_blocks[i].len()
+    if blen == 0u64 {
+        return Option.Some(ResizeAnchor { entry: i, text: 0u64, blank: false, blank_above: 0u64, sep: false })
+    }
+    if clamped < start {
+        return Option.Some(ResizeAnchor { entry: i, text: 0u64, blank: false, blank_above: 0u64, sep: true })
+    }
+    let local: u64 = if clamped - start < blen { clamped - start } else { blen - 1u64 }
+    let block = s.transcript_blocks[i]
+    let before = 0u64
+    let k = 0u64
+    while k < local {
+        before += count_anchor_text(block[k])
+        k += 1u64
+    }
+    let here: u64 = count_anchor_text(block[local])
+    if here == 0u64 {
+        let above = 0u64
+        while above < local && count_anchor_text(block[local - above - 1u64]) == 0u64 {
+            above += 1u64
+        }
+        return Option.Some(ResizeAnchor { entry: i, text: before, blank: true, blank_above: above, sep: false })
+    }
+    Option.Some(ResizeAnchor { entry: i, text: before, blank: false, blank_above: 0u64, sep: false })
+}
+
+/// Content row showing `a` in the current (reflowed) projection, or None when the entry is gone.
+priv fn resize_row_of_anchor(s: State, a: ResizeAnchor) -> Option<u64> {
+    let n: u64 = s.transcript_blocks.len()
+    if a.entry >= n || s.transcript_starts.len() != n { return Option.None }
+    let start: u64 = s.transcript_starts[a.entry]
+    if a.sep {
+        if a.entry > 0u64 && start > 0u64 { return Option.Some(start - 1u64) }
+        return Option.Some(0u64)
+    }
+    let block = s.transcript_blocks[a.entry]
+    let blen: u64 = block.len()
+    if blen == 0u64 { return Option.Some(start) }
+    let index = 0u64
+    let count = 0u64
+    if !a.blank {
+        while index < blen && count + count_anchor_text(block[index]) <= a.text {
+            count += count_anchor_text(block[index])
+            index += 1u64
+        }
+    } else {
+        while index < blen && count < a.text {
+            count += count_anchor_text(block[index])
+            index += 1u64
+        }
+        let blank = 0u64
+        while blank < a.blank_above && index + 1u64 < blen {
+            if count_anchor_text(block[index + 1u64]) > 0u64 { break }
+            index += 1u64
+            blank += 1u64
+        }
+    }
+    let local: u64 = if index >= blen { blen - 1u64 } else { index }
+    Option.Some(start + local)
+}
+
+priv fn resize_anchor_load(s: State) -> ResizeAnchor {
+    ResizeAnchor {
+        entry: s.resize_anchor_entry,
+        text: s.resize_anchor_text,
+        blank: s.resize_anchor_blank,
+        blank_above: s.resize_anchor_blank_above,
+        sep: s.resize_anchor_sep,
+    }
+}
+
+priv fn resize_anchor_store(mut s: State, a: ResizeAnchor, proj_fp: u64) {
+    s.resize_anchor_valid = true
+    s.resize_anchor_entry = a.entry
+    s.resize_anchor_text = a.text
+    s.resize_anchor_blank = a.blank
+    s.resize_anchor_blank_above = a.blank_above
+    s.resize_anchor_sep = a.sep
+    s.resize_anchor_proj_fp = proj_fp
+}
+
 pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     let base_th = v.theme()
     let th = effort_theme(base_th, s.current_effort)
@@ -1911,46 +2337,70 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
     let q_rows: u64 = queue_dock_rows(s)
     let fixed_rows: u64 = 3u64 + in_rows + q_rows + p_rows + s_rows
     let viewport: u64 = if rows > fixed_rows { rows - fixed_rows } else { 1u64 }
-    // The transcript projection is only rebuilt when its inputs (entries/flags/lang/images),
-    // width, or viewport height change. Spinner ticks, scrolling and prompt typing reuse it.
-    let fp: u64 = transcript_fingerprint(s, cols, viewport)
-    let reuse: bool = s.transcript_cache_valid && s.transcript_cache_cols == cols && s.transcript_cache_rows == viewport && s.transcript_cache_fp == fp
-    let content_h: u64 = if reuse {
-        s.transcript_lines.len()
-    } else {
-        // With no scrollbar the text gets cols-4; an overflowing transcript reserves one
-        // scrollbar column, so rebuild at cols-5 for the exact bottom offset and selection.
-        let w_no_bar: u64 = if cols > 4u64 { cols - 4u64 } else { 8u64 }
-        let hits_no: Vec<UndoHit> = []
-        let lines_no: Vec<str> = build_transcript_lines(s, w_no_bar, wm, mut hits_no)
-        let overflow0: bool = lines_no.len() > viewport
-        let content_w0: u64 = if overflow0 {
-            if cols > 5u64 { cols - 5u64 } else { 8u64 }
-        } else {
-            w_no_bar
+    // The transcript projection is cached per entry and rebuilt only for entries whose own
+    // inputs (text length, flags, toggles, images) changed, or all entries when the content
+    // width changes. Spinner ticks, scrolling and prompt typing re-wrap nothing.
+    // With no scrollbar the text gets cols-4; an overflowing transcript reserves one scrollbar
+    // column, so it projects at cols-5 for the exact bottom offset and selection. The previous
+    // width choice predicts the right one (so a resize rebuilds once, not twice).
+    let w_no_bar: u64 = if cols > 4u64 { cols - 4u64 } else { 8u64 }
+    let w_bar: u64 = if cols > 5u64 { cols - 5u64 } else { 8u64 }
+    let start_w: u64 = if s.transcript_cache_valid && s.transcript_scrollable { w_bar } else { w_no_bar }
+    // Rewrap scroll anchor (pi-style): when the content width changes while the reader is
+    // scrolled up, keep the same entry/text position at the top instead of the same row number.
+    // The anchor is kept across consecutive width changes until the reader scrolls or content
+    // changes; manual scrolling between draws is detected by comparing with the last draw.
+    let proj_fp: u64 = transcript_entries_fp(s)
+    if s.resize_anchor_valid {
+        let scrolled: bool = s.last_draw_valid && s.scroll != s.last_draw_scroll
+        if s.follow_tail || scrolled || s.resize_anchor_proj_fp != proj_fp {
+            s.resize_anchor_valid = false
         }
-        let hits: Vec<UndoHit> = []
-        let lines: Vec<str> = if overflow0 { build_transcript_lines(s, content_w0, wm, mut hits) } else { lines_no }
-        if !overflow0 { hits = hits_no }
-        let ch: u64 = lines.len()
-        s.transcript_lines = lines
-        s.undo_hits = hits
-        s.transcript_content_w = content_w0
-        s.transcript_content_h = ch
-        s.transcript_cache_fp = fp
-        s.transcript_cache_cols = cols
-        s.transcript_cache_rows = viewport
-        s.transcript_cache_valid = true
-        ch
     }
+    let old_content_w: u64 = s.transcript_content_w
+    let old_wm: ui.tokens.WidthMethod = s.transcript_wm
+    let will_reflow: bool = s.transcript_cache_valid
+        && (old_content_w != start_w || old_wm != wm || ((s.transcript_content_h > viewport) != (start_w == w_bar)))
+    if !s.resize_anchor_valid && will_reflow && !s.follow_tail {
+        match resize_anchor_at(s, s.scroll.to_u64()) {
+            .Some(a) => resize_anchor_store(mut s, a, proj_fp),
+            .None => (),
+        }
+    }
+    let anchor_ready: bool = s.resize_anchor_valid
+    refresh_transcript_blocks(mut s, start_w, wm)
+    if (s.transcript_content_h > viewport) != (start_w == w_bar) {
+        let target_w: u64 = if start_w == w_no_bar { w_bar } else { w_no_bar }
+        refresh_transcript_blocks(mut s, target_w, wm)
+    }
+    let content_h: u64 = s.transcript_content_h
+    s.transcript_cache_fp = transcript_fingerprint(s, cols, viewport)
+    s.transcript_cache_cols = cols
+    s.transcript_cache_rows = viewport
+    s.transcript_cache_valid = true
     let overflow: bool = content_h > viewport
     let max_scroll: u64 = if content_h > viewport { content_h - viewport } else { 0u64 }
     let max_scroll32: u32 = if max_scroll > 4_294_967_295u64 { 4_294_967_295u32 } else { max_scroll.to_u32() }
+    let reflowed: bool = old_content_w != s.transcript_content_w || old_wm != s.transcript_wm
     if s.follow_tail {
         s.scroll = max_scroll32
-    } else if s.scroll > max_scroll32 {
-        s.scroll = max_scroll32
+        s.resize_anchor_valid = false
+    } else {
+        if reflowed && anchor_ready && s.resize_anchor_valid && s.resize_anchor_proj_fp == proj_fp {
+            match resize_row_of_anchor(s, resize_anchor_load(s)) {
+                .Some(new_row) => {
+                    let clamped: u64 = if new_row > max_scroll { max_scroll } else { new_row }
+                    s.scroll = if clamped > 4_294_967_295u64 { 4_294_967_295u32 } else { clamped.to_u32() }
+                },
+                .None => { s.resize_anchor_valid = false },
+            }
+        }
+        if s.scroll > max_scroll32 {
+            s.scroll = max_scroll32
+        }
     }
+    s.last_draw_scroll = s.scroll
+    s.last_draw_valid = true
     s.now_ns = v.now()
     s.term_cols = cols
     s.transcript_top = 1u64
@@ -3842,6 +4292,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             for j in jobs {
                 if !writ.background.is_terminal(j.status) { running += 1u64 }
             }
+            let prev_running: u64 = s.jobs_running
             s.jobs_running = running
             if s.panel is .Jobs {
                 let items: Vec<PanelItem> = []
@@ -3865,10 +4316,12 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                 s.busy = false
                 s.status = if s.panel_items.len() == 0u64 { tr(s.lang, "status.no_jobs") } else { tr(s.lang, "status.jobs") }
                 .Redraw
-            } else {
-                // The poller refreshes the jobs roster periodically; without the panel open
-                // there is nothing to paint (only the status-row running chip changes).
+            } else if running != prev_running {
+                // Without the panel open only the status-row running chip can change; an
+                // unchanged roster (the poller's periodic refresh) repaints nothing.
                 .Redraw
+            } else {
+                .None
             }
         },
         .SessionsLoaded { sessions } => {
@@ -4011,16 +4464,19 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
         },
         .Tick => {
             if !s.busy {
-                s.tick_phase = 3u8
                 .None
             } else if s.streaming {
                 .Redraw
             } else {
-                // While waiting for a model reply or a tool, redraw the spinner at ~3 fps
-                // instead of 12.5 fps; full transcript rendering on every 80 ms pulse was the
-                // main idle-turn CPU cost for long sessions.
-                s.tick_phase = (s.tick_phase + 1u8) % 4u8
-                if s.tick_phase == 0u8 { .Redraw } else { .None }
+                // While waiting for a model reply or a tool, redraw the spinner at most every
+                // 300 ms; adaptive frame pacing must not turn the idle spinner into a fast loop.
+                let now: u64 = std.perf.now_ns()
+                if s.last_spin_ns == 0u64 || now >= s.last_spin_ns + 300_000_000u64 {
+                    s.last_spin_ns = now
+                    .Redraw
+                } else {
+                    .None
+                }
             }
         },
         .Retry => {
@@ -4241,6 +4697,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let wake_budget: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     // 1 while the worker is inside a model turn; the poller only wakes on notices when idle.
     let busy_flag: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    // Adaptive frame pace (ns) and stream-active flag published by the draw callback; the
+    // poller paces busy Tick wakeups from them (fast frames -> faster streaming redraws).
+    let frame_pace: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(80_000_000u64)
+    let stream_flag: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     let max_wakes_env: Option<str> = match std.sys.Env.var("WRIT_MAX_WAKES") {
         .Some(v) => Option.Some(v),
         .None => std.sys.Env.var("WRIT_JOBS_MAX_WAKES"),
@@ -4620,13 +5080,55 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let poller = fork {
         let poller_budget = wake_budget.share()
         let poller_busy = busy_flag.share()
+        let poller_pace = frame_pace.share()
+        let poller_stream = stream_flag.share()
         defer std.sync.Shared.release_atomic(move poller_budget);
         defer std.sync.Shared.release_atomic(move poller_busy);
+        defer std.sync.Shared.release_atomic(move poller_pace);
+        defer std.sync.Shared.release_atomic(move poller_stream);
             // The poller stops when its task scope is cancelled (`sleep` fails with Cancelled).
-            let tick = 0u64
+            // Cadence is demand-driven: while a stream is active it sends a Tick per adaptive
+            // frame interval (median frame cost x2 clamped to [16 ms, 100 ms]), pumps the job
+            // registry every 640 ms and refreshes the roster every 1.2 s. While busy but not
+            // streaming it wakes only when the next spinner pulse / poll / roster is due. While
+            // idle it wakes 4x/s, polls the registry 1x/s, and sends inbox/roster messages only
+            // when they changed — so an idle writ does no transcript work and almost no I/O.
+            let idle_round = 0u64
             let woke = false
+            let last_sig = 0u64
+            let sig_valid = false
+            let last_running = 0u64
+            let last_rows: Vec<PendingRow> = []
+            let rows_valid = false
+            let was_busy = false
+            let next_poll_ns = 0u64
+            let next_roster_ns = 0u64
+            let next_spin_ns = 0u64
             loop {
-                if tick % 8u64 == 0u64 {
+                let busy: bool = busy_load(poller_busy)
+                let now_ns: u64 = std.perf.now_ns()
+                if busy && !was_busy {
+                    next_poll_ns = now_ns
+                    next_roster_ns = now_ns
+                    next_spin_ns = now_ns
+                }
+                was_busy = busy
+                let streaming: bool = shared_u64_load(poller_stream) != 0u64
+                if busy && streaming {
+                    idle_round = 0u64
+                    let _ = poll_sink.send(UiMsg.Tick)
+                    let _ = waker.wake()
+                } else if busy && now_ns >= next_spin_ns {
+                    idle_round = 0u64
+                    next_spin_ns = now_ns + 300_000_000u64
+                    let _ = poll_sink.send(UiMsg.Tick)
+                    let _ = waker.wake()
+                }
+                let do_poll: bool = if busy { now_ns >= next_poll_ns } else { idle_round % 4u64 == 0u64 }
+                if busy && do_poll { next_poll_ns = now_ns + 640_000_000u64 }
+                let polled_rows: bool = false
+                let rows_now: Vec<PendingRow> = []
+                if do_poll {
                     let owner: str = writ.core.SessionControl.current_id()
                     let events = writ.core.Jobs.poll(owner)
                     let any: bool = false
@@ -4657,23 +5159,60 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         woke = true
                         let _ = waker.wake()
                     }
-                    let _ = poll_sink.send(UiMsg.InboxLoaded { rows })
+                    rows_now = rows
+                    polled_rows = true
                 }
-                // Coalesce streaming deltas: on_ui returns None for Delta/Reasoning and this 80 ms
-                // pulse redraws only while busy, capping high-frequency output at ~12 fps.
-                let _ = poll_sink.send(UiMsg.Tick)
-                let _ = waker.wake()
-                tick += 1u64
-                // Refresh an open /jobs panel periodically (the UI ignores JobsLoaded otherwise).
-                if tick % 15u64 == 0u64 {
-                    let owner: str = writ.core.SessionControl.current_id()
-                    let jobs = writ.core.Jobs.list(owner)
-                    let tails = job_tails(jobs)
-                    let _ = poll_sink.send(UiMsg.JobsLoaded { jobs, tails })
+                if polled_rows && (!rows_valid || !rows_equal(last_rows, rows_now)) {
+                    last_rows = rows_now.clone()
+                    rows_valid = true
+                    let _ = poll_sink.send(UiMsg.InboxLoaded { rows: rows_now })
                     let _ = waker.wake()
                 }
+                // Roster: every 1.2 s while busy, every 1 s while jobs run, every 5 s when fully
+                // idle; `JobsLoaded` is sent only when the roster fingerprint or running count
+                // changed (or while jobs run, so their elapsed time keeps ticking in /jobs).
+                let do_roster: bool = if busy {
+                    now_ns >= next_roster_ns
+                } else {
+                    polled_rows && (!sig_valid || last_running > 0u64 || idle_round % 20u64 == 0u64)
+                }
+                if busy && do_roster { next_roster_ns = now_ns + 1_200_000_000u64 }
+                if do_roster {
+                    let owner: str = writ.core.SessionControl.current_id()
+                    let jobs = writ.core.Jobs.list(owner)
+                    let running: u64 = jobs_running_count(jobs)
+                    let sig: u64 = roster_sig(jobs)
+                    let changed: bool = !sig_valid || sig != last_sig
+                    if changed || last_running > 0u64 || running > 0u64 {
+                        let tails = job_tails(jobs)
+                        let _ = poll_sink.send(UiMsg.JobsLoaded { jobs, tails })
+                        let _ = waker.wake()
+                    }
+                    last_sig = sig
+                    sig_valid = true
+                    last_running = running
+                }
+                let step_ns: i64 = if busy {
+                    if streaming {
+                        let pace: u64 = shared_u64_load(poller_pace)
+                        let p: u64 = std.num.max<u64>(16_000_000u64, std.num.min<u64>(100_000_000u64, pace))
+                        p.to_i64()
+                    } else {
+                        // Wake at the nearest due timer (spinner pulse, registry poll, roster).
+                        let due_spin: u64 = if next_spin_ns > now_ns { next_spin_ns - now_ns } else { 0u64 }
+                        let due_poll: u64 = if next_poll_ns > now_ns { next_poll_ns - now_ns } else { 0u64 }
+                        let due_roster: u64 = if next_roster_ns > now_ns { next_roster_ns - now_ns } else { 0u64 }
+                        let min_due: u64 = std.num.min<u64>(due_spin, std.num.min<u64>(due_poll, due_roster))
+                        // Also cap at 80 ms so a newly starting stream is noticed promptly.
+                        let step: u64 = std.num.max<u64>(1_000_000u64, std.num.min<u64>(80_000_000u64, min_due))
+                        step.to_i64()
+                    }
+                } else {
+                    idle_round += 1u64
+                    250_000_000i64
+                }
                 let slept: bool = try {
-                    std.tasks.sleep(std.time.Duration { ns: 80_000_000i64 })?
+                    std.tasks.sleep(std.time.Duration { ns: step_ns })?
                     true
                 } catch {
                     std.tasks.Cancelled { .. } => false,
@@ -4684,9 +5223,11 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         // Background tool runner: `codemode` / `subagent` queue data-only tasks (they cannot run
         // detached themselves); this task executes the tool's foreground path and settles the job.
         let runner = fork {
+            // Blocks on the runner's wake signal: a queued task is picked up immediately and an
+            // idle runner sleeps in one timed wait instead of polling `next` on a 60 ms timer.
             let going = true
             while going {
-                match writ.core.JobRunner.next() {
+                match writ.core.JobRunner.next_wait(1000u64) {
                     .Some(task) => {
                         let pre_cancel: bool = writ.core.Jobs.cancel_requested(task.id)
                         if pre_cancel {
@@ -4707,16 +5248,18 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         }
                         writ.core.JobRunner.finish(task.id)
                         let _ = waker.wake()
-                    }
-                    .None => (),
+                    },
+                    .None => {
+                        // Timeout or inert default: brief cancellable nap, then wait again.
+                        let slept: bool = try {
+                            std.tasks.sleep(std.time.Duration { ns: 50_000_000i64 })?
+                            true
+                        } catch {
+                            std.tasks.Cancelled { .. } => false,
+                        }
+                        if !slept { going = false }
+                    },
                 }
-                let slept: bool = try {
-                    std.tasks.sleep(std.time.Duration { ns: 60_000_000i64 })?
-                    true
-                } catch {
-                    std.tasks.Cancelled { .. } => false,
-                }
-                if !slept { break }
             }
         }
         status = tui.run(mut rt, mut state, config, wake, inbox,
@@ -4731,7 +5274,12 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 flush_pending_rewind(mut s, job_sink)
                 let _ = refresh_pending_from_inbox(mut s)
                 prepare_images(mut s)
+                let draw_start_ns: u64 = std.perf.now_ns()
                 draw(mut s, mut v)
+                let draw_ns: u64 = std.perf.now_ns() - draw_start_ns
+                let pace_ns: u64 = frame_pace_record(mut s, draw_ns)
+                shared_u64_store(frame_pace, pace_ns)
+                shared_u64_store(stream_flag, if s.streaming { 1u64 } else { 0u64 })
                 publish_activity(mut s)
             },
             { mut s, move msg =>
@@ -4740,6 +5288,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 let ends_turn: bool = msg is .Done { .. } || msg is .Failed { .. } || msg is .Cancelled { .. }
                 let act = on_ui(mut s, move msg)
                 if ends_turn { clear_cancel(cancel_flag) }
+                // Publish stream activity immediately (not only on the next draw) so the poller
+                // switches from the 80 ms waiting cadence to adaptive streaming frames at once.
+                shared_u64_store(stream_flag, if s.streaming { 1u64 } else { 0u64 })
                 act
             },
             { mut s, ev, rx => {
@@ -4809,6 +5360,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.sync.Shared.release_atomic(move cancel_flag)
     std.sync.Shared.release_atomic(move wake_budget)
     std.sync.Shared.release_atomic(move busy_flag)
+    std.sync.Shared.release_atomic(move frame_pace)
+    std.sync.Shared.release_atomic(move stream_flag)
     terminal.WakeChannel.close(move wake)
     std.sync.Channel.release(inbox)
     std.sync.Channel.release(jobs)
@@ -4834,6 +5387,34 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
 priv fn wake_allowed(jobs_wake: bool, busy: bool, max_wakes: u64, spent: u64) -> bool {
     if !jobs_wake || busy { return false }
     max_wakes == 0u64 || spent < max_wakes
+}
+
+/// pi-style adaptive frame pacing: remember the last 5 frame-builder durations and use twice
+/// their median as the next frame interval, clamped to [16 ms, 100 ms].
+fn frame_pace_record(mut s: State, elapsed_ns: u64) -> u64 {
+    if s.frame_costs.len() < 5u64 {
+        s.frame_costs.push(elapsed_ns)
+    } else {
+        let ix: u64 = s.frame_cost_ix % 5u64
+        s.frame_costs[ix] = elapsed_ns
+    }
+    s.frame_cost_ix = (s.frame_cost_ix + 1u64) % 5u64
+    let sorted: Vec<u64> = []
+    for c in s.frame_costs { sorted.push(c) }
+    std.Vec.sort(mut sorted)
+    let med: u64 = sorted[sorted.len() / 2u64]
+    let doubled: u64 = if med >= 50_000_000u64 { 100_000_000u64 } else { med * 2u64 }
+    let interval: u64 = std.num.max<u64>(16_000_000u64, std.num.min<u64>(100_000_000u64, doubled))
+    s.frame_interval_ns = interval
+    interval
+}
+
+priv fn shared_u64_load(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+}
+
+priv fn shared_u64_store(flag: std.sync.Shared<std.sync.Atomic<u64>>, value: u64) {
+    std.sync.Shared.with(flag, { a => std.sync.Atomic.store(a, value, std.sync.Ordering.Release) })
 }
 
 priv fn busy_load(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
@@ -4963,10 +5544,10 @@ pub fn main() -> u8 {
             return if ok { 0 } else { 1 }
         }
         if cli == "record" {
-            return cli_record(cli_args.clone())
+            return cli_record(cli_args)
         }
         if cli == "skill" {
-            return cli_skill(cli_args.clone())
+            return cli_skill(cli_args)
         }
         let describe: bool = cli == "describe"
         let serve: bool = cli == "serve"
@@ -4997,7 +5578,7 @@ pub fn main() -> u8 {
         }
         let run_opts: Option<RunOptions> = if cli == "run" {
             let parsed: Option<RunOptions> = try {
-                Option.Some(parse_run_args(cli_args.clone())?)
+                Option.Some(parse_run_args(cli_args)?)
             } catch {
                 RunArgError { message } => {
                     std.sys.Stdio.eprintln("writ: ${message}")
@@ -5119,10 +5700,10 @@ pub fn main() -> u8 {
             if startup.describe {
                 cli_describe(profile)
             } else if startup.serve {
-                serve_stdio(profile, session_path.clone())
+                serve_stdio(profile, session_path)
             } else {
                 match startup.run {
-                    .Some(opts) => run_headless(opts, profile, session_path.clone()),
+                    .Some(opts) => run_headless(opts, profile, session_path),
                     .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
                 }
             }
@@ -5157,10 +5738,10 @@ pub fn main() -> u8 {
             if startup.describe {
                 cli_describe(profile)
             } else if startup.serve {
-                serve_stdio(profile, session_path.clone())
+                serve_stdio(profile, session_path)
             } else {
                 match startup.run {
-                    .Some(opts) => run_headless(opts, profile, session_path.clone()),
+                    .Some(opts) => run_headless(opts, profile, session_path),
                     .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
                 }
             }
@@ -5196,10 +5777,10 @@ pub fn main() -> u8 {
             if startup.describe {
                 cli_describe(profile)
             } else if startup.serve {
-                serve_stdio(profile, session_path.clone())
+                serve_stdio(profile, session_path)
             } else {
                 match startup.run {
-                    .Some(opts) => run_headless(opts, profile, session_path.clone()),
+                    .Some(opts) => run_headless(opts, profile, session_path),
                     .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
                 }
             }
@@ -5229,10 +5810,10 @@ pub fn main() -> u8 {
             if startup.describe {
                 cli_describe(profile)
             } else if startup.serve {
-                serve_stdio(profile, session_path.clone())
+                serve_stdio(profile, session_path)
             } else {
                 match startup.run {
-                    .Some(opts) => run_headless(opts, profile, session_path.clone()),
+                    .Some(opts) => run_headless(opts, profile, session_path),
                     .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit),
                 }
             }

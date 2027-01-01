@@ -208,7 +208,7 @@ priv fn seq_hidden(seq: u64, ranges: Vec<ShadowMark>) -> bool {
 
 /// Drops tool results whose assistant tool call is hidden/orphaned, and removes tool calls whose
 /// result is missing so the projected message list always remains provider-valid.
-priv fn repair_tool_pairs(entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessage> {
+priv fn repair_tool_pairs(move entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessage> {
     let call_ids: Vec<str> = []
     for e in entries {
         if e.message.role is .Assistant {
@@ -228,7 +228,23 @@ priv fn repair_tool_pairs(entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessag
             }
         }
     }
-    let out: Vec<ProjectedMessage> = []
+    // Fast path: when every tool call is paired and every result has a call, keep the vector
+    // untouched (zero clones of message text).
+    let needs_repair: bool = false
+    for e in entries {
+        if e.message.role is .Tool {
+            let id: view str = e.message.tool_call_id
+            if id.len() == 0u64 || !result_ids.contains(id) { needs_repair = true }
+        } else if e.message.role is .Assistant && e.message.tool_calls.len() > 0u64 {
+            let kept: u64 = 0u64
+            for tc in e.message.tool_calls {
+                if result_ids.contains(tc.id) { kept = kept + 1u64 }
+            }
+            if kept != e.message.tool_calls.len() { needs_repair = true }
+        }
+    }
+    if !needs_repair { return entries }
+    let out: Vec<ProjectedMessage> = Vec.with_capacity<ProjectedMessage>(entries.len())
     for e in entries {
         if e.message.role is .Tool {
             let id: str = e.message.tool_call_id.clone()
@@ -327,17 +343,16 @@ pub fn project_log(events: Vec<SessionEvent>) -> Vec<ProjectedMessage> {
 }
 
 pub fn project_log_with(events: Vec<SessionEvent>, options: ProjectionOptions) -> Vec<ProjectedMessage> {
-    let scoped: Vec<SessionEvent> = []
-    if options.through_seq is .Some(limit) {
-        for ev in events {
-            if ev.seq <= limit { scoped.push(ev.clone()) }
-        }
-    } else {
-        for ev in events { scoped.push(ev.clone()) }
+    // Read the log in place (events is a read borrow): copying the whole log up front just to
+    // filter by seq dominated projection time and peak memory on long sessions.
+    let limit: u64 = match options.through_seq {
+        .Some(l) => l,
+        .None => 18446744073709551615u64,
     }
     let ranges: Vec<ShadowMark> = []
     if options.apply_shadow {
-        for ev in scoped {
+        for ev in events {
+            if ev.seq > limit { continue }
             if ev.kind == EVENT_SHADOW && ev.shadow is .Some(m) {
                 ranges.push(m.clone())
             }
@@ -345,7 +360,8 @@ pub fn project_log_with(events: Vec<SessionEvent>, options: ProjectionOptions) -
     }
     let prune_list: Vec<PruneReplacement> = []
     if options.apply_prune {
-        for ev in scoped {
+        for ev in events {
+            if ev.seq > limit { continue }
             if ev.kind == EVENT_PRUNE && ev.prune is .Some(mark) {
                 if !seq_hidden(ev.seq, ranges) {
                     for r in mark.replacements { prune_list.push(r.clone()) }
@@ -356,7 +372,8 @@ pub fn project_log_with(events: Vec<SessionEvent>, options: ProjectionOptions) -
     let cp_opt: Option<CompactionCheckpoint> = Option.None
     let cp_seq = 0u64
     if options.apply_compaction {
-        for ev in scoped {
+        for ev in events {
+            if ev.seq > limit { continue }
             if ev.kind == EVENT_COMPACTION && ev.compaction is .Some(cp) {
                 if !seq_hidden(ev.seq, ranges) {
                     cp_opt = Option.Some(cp.clone())
@@ -379,7 +396,8 @@ pub fn project_log_with(events: Vec<SessionEvent>, options: ProjectionOptions) -
         })
         if cp.anchor_seq is .Some(a) {
             if a < kept_from && !seq_hidden(a, ranges) {
-                for ev in scoped {
+                for ev in events {
+                    if ev.seq > limit { continue }
                     if ev.seq == a && ev.kind == EVENT_MESSAGE && ev.message is .Some(m) {
                         raw.push(ProjectedMessage { seq: a, message: m.clone() })
                         break
@@ -388,7 +406,8 @@ pub fn project_log_with(events: Vec<SessionEvent>, options: ProjectionOptions) -
             }
         }
     }
-    for ev in scoped {
+    for ev in events {
+        if ev.seq > limit { continue }
         if ev.kind != EVENT_MESSAGE { continue }
         if seq_hidden(ev.seq, ranges) { continue }
         if has_cp && ev.seq < kept_from { continue }
@@ -403,8 +422,27 @@ pub fn project_log_with(events: Vec<SessionEvent>, options: ProjectionOptions) -
 /// Collapses runs of identical consecutive injected job notices. This heals logs written while
 /// a settlement could be delivered more than once (the duplicate-notice incident) without
 /// rewriting the append-only log; distinct consecutive notices are preserved.
-priv fn dedup_job_notices(entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessage> {
-    let out: Vec<ProjectedMessage> = []
+priv fn dedup_job_notices(move entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessage> {
+    // Fast path: identical consecutive injected job notices are rare; detect them without
+    // rebuilding (and cloning) the whole projection.
+    let n: u64 = entries.len()
+    let has_dup: bool = false
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let prev = entries[i - 1u64]
+            let cur = entries[i]
+            if !cur.synthetic && cur.message.role is .User && cur.message.source == "job"
+                && prev.message.role is .User && prev.message.source == "job"
+                && prev.message.content == cur.message.content {
+                has_dup = true
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    if !has_dup { return entries }
+    let out: Vec<ProjectedMessage> = Vec.with_capacity<ProjectedMessage>(n)
     for e in entries {
         let mut_skip = false
         if !e.synthetic && e.message.role is .User && e.message.source == "job" && out.len() > 0u64 {
@@ -420,10 +458,15 @@ priv fn dedup_job_notices(entries: Vec<ProjectedMessage>) -> Vec<ProjectedMessag
 
 /// Pure projection to the model-facing message list.
 pub fn project_messages(events: Vec<SessionEvent>) -> Vec<Message> {
-    let out: Vec<Message> = []
-    for entry in project_log(events) {
-        out.push(entry.message.clone())
+    let entries: Vec<ProjectedMessage> = project_log(events)
+    let out: Vec<Message> = Vec.with_capacity<Message>(entries.len())
+    while entries.len() > 0u64 {
+        match entries.try_pop() {
+            .Some(entry) => out.push(entry.message),
+            .None => break,
+        }
     }
+    out.reverse()
     out
 }
 
@@ -451,6 +494,9 @@ pub service SessionStore {
     fn clear()
     /// Projected message count.
     fn len() -> u64
+    /// Monotonic mutation revision: changes on every append, clear, resume, reset or branch.
+    /// Consumers that fold the log (e.g. the inbox) use it to cache derived state.
+    fn revision() -> u64
 }
 
 @derive(Copy, std.Show, std.Eq)
@@ -545,10 +591,24 @@ priv fn release_memory_events(move s: std.sync.Shared<std.sync.Mutex<Vec<Session
     std.sync.Shared.release_mutex(move s)
 }
 
+priv fn release_memory_rev(move r: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex(move r)
+}
+
+pub fn bump_rev(r: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.with_mutex(r, { mut v => v = v + 1u64 })
+}
+
+pub fn read_rev(r: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex(r, { v => v })
+}
+
 /// Minimal default: an in-memory append-only event log shared safely inside the process.
 pub layer MemorySession: SessionStore {
     let state: std.sync.Shared<std.sync.Mutex<Vec<SessionEvent>>> = std.sync.Shared.new_mutex<Vec<SessionEvent>>([meta_event(0u64)])
+    let rev: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     defer release_memory_events(move state);
+    defer release_memory_rev(move rev);
 
     fn messages() -> Vec<Message> {
         let events: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
@@ -560,17 +620,17 @@ pub layer MemorySession: SessionStore {
     }
 
     fn append(msg: Message) {
-        let current: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        let seq: u64 = next_event_seq(current)
+        let seq: u64 = std.sync.Shared.with_mutex(state, { log => next_event_seq(log) })
         let stored: SessionEvent = event_with_seq(message_event(seq, msg), seq)
         std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        bump_rev(rev)
     }
 
     fn append_event(event: SessionEvent) {
-        let current: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        let seq: u64 = next_event_seq(current)
+        let seq: u64 = std.sync.Shared.with_mutex(state, { log => next_event_seq(log) })
         let stored: SessionEvent = event_with_seq(event, seq)
         std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+        bump_rev(rev)
     }
 
     fn clear() {
@@ -583,12 +643,15 @@ pub layer MemorySession: SessionStore {
                 reason: "clear",
             }), seq)
             std.sync.Shared.with_mutex(state, { mut log => log.push(stored.clone()) })
+            bump_rev(rev)
         }
     }
 
     fn len() -> u64 {
-        let events: Vec<SessionEvent> = std.sync.Shared.with_mutex(state, { log => log.clone() })
-        project_messages(events).len()
+        std.sync.Shared.with_mutex(state, { log => project_messages(log).len() })
     }
 
+    fn revision() -> u64 {
+        std.sync.Shared.with_mutex(rev, { r => r })
+    }
 }

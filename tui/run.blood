@@ -203,59 +203,59 @@ pub fn parse_run_args(args: Vec<str>) -> RunOptions fails { RunArgError } {
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "--prompt" || a == "-p" {
-            out.prompt = arg_value(args, i, a.clone())?
+            out.prompt = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--prompt-file" {
-            out.prompt_file = arg_value(args, i, a.clone())?
+            out.prompt_file = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--append-prompt" {
-            out.append_prompt = arg_value(args, i, a.clone())?
+            out.append_prompt = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--cwd" {
-            out.cwd = arg_value(args, i, a.clone())?
+            out.cwd = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--profile" {
-            out.profile = arg_value(args, i, a.clone())?
+            out.profile = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--model" {
-            out.model = arg_value(args, i, a.clone())?
+            out.model = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--effort" {
-            out.effort = arg_value(args, i, a.clone())?
+            out.effort = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--approval" {
-            let v: str = arg_value(args, i, a.clone())?
+            let v: str = arg_value(args, i, a)?
             if v != "off" && v != "dangerous" && v != "all" {
                 fail RunArgError { message: "--approval must be off, dangerous or all (got ${v})" }
             }
             out.approval = v
             i += 1u64
         } else if a == "--approval-policy" {
-            let v: str = arg_value(args, i, a.clone())?
+            let v: str = arg_value(args, i, a)?
             if v != "deny" && v != "allow" {
                 fail RunArgError { message: "--approval-policy must be deny or allow (got ${v})" }
             }
             out.approval_policy = v
             i += 1u64
         } else if a == "--max-steps" {
-            let v: str = arg_value(args, i, a.clone())?
+            let v: str = arg_value(args, i, a)?
             out.max_steps = Option.Some(parse_u64_arg(v, "--max-steps")?)
             i += 1u64
         } else if a == "--max-wakes" {
-            let v: str = arg_value(args, i, a.clone())?
+            let v: str = arg_value(args, i, a)?
             out.max_wakes = parse_u64_arg(v, "--max-wakes")?
             i += 1u64
         } else if a == "--tag" {
-            let v: str = arg_value(args, i, a.clone())?
+            let v: str = arg_value(args, i, a)?
             out.tags.push(parse_tag(v)?)
             i += 1u64
         } else if a == "--json" {
             out.json = true
         } else if a == "--events" {
-            out.events = arg_value(args, i, a.clone())?
+            out.events = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--session" {
-            out.session = arg_value(args, i, a.clone())?
+            out.session = arg_value(args, i, a)?
             i += 1u64
         } else if a == "--resume" || a == "-r" {
             out.resume = true
@@ -338,7 +338,7 @@ priv fn emit(sink: std.sync.Shared<std.sync.Mutex<RunSink>>, ev: RunEvent) needs
     if json_mode {
         write_out_quiet(nl)
     } else if ev.kind == "text_delta" {
-        write_out_quiet(ev.delta.clone())
+        write_out_quiet(ev.delta)
     }
 }
 
@@ -371,7 +371,7 @@ pub fn approval_required(req: writ.core.ToolRequest, mode: str) -> bool {
         return req.name == "bash" || req.name == "edit" || req.name == "write"
     }
     if mode == "dangerous" {
-        return req.name == "bash" && is_dangerous_command(req.arguments.clone())
+        return req.name == "bash" && is_dangerous_command(req.arguments)
     }
     false
 }
@@ -386,11 +386,11 @@ priv fn approve_run_tool(
     approval_policy: str,
     req: writ.core.ToolRequest,
 ) -> bool needs { std.sys.Stdio } {
-    if !approval_required(req.clone(), approval_mode) { return true }
+    if !approval_required(req, approval_mode) { return true }
     bump(asked)
     let allow: bool = approval_policy == "allow"
     if !allow { bump(denied) }
-    let decision: str = if allow { "allow".clone() } else { "deny".clone() }
+    let decision: str = if allow { "allow" } else { "deny" }
     emit(sink, RunEvent {
         kind: "approval_request",
         id: req.id.clone(),
@@ -500,7 +500,7 @@ pub fn on_run_event(
             }
         },
         .ToolEnd { .. } => {
-            match run_event_of(ev.clone()) {
+            match run_event_of(ev) {
                 .Some(e) => emit(sink, e),
                 .None => (),
             }
@@ -544,7 +544,7 @@ priv fn job_event_name(ev: writ.core.JobEvent) -> str {
 }
 
 priv fn job_event_into_run_event(ev: writ.core.JobEvent) -> RunEvent {
-    let name: str = job_event_name(ev.clone())
+    let name: str = job_event_name(ev)
     let info: writ.core.JobInfo = match ev {
         .Registered { job } => job,
         .Progress { job } => job,
@@ -598,9 +598,9 @@ pub fn promote_job_notice(max_wakes: u64, wakes: u64) -> bool needs { writ.core.
     for p in st.next_step {
         if promoted { continue }
         if p.message.source != "job" { continue }
-        let removed: bool = writ.core.Inbox.remove(p.id.clone())
+        let removed: bool = writ.core.Inbox.remove(p.id)
         if removed {
-            let _ = writ.core.Inbox.deliver(.NextTurn, p.message.clone())
+            let _ = writ.core.Inbox.deliver(.NextTurn, p.message)
             promoted = true
         }
     }
@@ -620,7 +620,7 @@ priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
     let out: Option<str> = try {
         Option.Some(bytes.to_str()?)
     } catch {
-        _ => Option.None,
+        std.Malformed { .. } => Option.None,
     }
     out
 }
@@ -638,7 +638,7 @@ priv fn resolve_run_prompt(opts: RunOptions) -> str needs { std.sys.Fs, std.sys.
         }
     } else if opts.prompt_file.len() > 0u64 {
         let raw: str = try {
-            std.sys.Fs.read_text(opts.prompt_file.clone())?
+            std.sys.Fs.read_text(opts.prompt_file)?
         } catch {
             std.sys.IoError { .. } => fail RunArgError { message: "cannot read prompt file ${opts.prompt_file}" },
             std.Malformed { .. } => fail RunArgError { message: "prompt file ${opts.prompt_file} is not valid text" },
@@ -649,7 +649,7 @@ priv fn resolve_run_prompt(opts: RunOptions) -> str needs { std.sys.Fs, std.sys.
     }
     if opts.append_prompt.len() > 0u64 {
         let extra: str = try {
-            std.sys.Fs.read_text(opts.append_prompt.clone())?
+            std.sys.Fs.read_text(opts.append_prompt)?
         } catch {
             std.sys.IoError { .. } => fail RunArgError { message: "cannot read --append-prompt file ${opts.append_prompt}" },
             std.Malformed { .. } => fail RunArgError { message: "--append-prompt file ${opts.append_prompt} is not valid text" },
@@ -679,7 +679,7 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
 } {
     let start_ns: u64 = std.sys.Clock.now()
     let prompt: str = try {
-        resolve_run_prompt(opts.clone())?
+        resolve_run_prompt(opts)?
     } catch {
         RunArgError { message } => {
             std.sys.Stdio.eprintln("writ: ${message}")
@@ -690,14 +690,14 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
     let approval_mode: str = if opts.approval.len() > 0u64 { opts.approval.clone() } else { profile.approval.clone() }
     let approval_policy: str = opts.approval_policy.clone()
     if opts.model.len() > 0u64 {
-        let ok: bool = writ.core.ModelSwitch.select(opts.model.clone())
+        let ok: bool = writ.core.ModelSwitch.select(opts.model)
         if !ok {
             std.sys.Stdio.eprintln("writ: unknown model spec ${opts.model}")
             return RUN_EXIT_USAGE
         }
     }
     if opts.effort.len() > 0u64 {
-        let ok: bool = writ.core.ModelSwitch.select_effort(opts.effort.clone())
+        let ok: bool = writ.core.ModelSwitch.select_effort(opts.effort)
         if !ok {
             std.sys.Stdio.eprintln("writ: unknown effort ${opts.effort}")
             return RUN_EXIT_USAGE
@@ -710,7 +710,7 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
     // Crash repair, then queue the prompt as the turn's opening item. Only the loop appends.
     let _ = writ.core.Inbox.repair()
     let owner: str = writ.core.SessionControl.current_id()
-    let _ = writ.core.Jobs.recover(owner.clone())
+    let _ = writ.core.Jobs.recover(owner)
     let _ = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: prompt.clone() })
 
     let sink = new_run_sink(opts.json)
@@ -746,21 +746,21 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
             while pulse {
                 match writ.core.JobRunner.next() {
                     .Some(task) => {
-                        let pre_cancel: bool = writ.core.Jobs.cancel_requested(task.id.clone())
+                        let pre_cancel: bool = writ.core.Jobs.cancel_requested(task.id)
                         if pre_cancel {
-                            writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Killed, detail: "killed before start", exit_code: Option.None, result: Option.None })
+                            writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Killed, detail: "killed before start", exit_code: Option.None, result: Option.None })
                         } else {
                             let res: writ.core.ToolResult = writ.core.Tools.call(writ.core.ToolCall { id: task.id.clone(), name: task.tool.clone(), arguments: task.arguments.clone() })
-                            let killed: bool = writ.core.Jobs.cancel_requested(task.id.clone())
+                            let killed: bool = writ.core.Jobs.cancel_requested(task.id)
                             if killed {
-                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.Some(res.content.clone()) })
                             } else if res.is_error {
-                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Failed, detail: "tool error", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Failed, detail: "tool error", exit_code: Option.None, result: Option.Some(res.content.clone()) })
                             } else {
-                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(res.content.clone()) })
                             }
                         }
-                        writ.core.JobRunner.finish(task.id.clone())
+                        writ.core.JobRunner.finish(task.id)
                     },
                     .None => (),
                 }
@@ -784,7 +784,7 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
             if writ.core.AgentLoop.has_pending_turn() {
                 let outcome: Result<Option<writ.core.TurnReport>, writ.core.LoopError> = try {
                     Result.Ok(writ.core.AgentLoop.run_next(
-                        cwd.clone(),
+                        cwd,
                         { ev => on_run_event(sink, acc, job_ch, ev) },
                         { => false },
                         { req => approve_run_tool(sink, asked, denied, approval_mode.clone(), approval_policy.clone(), req) },
@@ -823,7 +823,7 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
                 }
             } else if promote_job_notice(opts.max_wakes, wakes) {
                 wakes += 1u64
-            } else if jobs_running(owner.clone()) {
+            } else if jobs_running(owner) {
                 let slept: bool = try {
                     std.tasks.sleep(std.time.Duration { ns: 80_000_000i64 })?
                     true
@@ -881,7 +881,7 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
             tool_calls: acc_final.tool_calls,
             model_calls: acc_final.model_calls,
         },
-        jobs: job_summaries(owner.clone()),
+        jobs: job_summaries(owner),
         files: session_files(),
         approvals: RunApprovals { asked: counter_value(asked), denied: denied_n, policy: approval_policy.clone() },
         duration_ms: (std.sys.Clock.now() - start_ns) / 1_000_000u64,
@@ -889,7 +889,7 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
     let done: RunDone = RunDone { exit: exit_code, record: record.clone() }
     emit_line(sink, std.json.encode<RunDone>(done))
 
-    if opts.events.len() > 0u64 { flush_events(opts.events.clone(), sink) }
+    if opts.events.len() > 0u64 { flush_events(opts.events, sink) }
 
     std.sync.Shared.release_atomic(move asked)
     std.sync.Shared.release_atomic(move denied)
@@ -901,11 +901,11 @@ pub fn run_headless(opts: RunOptions, profile: writ.core.Profile, session_path: 
 priv fn flush_events(path: str, sink: std.sync.Shared<std.sync.Mutex<RunSink>>) needs { std.sys.Fs, std.sys.Stdio } {
     let all: str = std.sync.Shared.with_mutex(sink, { st => {
         let out: str = ""
-        for line in st.lines { out.push(line.clone()) }
+        for line in st.lines { out.push(line) }
         out
     } })
     let ok: bool = try {
-        std.sys.write_text(path.clone(), all)?
+        std.sys.write_text(path, all)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -1025,7 +1025,7 @@ pub fn describe(profile: writ.core.Profile) -> Describe needs { std.sys.Env, std
     }
     let tools: Vec<DescribeTool> = []
     for t in writ.core.Tools.specs() {
-        tools.push(DescribeTool { name: t.name.clone(), summary: first_line(t.description.clone()) })
+        tools.push(DescribeTool { name: t.name.clone(), summary: first_line(t.description) })
     }
     let home: str = std.sys.Env.var("HOME") ?? "."
     let default_jobs: str = std.path.join(home, ".writ/jobs")
@@ -1086,7 +1086,7 @@ pub fn cli_describe(profile: writ.core.Profile) -> u8 needs { std.sys.Env, std.s
 priv fn load_log_events(path: str) -> Vec<writ.core.SessionEvent> needs { std.sys.Fs } {
     let out: Vec<writ.core.SessionEvent> = []
     let text: str = try {
-        std.sys.Fs.read_text(path.clone())?
+        std.sys.Fs.read_text(path)?
     } catch {
         std.sys.IoError { .. } => return out,
         std.Malformed { .. } => return out,
@@ -1192,7 +1192,7 @@ priv fn jobs_from_events(events: Vec<writ.core.SessionEvent>) -> Vec<RunJob> {
                 id: rec.job_id.clone(),
                 kind: rec.kind.clone(),
                 label: rec.label.clone(),
-                status: if rec.event == "settled" { rec.status.clone() } else { "running".clone() },
+                status: if rec.event == "settled" { rec.status.clone() } else { "running" },
                 detail: rec.detail.clone(),
                 exit_code: rec.exit_code,
                 started_at: rec.started_at,
@@ -1251,7 +1251,7 @@ pub fn cli_record(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         std.path.join(writ.session.session_dir_from_env(), "${target}.jsonl")
     }
     let exists: bool = try {
-        std.sys.Fs.exists(path.clone())?
+        std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { .. } => false,
     }
@@ -1259,9 +1259,9 @@ pub fn cli_record(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         std.sys.Stdio.eprintln("writ: no session at ${path}")
         return RUN_EXIT_USAGE
     }
-    let events: Vec<writ.core.SessionEvent> = load_log_events(path.clone())
-    let id: str = if target.contains("/") { session_id_from_path(path.clone()) } else { target.clone() }
-    let rec: RunRecord = record_from_events(id, path.clone(), events)
+    let events: Vec<writ.core.SessionEvent> = load_log_events(path)
+    let id: str = if target.contains("/") { session_id_from_path(path) } else { target.clone() }
+    let rec: RunRecord = record_from_events(id, path, events)
     let out: str = "${std.json.encode<RunRecord>(rec)}\n"
     let ok: bool = try {
         std.sys.Stdio.write_out(out)?

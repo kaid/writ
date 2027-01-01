@@ -5,16 +5,25 @@
 /// compose `HostPrompt` (which needs `std.sys.Env`) instead of the pure `writ.core.MinimalPrompt`.
 namespace writ.tui
 
-/// Pure host-context detection from the environment values a host sets in every terminal
-/// (Rex: `REX_BLOCK`, `REX_SERVER`, `REX_CLIENT`; Herdr: `HERDR_ENV=1`, `HERDR_PANE_ID`).
-pub fn host_context_of(rex_block: str, rex_server: str, rex_client: str, herdr_env: str, herdr_pane: str) -> Option<str> {
-    if rex_block.len() > 0u64 || rex_server.len() > 0u64 || rex_client.len() > 0u64 {
-        let at: str = if rex_block.len() > 0u64 { " in block ${rex_block}" } else { "".clone() }
-        let srv: str = if rex_server.len() > 0u64 { " (server ${rex_server})" } else { "".clone() }
+/// Environment values a host sets in every terminal (Rex: `REX_BLOCK`, `REX_SERVER`,
+/// `REX_CLIENT`; Herdr: `HERDR_ENV=1`, `HERDR_PANE_ID`).
+pub struct HostEnv {
+    pub rex_block: str = "",
+    pub rex_server: str = "",
+    pub rex_client: str = "",
+    pub herdr_env: str = "",
+    pub herdr_pane: str = "",
+}
+
+/// Pure host-context detection from the environment values a host sets in every terminal.
+pub fn host_context_of(env: HostEnv) -> Option<str> {
+    if env.rex_block.len() > 0u64 || env.rex_server.len() > 0u64 || env.rex_client.len() > 0u64 {
+        let at: str = if env.rex_block.len() > 0u64 { " in block ${env.rex_block}" } else { "" }
+        let srv: str = if env.rex_server.len() > 0u64 { " (server ${env.rex_server})" } else { "" }
         return Option.Some("Host: you are running inside a Rex terminal${at}${srv}. The `rex` CLI controls the terminals around you: `rex ls` lists sessions, `rex split` opens a pane, `rex block call <block> <method> ...` drives a terminal and `rex block stream <block>` watches its output — run `rex --help` for the full list. Another agent in a Rex pane or session is a peer you reach through `rex`.")
     }
-    if herdr_env == "1" {
-        let at: str = if herdr_pane.len() > 0u64 { " (pane ${herdr_pane})" } else { "".clone() }
+    if env.herdr_env == "1" {
+        let at: str = if env.herdr_pane.len() > 0u64 { " (pane ${env.herdr_pane})" } else { "" }
         return Option.Some("Host: you are running inside a Herdr pane${at}. The `herdr` CLI controls the agents around you: `herdr agent list`, `herdr agent prompt <name> ...`, `herdr agent wait <name>`, `herdr pane split`, `herdr workspace create` — run `herdr --help` for the full list.")
     }
     Option.None
@@ -22,13 +31,13 @@ pub fn host_context_of(rex_block: str, rex_server: str, rex_client: str, herdr_e
 
 /// The host line for the current process, when the environment names a host terminal.
 pub fn host_context() -> Option<str> needs { std.sys.Env } {
-    host_context_of(
-        std.sys.Env.var("REX_BLOCK") ?? "",
-        std.sys.Env.var("REX_SERVER") ?? "",
-        std.sys.Env.var("REX_CLIENT") ?? "",
-        std.sys.Env.var("HERDR_ENV") ?? "",
-        std.sys.Env.var("HERDR_PANE_ID") ?? "",
-    )
+    host_context_of(HostEnv {
+        rex_block: std.sys.Env.var("REX_BLOCK") ?? "",
+        rex_server: std.sys.Env.var("REX_SERVER") ?? "",
+        rex_client: std.sys.Env.var("REX_CLIENT") ?? "",
+        herdr_env: std.sys.Env.var("HERDR_ENV") ?? "",
+        herdr_pane: std.sys.Env.var("HERDR_PANE_ID") ?? "",
+    })
 }
 
 /// The prompt layer the real frontends compose: `MinimalPrompt`'s text plus one host line when
@@ -59,13 +68,13 @@ pub struct SkillTarget {
 /// Where `writ skill setup` writes the skill: Claude Code reads `~/.claude/skills/<name>/SKILL.md`
 /// (or `$CLAUDE_CONFIG_DIR`), Codex / OpenCode / Pi / Antigravity CLI read
 /// `~/.agents/skills/<name>/SKILL.md`. A target is only offered when the agent's directory exists.
-pub fn skill_targets(claude_dir: str, agents_dir: str, claude_found: bool, agents_found: bool) -> Vec<SkillTarget> {
+priv fn skill_targets(claude_dir: str, agents_dir: str, claude_found: bool, agents_found: bool) -> Vec<SkillTarget> {
     let out: Vec<SkillTarget> = []
     if claude_found {
-        out.push(SkillTarget { agent: "Claude Code".clone(), path: std.path.join(claude_dir, "skills/writ/SKILL.md") })
+        out.push(SkillTarget { agent: "Claude Code", path: std.path.join(claude_dir, "skills/writ/SKILL.md") })
     }
     if agents_found {
-        out.push(SkillTarget { agent: "Codex, OpenCode, Pi, Antigravity CLI".clone(), path: std.path.join(agents_dir, "skills/writ/SKILL.md") })
+        out.push(SkillTarget { agent: "Codex, OpenCode, Pi, Antigravity CLI", path: std.path.join(agents_dir, "skills/writ/SKILL.md") })
     }
     out
 }
@@ -78,7 +87,7 @@ pub fn skill_text() -> str {
 /// `writ skill [show|setup]`: prints the skill, or installs it into the agent skill directories
 /// that exist on this machine (`~/.claude/skills/writ/SKILL.md`, `~/.agents/skills/writ/SKILL.md`).
 pub fn cli_skill(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let action: str = if args.len() > 1u64 { args[1].clone() } else { "show".clone() }
+    let action: str = if args.len() > 1u64 { args[1].clone() } else { "show" }
     if action == "show" || action == "print" {
         write_out_quiet(skill_text())
         return RUN_EXIT_OK
@@ -99,16 +108,16 @@ priv fn skill_setup() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let claude_dir: str = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? std.path.join(home, ".claude")
     let agents_dir: str = std.path.join(home, ".agents")
     let codex_dir: str = std.path.join(home, ".codex")
-    let claude_found: bool = exists_quiet(claude_dir.clone())
-    let agents_found: bool = exists_quiet(agents_dir.clone()) || exists_quiet(codex_dir)
-    let targets: Vec<SkillTarget> = skill_targets(claude_dir.clone(), agents_dir.clone(), claude_found, agents_found)
+    let claude_found: bool = exists_quiet(claude_dir)
+    let agents_found: bool = exists_quiet(agents_dir) || exists_quiet(codex_dir)
+    let targets: Vec<SkillTarget> = skill_targets(claude_dir, agents_dir, claude_found, agents_found)
     if targets.len() == 0u64 {
         write_out_quiet("writ: no agent skill directory found (looked for ${claude_dir} and ${agents_dir})\nthe skill is still available with: writ skill show\n")
         return RUN_EXIT_OK
     }
     let body: str = skill_text()
     for t in targets {
-        let dir: str = std.path.parent(t.path.clone()) ?? ""
+        let dir: str = std.path.parent(t.path) ?? ""
         let made: bool = try {
             std.sys.Fs.make_dir_all(dir)?
             true
@@ -119,16 +128,19 @@ priv fn skill_setup() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             std.sys.Stdio.eprintln("writ: cannot create ${dir}")
             continue
         }
-        let existing: str = try {
-            std.sys.Fs.read_text(t.path.clone())?
+        let existing: str = ""
+        let have_existing: bool = try {
+            existing = std.sys.Fs.read_text(t.path)?
+            true
         } catch {
-            std.sys.IoError { .. } => "".clone(),
-            std.Malformed { .. } => "".clone(),
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
         }
-        let state: str = if existing == body { "unchanged".clone() } else if existing.len() > 0u64 { "updated".clone() } else { "created".clone() }
+        let _ = have_existing
+        let state: str = if existing == body { "unchanged" } else if existing.len() > 0u64 { "updated" } else { "created" }
         if existing != body {
             let wrote: bool = try {
-                std.sys.write_text(t.path.clone(), body.clone())?
+                std.sys.write_text(t.path, body)?
                 true
             } catch {
                 std.sys.IoError { .. } => false,

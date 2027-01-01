@@ -116,7 +116,10 @@ test "a transmitted image draws placeholder rows and a caption; without one it f
     app.draw { mut v => draw(mut state, mut v) }
     assert app.contains("[Image: shot.png [image/png] 800x600]")
     let before_rows: u64 = state.transcript_content_h
-    assert state.transcript_lines.len() == before_rows
+    let block_rows: u64 = 0u64
+    for b in state.transcript_blocks { block_rows += b.len() }
+    assert state.transcript_blocks.len() == state.entries.len()
+    assert block_rows + state.transcript_blocks.len() - 1u64 == before_rows
 
     // Transmitted: two placeholder rows + the caption line, and the plain projection keeps the
     // same row count.

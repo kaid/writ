@@ -7,7 +7,7 @@
 namespace writ.tui
 
 /// Messages the stdin loop sends to the single loop-worker task.
-@derive(std.Show, std.Eq)
+@derive(Copy, std.Show, std.Eq)
 pub enum WorkerMsg {
     /// Drain the inbox: run a turn for every queued next-turn prompt.
     Wake,
@@ -39,12 +39,12 @@ pub struct RpcError {
     pub message: str = "",
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct SvcPong {
     pub pong: bool = true,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct SvcEmpty {}
 
 @derive(std.Json)
@@ -55,7 +55,7 @@ pub struct SvcQueued {
     pub pending: u64 = 0u64,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct SvcSteered {
     /// True when the text went into the running turn (`next-step`, source `steer`).
     pub steered: bool = false,
@@ -63,17 +63,17 @@ pub struct SvcSteered {
     pub queued: bool = false,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct SvcAccepted {
     pub accepted: bool = false,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct SvcRemoved {
     pub removed: bool = false,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct SvcNum {
     pub n: u64 = 0u64,
 }
@@ -178,7 +178,7 @@ pub fn handle_request(
         return true
     }
     if req.method == "describe" {
-        rpc_ok(out, req.id, std.json.encode<Describe>(describe(profile.clone())))
+        rpc_ok(out, req.id, std.json.encode<Describe>(describe(profile)))
         return true
     }
     if req.method == "session" {
@@ -193,7 +193,7 @@ pub fn handle_request(
         return true
     }
     if req.method == "record" {
-        let rec: RunRecord = record_from_events(writ.core.SessionControl.current_id(), session_path.clone(), writ.core.SessionStore.events())
+        let rec: RunRecord = record_from_events(writ.core.SessionControl.current_id(), session_path, writ.core.SessionStore.events())
         rpc_ok(out, req.id, std.json.encode<RunRecord>(rec))
         return true
     }
@@ -215,7 +215,7 @@ pub fn handle_request(
             rpc_err(out, req.id, "bad_params", "task.steer needs params.text")
             return true
         }
-        let steered: bool = writ.core.AgentLoop.steer(text.clone())
+        let steered: bool = writ.core.AgentLoop.steer(text)
         let queued: bool = false
         if !steered {
             // No turn is running: the text becomes the next queued prompt.
@@ -244,16 +244,16 @@ pub fn handle_request(
         let st: writ.core.InboxState = writ.core.Inbox.state()
         let reply: SvcInbox = SvcInbox {}
         for p in st.next_step {
-            reply.next_step.push(SvcInboxItem { id: p.id.clone(), target: "next-step".clone(), text: p.message.content.clone(), source: p.message.source.clone() })
+            reply.next_step.push(SvcInboxItem { id: p.id.clone(), target: "next-step", text: p.message.content.clone(), source: p.message.source.clone() })
         }
         for p in st.next_turn {
-            reply.next_turn.push(SvcInboxItem { id: p.id.clone(), target: "next-turn".clone(), text: p.message.content.clone(), source: p.message.source.clone() })
+            reply.next_turn.push(SvcInboxItem { id: p.id.clone(), target: "next-turn", text: p.message.content.clone(), source: p.message.source.clone() })
         }
         rpc_ok(out, req.id, std.json.encode<SvcInbox>(reply))
         return true
     }
     if req.method == "inbox.remove" {
-        let removed: bool = writ.core.Inbox.remove(req.params.id.clone())
+        let removed: bool = writ.core.Inbox.remove(req.params.id)
         rpc_ok(out, req.id, std.json.encode<SvcRemoved>(SvcRemoved { removed }))
         return true
     }
@@ -281,7 +281,7 @@ priv fn serve_approve(
     approval_mode: str,
     req: writ.core.ToolRequest,
 ) -> bool needs { std.tasks.Tasks } {
-    if !approval_required(req.clone(), approval_mode) { return true }
+    if !approval_required(req, approval_mode) { return true }
     serve_emit(out, RunEvent {
         kind: "approval_request",
         id: req.id.clone(),
@@ -311,7 +311,7 @@ priv fn serve_approve(
             }
         }
     }
-    let decision: str = if allow { "allow".clone() } else { "deny".clone() }
+    let decision: str = if allow { "allow" } else { "deny" }
     serve_emit(out, RunEvent { kind: "approval_decision", id: req.id.clone(), decision })
     allow
 }
@@ -322,7 +322,6 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
-    std.sys.Clock,
     std.tasks.Tasks,
     writ.core.AgentLoop,
     writ.core.SessionStore,
@@ -388,7 +387,7 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
                                     cwd.clone(),
                                     { ev => match run_event_of(ev) {
                                         .Some(e) => {
-                                            if e.kind == "model_usage" { add_usage_from_event(acc, e.clone()) }
+                                            if e.kind == "model_usage" { add_usage_from_event(acc, e) }
                                             serve_emit(out, e)
                                         },
                                         .None => (),
@@ -410,7 +409,7 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
                                 },
                                 .Err(err) => {
                                     if err.cancelled {
-                                        serve_emit(out, RunEvent { kind: "turn_cancelled", message: "cancelled".clone() })
+                                        serve_emit(out, RunEvent { kind: "turn_cancelled", message: "cancelled" })
                                     } else {
                                         serve_emit(out, RunEvent { kind: "turn_failed", message: err.message.clone() })
                                     }
@@ -435,21 +434,21 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
             while pulse && !serve_cancel_requested(stop) {
                 match writ.core.JobRunner.next() {
                     .Some(task) => {
-                        let pre_cancel: bool = writ.core.Jobs.cancel_requested(task.id.clone())
+                        let pre_cancel: bool = writ.core.Jobs.cancel_requested(task.id)
                         if pre_cancel {
-                            writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Killed, detail: "killed before start", exit_code: Option.None, result: Option.None })
+                            writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Killed, detail: "killed before start", exit_code: Option.None, result: Option.None })
                         } else {
                             let res: writ.core.ToolResult = writ.core.Tools.call(writ.core.ToolCall { id: task.id.clone(), name: task.tool.clone(), arguments: task.arguments.clone() })
-                            let killed: bool = writ.core.Jobs.cancel_requested(task.id.clone())
+                            let killed: bool = writ.core.Jobs.cancel_requested(task.id)
                             if killed {
-                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Killed, detail: "killed", exit_code: Option.None, result: Option.Some(res.content.clone()) })
                             } else if res.is_error {
-                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Failed, detail: "tool error", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Failed, detail: "tool error", exit_code: Option.None, result: Option.Some(res.content.clone()) })
                             } else {
-                                writ.core.Jobs.settle(task.id.clone(), writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(res.content.clone()) })
+                                writ.core.Jobs.settle(task.id, writ.core.JobOutcome { status: .Completed, detail: "", exit_code: Option.None, result: Option.Some(res.content.clone()) })
                             }
                         }
-                        writ.core.JobRunner.finish(task.id.clone())
+                        writ.core.JobRunner.finish(task.id)
                     },
                     .None => (),
                 }
@@ -487,7 +486,7 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
                 .Some(text) => {
                     let trimmed: str = text.trim().clone()
                     if trimmed.len() > 0u64 {
-                        let keep: bool = handle_request(out, worker, decisions, cancel, busy, profile.clone(), session_path.clone(), trimmed)
+                        let keep: bool = handle_request(out, worker, decisions, cancel, busy, profile, session_path, trimmed)
                         if !keep {
                             running = false
                             stopped = true

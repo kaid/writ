@@ -646,11 +646,17 @@ priv fn cancel_step(s: JobSlot, now: u64) -> JobSlot needs { std.sys.Process } {
 /// One pump pass: pull producer log files and settle detached process jobs whose process is gone.
 /// Attached jobs belong to their producer's wait loop until it settles or detaches them.
 priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.JobMetadataStore } {
-    let out: Vec<JobSlot> = []
+    let out: Vec<JobSlot> = Vec.with_capacity<JobSlot>(st.slots.len())
     let events: Vec<writ.core.JobEvent> = st.events.clone()
     for s in st.slots {
+        // Terminal history and pid-less registrations are inert: pull_slot/cancel_step would both
+        // return a copy, so skip the double clone (durable job history can be 100+ slots).
+        if is_terminal(s.info.status) || s.pid == 0u64 {
+            out.push(s.clone())
+            continue
+        }
         let pulled: JobSlot = cancel_step(pull_slot(s), now_ms())
-        if pulled.info.attached || is_terminal(pulled.info.status) || pulled.pid == 0u64 {
+        if pulled.info.attached || pulled.pid == 0u64 {
             out.push(pulled)
         } else if alive(pulled.pid) {
             out.push(pulled)
@@ -1226,8 +1232,8 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
         if !config.enabled { return [] }
         let drained: Vec<writ.core.JobEvent> = std.sync.Shared.with_mutex(state, { mut st =>
             let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
-            st.slots = pumped.slots.clone()
-            let pending: Vec<writ.core.JobEvent> = pumped.events.clone()
+            st.slots = pumped.slots
+            let pending: Vec<writ.core.JobEvent> = pumped.events
             let out: Vec<writ.core.JobEvent> = []
             let rest: Vec<writ.core.JobEvent> = []
             for ev in pending {
@@ -1353,12 +1359,20 @@ priv fn release_runner(move s: std.sync.Shared<std.sync.Mutex<RunnerState>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
+priv fn release_wake(move ch: std.sync.Channel<u8>) {
+    std.sync.Channel.release(move ch)
+}
+
 /// Default `writ.core.JobRunner` layer: producers (`codemode`, `subagent`) queue a data-only task
 /// and the frontend runs one long-lived runner task that calls `next()` →
 /// `writ.core.Tools.call` (the tool's foreground path) → `Jobs.settle` → `finish`.
 pub layer QueueJobRunner: writ.core.JobRunner {
     let state: std.sync.Shared<std.sync.Mutex<RunnerState>> = std.sync.Shared.new_mutex<RunnerState>(RunnerState {})
+    // Wake signal for a runner parked in `next_wait`: one byte per submit (unbounded, so submit
+    // never blocks); the receiver also wakes on scope cancellation.
+    let wake_ch: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
     defer release_runner(move state);
+    defer release_wake(move wake_ch);
 
     fn available() -> bool { true }
 
@@ -1368,6 +1382,7 @@ pub layer QueueJobRunner: writ.core.JobRunner {
             q.push(task.clone())
             st.queued = q
         })
+        let _ = std.sync.Channel.try_send(wake_ch, 1u8)
         true
     }
 
@@ -1391,6 +1406,43 @@ pub layer QueueJobRunner: writ.core.JobRunner {
             }
             out
         })
+    }
+
+    fn next_wait(timeout_ms: u64) -> Option<writ.core.JobTask> {
+        let deadline_ns: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+        let closed: bool = false
+        loop {
+            let out: Option<writ.core.JobTask> = std.sync.Shared.with_mutex(state, { mut st =>
+                let found: Option<writ.core.JobTask> = Option.None
+                if st.queued.len() > 0u64 {
+                    let first: writ.core.JobTask = st.queued[0u64].clone()
+                    let rest: Vec<writ.core.JobTask> = []
+                    let i = 1u64
+                    while i < st.queued.len() {
+                        rest.push(st.queued[i].clone())
+                        i += 1u64
+                    }
+                    st.queued = rest
+                    let r: Vec<str> = st.running.clone()
+                    r.push(first.id.clone())
+                    st.running = r
+                    found = Option.Some(first)
+                }
+                found
+            })
+            if out is .Some { return out }
+            if closed { return Option.None }
+            let now: u64 = std.perf.now_ns()
+            if now >= deadline_ns { return Option.None }
+            let wait_ns: u64 = deadline_ns - now
+            match std.sync.Channel.recv_timeout(wake_ch, wait_ns) {
+                .Ok(_) => (),
+                .Err(e) => match e {
+                    .Timeout => (),
+                    .Closed => { closed = true },
+                },
+            }
+        }
     }
 
     fn finish(id: str) {
