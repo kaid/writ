@@ -7,11 +7,15 @@ DeepSeek Harness (everything is a service or plugin) and the compact context sty
 ## Shameless AI-slop disclaimer
 
 This project is, without a shred of shame, shamelessly copied and mashed together from **oppi**,
-**pi**, and **DeepSeek Harness**. It was piled together by **pi + oppi + DeepSeek V4.1 Flash** —
-in plain words, this is **AI slop**: the kind of code you get when you let pi and oppi feed
-DeepSeek V4.1 Flash for long enough. We are not proud of how much of this was "written" by a model
-that will never have to maintain it. If AI slop offends your engineering sensibilities, please
-avoid using it; consider yourself warned (and honestly, so are we).
+**pi**, and **DeepSeek Harness**. The first round was piled together by **pi + oppi + DeepSeek
+V4.1 Flash** — in plain words, **AI slop**: the kind of code you get when you let pi and oppi feed
+DeepSeek V4.1 Flash for long enough. Then it went **self-hosted**: pi built the thing that builds
+writ, and now writ is busy building itself — same questionable output, now produced by the very
+thing it runs, which is either a beautiful ouroboros or a very confident garbage fire. We are not
+proud of how much of this was "written" by a model that will never have to maintain it; we are only
+slightly less sure how to feel about the part that maintains itself. If AI slop offends your
+engineering sensibilities, please avoid using it; consider yourself warned (and honestly, so are
+we).
 
 ```
 core/                 writ.core     seams + minimal defaults + manifest host + profile contract
