@@ -1,0 +1,12 @@
+{
+  "id": "writ.memory",
+  "name": "Autonomous curated memory",
+  "version": "0.1.0",
+  "kind": "memory",
+  "entry": "",
+  "description": "Evidence-backed curated memory with reversible autonomous maintenance and exception-only human reports.",
+  "provides": ["memory"],
+  "requires": ["writ.core"],
+  "capabilities": [],
+  "trusted": true
+}

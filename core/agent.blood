@@ -429,6 +429,18 @@ priv fn append_pending(items: Vec<PendingInput>, on_event: |LoopEvent| -> ()) ->
     }
 }
 
+priv fn request_messages_with_overlay(messages: Vec<Message>, overlay: Vec<Message>, at: u64) -> Vec<Message> {
+    if overlay.len() == 0u64 { return messages.clone() }
+    let out: Vec<Message> = []
+    let insert_at: u64 = std.num.min<u64>(at, messages.len())
+    for i in 0..messages.len() {
+        if i == insert_at { for m in overlay { out.push(m.clone()) } }
+        out.push(messages[i].clone())
+    }
+    if insert_at >= messages.len() { for m in overlay { out.push(m.clone()) } }
+    out
+}
+
 priv fn run_loop_inner(
     opening: Vec<Message>,
     cwd: str,
@@ -441,7 +453,7 @@ priv fn run_loop_inner(
     initial_prompt: Option<u64>,
     initial_cut_seq: u64,
     turn: u64,
-) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, ToolResultPruner, Inbox, InputPolicy, TurnStopping, std.sys.Clock } fails { LoopError } {
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, ToolResultPruner, Inbox, InputPolicy, TurnStopping, TurnContext, std.sys.Clock } fails { LoopError } {
     if opening.len() == 0u64 {
         fail LoopError { message: "prompt is empty" }
     }
@@ -452,6 +464,7 @@ priv fn run_loop_inner(
     for m in opening {
         opening_items.push(PendingInput { id: m.id.clone(), message: m.clone() })
     }
+    let base_messages_len: u64 = SessionStore.messages().len()
     let admitted_opening: u64 = append_pending(opening_items, on_event)
     if admitted_opening == 0u64 {
         fail LoopError { message: "prompt rejected by input policy" }
@@ -468,6 +481,8 @@ priv fn run_loop_inner(
     // threshold). The next user turn retries.
     let auto_compact_blocked = false
     let overflow_retried = false
+    let overlay_ready = false
+    let overlay_msgs: Vec<Message> = []
     while !finished && (max_steps == 0u64 || steps < max_steps) {
         if cancelled() {
             fail LoopError { message: "cancelled", cancelled: true }
@@ -477,6 +492,12 @@ priv fn run_loop_inner(
         // results are already in the log) keeps tool-call/result pairs intact.
         let pending_step: Vec<PendingInput> = Inbox.claim(.NextStep, turn)
         let _admitted = append_pending(pending_step, on_event)
+        if !overlay_ready {
+            overlay_ready = true
+            let current_messages = SessionStore.messages()
+            let query_text: str = if opening.len() > 0u64 { opening[opening.len() - 1u64].content.clone() } else if current_messages.len() > 0u64 { current_messages[current_messages.len() - 1u64].content.clone() } else { "" }
+            overlay_msgs = TurnContext.for_turn(TurnContextRequest { cwd: cwd.clone(), query: query_text }).messages
+        }
         let view: CompactionView = build_compaction_view(cwd)
         let tail: u64 = if actual_prompt is .Some(_) {
             estimate_tail_tokens(view.entries, actual_cut_seq)
@@ -545,7 +566,7 @@ priv fn run_loop_inner(
                 Result.Ok(Model.stream(
                     ModelRequest {
                         system: system.clone(),
-                        messages: SessionStore.messages(),
+                        messages: request_messages_with_overlay(SessionStore.messages(), overlay_msgs, base_messages_len),
                         tools: specs.clone(),
                     },
                     { ev => match ev {
@@ -806,7 +827,7 @@ priv fn run_loop(
     initial_cut_seq: u64,
     turn: u64,
     baseline_override: Option<u64>,
-) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, ToolResultPruner, Inbox, InputPolicy, TurnStopping, std.sys.Clock } fails { LoopError } {
+) -> TurnReport needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, ToolResultPruner, Inbox, InputPolicy, TurnStopping, TurnContext, std.sys.Clock } fails { LoopError } {
     let baseline_seq: u64 = match baseline_override {
         .Some(b) => b,
         .None => next_event_seq(SessionStore.events()),
@@ -887,7 +908,7 @@ priv fn release_loop_str(move s: std.sync.Shared<std.sync.Mutex<str>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
-pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, ToolResultPruner, Inbox, InputPolicy, TurnStopping, std.sys.Clock } {
+pub layer DefaultLoop: AgentLoop needs { Model, Tools, Prompt, SessionStore, CompactionStrategy, Summarizer, ToolResultPruner, Inbox, InputPolicy, TurnStopping, TurnContext, std.sys.Clock } {
     let retry_policy_state: std.sync.Shared<std.sync.Mutex<RetryPolicy>> = std.sync.Shared.new_mutex<RetryPolicy>(RetryPolicy {})
     let max_steps_state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(MAX_STEPS)
     let compact_limit_state: std.sync.Shared<std.sync.Mutex<Option<u64>>> = std.sync.Shared.new_mutex<Option<u64>>(Option.None)

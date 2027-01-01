@@ -85,12 +85,14 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "panel.title.providers" { return pick(zh, "providers", "provider") }
     if key == "panel.title.efforts" { return pick(zh, "effort", "effort") }
     if key == "panel.title.info" { return pick(zh, "session info", "会话信息") }
+    if key == "panel.title.memory" { return pick(zh, "memory review", "记忆审阅") }
     if key == "panel.hint.jobs" { return pick(zh, "↑↓/jk select · Enter kill (twice) · Esc close", "↑↓/jk 选择 · Enter 连按两次终止 · Esc 关闭") }
     if key == "panel.hint.sessions" { return pick(zh, "↑↓ select · full-text search · Enter resume · Ctrl+N new · Esc close/cancel", "↑↓ 选择 · 全文搜索 · Enter 恢复 · Ctrl+N 新建 · Esc 关闭/取消") }
     if key == "panel.hint.models" { return pick(zh, "↑↓ select · type to filter · Enter switch model · Esc close", "↑↓ 选择 · 输入筛选 · Enter 切换模型 · Esc 关闭") }
     if key == "panel.hint.providers" { return pick(zh, "↑↓/jk select · Enter switch provider · Esc close", "↑↓/jk 选择 · Enter 切换 provider · Esc 关闭") }
     if key == "panel.hint.efforts" { return pick(zh, "↑↓/jk select · Enter set effort · Esc close", "↑↓/jk 选择 · Enter 设置 effort · Esc 关闭") }
     if key == "panel.hint.info" { return pick(zh, "↑↓/jk scroll · Esc close", "↑↓/jk 滚动 · Esc 关闭") }
+    if key == "panel.hint.memory" { return pick(zh, "↑↓ select · y/Enter accept · x reject · d snooze · q close", "↑↓ 选择 · y/Enter 采纳 · x 拒绝 · d 暂缓 · q 关闭") }
     if key == "panel.loading" { return pick(zh, "loading...", "加载中...") }
     if key == "panel.empty" { return pick(zh, "(empty)", "（空）") }
     if key == "panel.no_matches" { return pick(zh, "no matches", "没有匹配项") }
@@ -120,6 +122,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "slash.effort" { return pick(zh, "/effort — set thinking effort", "/effort — 设置 thinking effort") }
     if key == "slash.approve" { return pick(zh, "/approve — cycle approval policy", "/approve — 切换审批策略") }
     if key == "slash.sessions" { return pick(zh, "/sessions — list and resume sessions", "/sessions — 列出并恢复会话") }
+    if key == "slash.memory" { return pick(zh, "/memory — review memory reports (/memory run runs maintenance)", "/memory — 审阅记忆报告（/memory run 立即整理）") }
     if key == "slash.resume" { return pick(zh, "/resume [id] — pick or resume a saved session", "/resume [id] — 选择或恢复已保存的会话") }
     if key == "slash.new" { return pick(zh, "/new — start a fresh session", "/new — 新建会话") }
     if key == "slash.jobs" { return pick(zh, "/jobs — background jobs panel", "/jobs — 后台任务面板") }

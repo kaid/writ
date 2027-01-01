@@ -1,0 +1,13 @@
+Package {
+    name: "writ.memory"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Clock]
+    test_caps: [.Env, .Fs, .Clock, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "writ.core", caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "writ.recall", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "writ.store", caps: [.Env, .Fs, .Clock, .Random, .Stdio] }
+    ]
+}

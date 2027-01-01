@@ -10,6 +10,9 @@ pub enum Job {
     Reset,
     SetModel { spec: str },
     ListSessions,
+    MemoryMaintain { trigger: str },
+    ListMemoryReports,
+    MemoryDecide { id: str, decision: str },
     SearchSessionsText { query: str, seq: u64 },    Resume { id: str },
     NewSession,
     Compact,
@@ -58,6 +61,7 @@ pub enum UiMsg {
     JobsLoaded { jobs: Vec<writ.core.JobInfo>, tails: Vec<str> = [] },
     SessionsLoaded { sessions: Vec<writ.core.SessionInfo> },
     SessionTextSearchDone { query: str, seq: u64, hits: Vec<writ.core.RecallHit> },
+    MemoryReportsLoaded { reports: Vec<writ.core.MemoryReport> },
     ModelsLoaded { choices: Vec<writ.core.ModelChoice> },
     ProvidersLoaded { providers: Vec<str> },
     EffortsLoaded { efforts: Vec<str>, current: str },
@@ -72,7 +76,7 @@ pub enum UiMsg {
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum PanelKind { None, Jobs, Sessions, Models, Providers, Efforts, Info }
+pub enum PanelKind { None, Jobs, Sessions, Models, Providers, Efforts, Info, Memory }
 
 /// One row of the conditional queue dock above the input: pending inbox input.
 pub struct PendingRow {
@@ -300,6 +304,9 @@ pub struct State {
     pub panel_loading: bool = false,
     /// Bare `writ -r` opens the session picker before a session is chosen; Esc cancels Writ.
     pub resume_picker_exit: bool = false,
+    pub pending_memory_action: str = "",
+    pub pending_memory_arg: str = "",
+    pub memory_pending_reports: u64 = 0u64,
     /// Generation counter for async full-text search in the sessions picker.
     pub session_search_seq: u64 = 0u64,
     pub session_search_busy: bool = false,
@@ -1866,6 +1873,7 @@ fn panel_title(kind: PanelKind, lang: str) -> str {
         .Providers => tr(lang, "panel.title.providers"),
         .Efforts => tr(lang, "panel.title.efforts"),
         .Info => tr(lang, "panel.title.info"),
+        .Memory => tr(lang, "panel.title.memory"),
         .None => "",
     }
 }
@@ -1878,6 +1886,7 @@ fn panel_hint(kind: PanelKind, lang: str) -> str {
         .Providers => tr(lang, "panel.hint.providers"),
         .Efforts => tr(lang, "panel.hint.efforts"),
         .Info => tr(lang, "panel.hint.info"),
+        .Memory => tr(lang, "panel.hint.memory"),
         .None => "",
     }
 }
@@ -2998,6 +3007,7 @@ fn slash_command_table(lang: str) -> Vec<PanelItem> {
         PanelItem { label: tr(lang, "slash.approve"), value: "/approve" },
         PanelItem { label: tr(lang, "slash.sessions"), value: "/sessions" },
         PanelItem { label: tr(lang, "slash.resume"), value: "/resume" },
+        PanelItem { label: tr(lang, "slash.memory"), value: "/memory" },
         PanelItem { label: tr(lang, "slash.new"), value: "/new" },
         PanelItem { label: tr(lang, "slash.jobs"), value: "/jobs" },
         PanelItem { label: tr(lang, "slash.compact"), value: "/compact" },
@@ -3026,7 +3036,7 @@ fn is_known_command(text: str) -> bool {
     if text == "/help" || text == "/info" || text == "/quit" || text == "/clear" || text == "/model" || text == "/provider" {
         return true
     }
-    if text == "/sessions" || text == "/new" || text == "/compact" || text == "/resume" || text == "/jobs" || text == "/effort" || text == "/approve" {
+    if text == "/sessions" || text == "/new" || text == "/compact" || text == "/resume" || text == "/jobs" || text == "/effort" || text == "/approve" || text == "/memory" || text == "/memory run" || text == "/memory review" {
         return true
     }
     text.starts_with("/model ") || text.starts_with("/provider ") || text.starts_with("/resume ")
@@ -3043,6 +3053,23 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.panel_cursor = 0u64
         s.panel_loading = false
         s.status = tr(s.lang, "status.info")
+        return .Redraw
+    }
+    if text == "/memory" || text == "/memory review" {
+        s.panel = .Memory
+        s.panel_items = []
+        s.panel_all_items = []
+        s.panel_cursor = 0u64
+        s.panel_loading = true
+        s.status = tr(s.lang, "panel.title.memory")
+        s.pending_memory_action = "list"
+        s.pending_memory_arg = ""
+        return .Redraw
+    }
+    if text == "/memory run" {
+        s.pending_memory_action = "run"
+        s.pending_memory_arg = ""
+        s.status = "memory maintenance queued"
         return .Redraw
     }
     if text == "/clear" {
@@ -3544,6 +3571,16 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
                 let _ = sink.send(Job.NewSession)
                 return .Redraw
             }
+            if s.panel is .Memory {
+                if code == terminal.KEY_ENTER || code == 'y' || code == 'x' || code == 'd' {
+                    if s.panel_items.len() == 0u64 { return .None }
+                    let idx: u64 = std.num.min<u64>(s.panel_cursor, s.panel_items.len() - 1u64)
+                    s.pending_memory_arg = s.panel_items[idx].value.clone()
+                    s.pending_memory_action = if code == 'x' { "reject" } else if code == 'd' { "snooze" } else { "accept" }
+                    s.panel_loading = true
+                    return .Redraw
+                }
+            }
             if code == terminal.KEY_ENTER {
                 if s.panel_items.len() == 0u64 { return .None }
                 let idx: u64 = std.num.min<u64>(s.panel_cursor, s.panel_items.len() - 1u64)
@@ -3598,7 +3635,7 @@ fn handle_panel_key(mut s: State, ev: terminal.Event, rx: [u8], sink: std.sync.S
                         let _ = sink.send(Job.SetEffort { effort })
                         return .Redraw
                     },
-                    .Info => (),
+                    .Memory => (), .Info => (),
                     .None => (),
                 }
             }
@@ -4443,6 +4480,21 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
             apply_session_text_hits(mut s, query, seq, hits)
             .Redraw
         },
+        .MemoryReportsLoaded { reports } => {
+            s.memory_pending_reports = reports.len()
+            if s.panel is .Memory {
+                let items: Vec<PanelItem> = []
+                for rep in reports {
+                    let label: str = if rep.summary.len() > 90u64 { rep.summary[0u64..rep.summary.floor_char_boundary(90u64)].clone() } else { rep.summary.clone() }
+                    items.push(PanelItem { label, value: rep.id.clone(), detail: rep.question.clone(), search: rep.summary.clone() })
+                }
+                s.panel_items = items
+                s.panel_cursor = std.num.min<u64>(s.panel_cursor, if s.panel_items.len() > 0u64 { s.panel_items.len() - 1u64 } else { 0u64 })
+                s.panel_loading = false
+                s.busy = false
+            }
+            .Redraw
+        },
         .ModelsLoaded { choices } => {
             if s.panel is .Models {
                 // First cached load resets cursor; background refresh keeps cursor/filter position.
@@ -4674,6 +4726,9 @@ pub struct Startup {
     pub resume_picker: bool = false,
     pub recall_enabled: bool = true,
     pub recall_runtime: std.sync.Shared<std.sync.Mutex<writ.recall.RecallRuntime>>,
+    pub memory_action_args: Vec<str> = [],
+    pub memory_auto: bool = false,
+    pub memory_session_dir: str = "",
     /// Host line for the prompt layer (`HostPromptFrom`), read once from the environment.
     pub host_line: Option<str> = .None,
 }
@@ -4713,7 +4768,67 @@ fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, compact_limit: Option<u64>, resume_picker: bool) -> u8 needs {
+fn flush_pending_memory_action(mut s: State, sink: std.sync.Sink<Job>) {
+    if s.pending_memory_action.len() == 0u64 { return }
+    let action: str = s.pending_memory_action.clone()
+    let id: str = s.pending_memory_arg.clone()
+    s.pending_memory_action = ""
+    s.pending_memory_arg = ""
+    if action == "list" {
+        let _ = sink.send(Job.ListMemoryReports)
+    } else if action == "run" {
+        let _ = sink.send(Job.MemoryMaintain { trigger: "manual" })
+    } else if action == "accept" || action == "reject" || action == "snooze" {
+        let _ = sink.send(Job.MemoryDecide { id, decision: action })
+    }
+}
+
+fn run_memory_cli_action(args: Vec<str>) -> u8 needs { std.sys.Stdio, writ.core.Memory } {
+    let cmd: str = if args.len() > 0u64 { args[0].clone() } else { "status" }
+    let mut_run_failed = false
+    let json: str = if cmd == "run" {
+        let trigger = "manual"
+        let backfill = false
+        for a in args {
+            if a == "backfill" { backfill = true }
+            if a == "scheduled" { trigger = "scheduled" }
+        }
+        for i in 0..args.len() {
+            if args[i] == "--trigger" && i + 1u64 < args.len() && args[i + 1u64] == "scheduled" { trigger = "scheduled" }
+        }
+        let mr = writ.core.Memory.maintain(writ.core.MemoryMaintainRequest { trigger: trigger.clone(), backfill, max_sources: if trigger == "scheduled" { 2u64 } else { 4u64 } })
+        mut_run_failed = mr.status == "failed"
+        std.json.encode<writ.core.MemoryRun>(mr)
+    } else if cmd == "review" {
+        std.json.encode<Vec<writ.core.MemoryReport>>(writ.core.Memory.reports("pending"))
+    } else if cmd == "search" {
+        let q: str = if args.len() > 1u64 { std.text.join(args[1u64..args.len()].to_vec(), " ") } else { "" }
+        std.json.encode<Vec<writ.core.MemoryItem>>(writ.core.Memory.search(writ.core.MemoryQuery { query: q, limit: 20u64 }))
+    } else if cmd == "rollback" && args.len() > 1u64 {
+        let ok: bool = writ.core.Memory.rollback(args[1])
+        "{\"ok\":${ok}}"
+    } else if cmd == "decide" && args.len() > 2u64 {
+        let ok: bool = writ.core.Memory.decide(writ.core.MemoryDecisionRequest { report_id: args[1].clone(), decision: args[2].clone() })
+        "{\"ok\":${ok}}"
+    } else if cmd == "status" || cmd == "list" {
+        std.json.encode<Vec<writ.core.MemoryRun>>(writ.core.Memory.runs(10u64))
+    } else {
+        "{\"error\":\"usage: writ memory run [backfill] | review | search [query] | decide <id> accept|reject|snooze | rollback <run-id> | status\"}"
+    }
+    let line: str = "${json}\n"
+    let written: bool = try { std.sys.Stdio.write_out(line)?; true } catch { std.sys.IoError { .. } => false }
+    if written && !mut_run_failed { 0 } else { 1 }
+}
+
+@derive(Copy)
+pub struct UiFlags {
+    pub resume_picker: bool = false,
+    pub memory_auto: bool = false,
+}
+
+fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, compact_limit: Option<u64>, flags: UiFlags) -> u8 needs {
+    std.sys.Clock,
+    writ.core.Memory,
     writ.core.Recall,
     writ.core.AgentLoop,
     writ.core.SessionStore,
@@ -4736,6 +4851,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.sys.Fs,
     writ.core.Attachments,
 } {
+    let resume_picker: bool = flags.resume_picker
+    let memory_auto: bool = flags.memory_auto
     // Register trusted plugin manifests and validate the composition profile.
     let host = writ.core.PluginHost {}
     let registered: bool = try {
@@ -4749,6 +4866,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         host.register(writ.subagent.manifest(), "subagent")?
         host.register(writ.mcp.manifest(), "mcp")?
         host.register(writ.codemode.manifest(), "codemode")?
+        host.register(writ.memory.manifest(), "memory")?
         host.register(manifest(), "tui")?
         profile.validate(host)?
         true
@@ -4869,6 +4987,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         state.input.clear()
     }
     let initial_approval: u64 = approval_mode_to_num(profile.approval)
+    let memory_jobs = std.sync.Channel.unbounded<Job>()
+    let memory_job_sink = memory_jobs.sink()
     let status = 0i32
     scope {
         if resume_picker {
@@ -4886,6 +5006,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
             loop {
                 let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
                 match job {
+                    .MemoryMaintain { .. } => (), .ListMemoryReports => (), .MemoryDecide { .. } => (),
                     .SetApprovalMode { mode } => {
                         approval_mode = approval_mode_to_num(mode)
                     },
@@ -5407,6 +5528,53 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 }
             }
         }
+        let memory_worker = fork {
+            let going = true
+            while going {
+                let job = try { memory_jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                match job {
+                    .MemoryMaintain { trigger } => {
+                        let r: writ.core.MemoryRun = writ.core.Memory.maintain(writ.core.MemoryMaintainRequest { trigger: trigger.clone(), max_sources: if trigger == "scheduled" { 2u64 } else { 4u64 } })
+                        let _ = ui_sink.send(UiMsg.Notice { text: "memory: ${r.summary}" })
+                        let reps = writ.core.Memory.reports("pending")
+                        let _ = ui_sink.send(UiMsg.MemoryReportsLoaded { reports: reps })
+                        let _ = waker.wake()
+                    },
+                    .ListMemoryReports => {
+                        let reps = writ.core.Memory.reports("pending")
+                        let _ = ui_sink.send(UiMsg.MemoryReportsLoaded { reports: reps })
+                        let _ = waker.wake()
+                    },
+                    .MemoryDecide { id, decision } => {
+                        let ok: bool = writ.core.Memory.decide(writ.core.MemoryDecisionRequest { report_id: id, decision })
+                        let word: str = if ok { "ok" } else { "unchanged" }
+                        let _ = ui_sink.send(UiMsg.Notice { text: "memory report: ${word}" })
+                        let reps = writ.core.Memory.reports("pending")
+                        let _ = ui_sink.send(UiMsg.MemoryReportsLoaded { reports: reps })
+                        let _ = waker.wake()
+                    },
+                    _ => (),
+                }
+            }
+        }
+        let memory_timer = fork {
+            // Daily at next 04:00 UTC (then every 24h); service-level 20h idempotency handles restarts.
+            let now_ns: u64 = std.sys.Clock.now()
+            let day_sec: u64 = now_ns / 1_000_000_000u64 % 86_400u64
+            let four_sec: u64 = 4u64 * 3_600u64
+            let delay_sec: u64 = if day_sec < four_sec { four_sec - day_sec } else { 86_400u64 - (day_sec - four_sec) }
+            let start_perf: u64 = std.perf.now_ns()
+            let mut_delay_ns: u64 = delay_sec * 1_000_000_000u64
+            let going = true
+            while going {
+                let slept: bool = try { std.tasks.sleep(std.time.Duration { ns: 60_000_000_000i64 })?; true } catch { std.tasks.Cancelled { .. } => false }
+                if !slept { going = false; continue }
+                if memory_auto && std.perf.now_ns() - start_perf >= mut_delay_ns {
+                    let _ = std.sync.Channel.try_send(memory_jobs, Job.MemoryMaintain { trigger: "scheduled" })
+                    mut_delay_ns += 86_400_000_000_000u64
+                }
+            }
+        }
         status = tui.run(mut rt, mut state, config, wake, inbox,
             { mut s, mut v =>
                 if s.wake_budget_refill {
@@ -5420,6 +5588,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 let _ = refresh_pending_from_inbox(mut s)
                 prepare_images(mut s)
                 let draw_start_ns: u64 = std.perf.now_ns()
+                flush_pending_memory_action(mut s, memory_job_sink)
                 draw(mut s, mut v)
                 let draw_ns: u64 = std.perf.now_ns() - draw_start_ns
                 let pace_ns: u64 = frame_pace_record(mut s, draw_ns)
@@ -5492,6 +5661,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         request_cancel(cancel_flag)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(approval_ch)
+        std.sync.Channel.close(memory_jobs)
+        std.tasks.Task.cancel(move memory_worker)
+        std.tasks.Task.cancel(move memory_timer)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move poller)
         std.tasks.Task.cancel(move runner)
@@ -5503,6 +5675,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.sync.Sink.release(ui_sink)
     std.sync.Sink.release(poll_sink)
     std.sync.Sink.release(approval_sink)
+    std.sync.Sink.release(memory_job_sink)
     std.sync.Shared.release_atomic(move cancel_flag)
     std.sync.Shared.release_atomic(move wake_budget)
     std.sync.Shared.release_atomic(move busy_flag)
@@ -5512,6 +5685,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.sync.Channel.release(inbox)
     std.sync.Channel.release(jobs)
     std.sync.Channel.release(approval_ch)
+    std.sync.Channel.release(memory_jobs)
     if profile.session != "memory" {
         let resume_id: str = writ.core.SessionControl.current_id()
         if resume_id.len() > 0u64 && writ.core.SessionStore.len() > 0u64 {
@@ -5712,6 +5886,7 @@ pub fn main() -> u8 {
                 host.register(writ.subagent.manifest(), "subagent")?
                 host.register(writ.mcp.manifest(), "mcp")?
                 host.register(writ.codemode.manifest(), "codemode")?
+        host.register(writ.memory.manifest(), "memory")?
                 host.register(manifest(), "tui")?
                 true
             } catch {
@@ -5779,7 +5954,7 @@ pub fn main() -> u8 {
             }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ recall <query>          search full session history (JSON)\n         writ mcp serve               serve read-only session recall over stdio MCP\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  pick a session to resume (or resume id directly)\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_MCUT_MODEL (path to mcut .mcut), WRIT_RECALL=0 (disable Code Mode recall),\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ recall <query>          search full session history (JSON)\n         writ memory <cmd>            run/review/decide/rollback/status curated memory\n         writ mcp serve               serve read-only session recall over stdio MCP\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  pick a session to resume (or resume id directly)\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_MCUT_MODEL (path to mcut .mcut), WRIT_RECALL=0 (disable Code Mode recall),\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true
@@ -5849,7 +6024,10 @@ pub fn main() -> u8 {
             Option.None
         }
         let recall_rt: std.sync.Shared<std.sync.Mutex<writ.recall.RecallRuntime>> = writ.recall.prepare_recall_runtime(writ.recall.RecallConfig {})
-        Startup { recall_runtime: recall_rt, config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve, resume_picker, recall_enabled: (std.sys.Env.var("WRIT_RECALL") ?? "1") != "0", host_line }
+        let memory_args: Vec<str> = if cli == "memory" && cli_args.len() > 1u64 { cli_args[1u64..cli_args.len()].to_vec() } else { [] }
+        let memory_auto: bool = profile.has_plugin("writ.memory") && (std.sys.Env.var("WRIT_MEMORY_AUTO") ?? "1") != "0"
+        let memory_session_dir: str = writ.session.session_dir_from_env()
+        Startup { memory_action_args: memory_args, memory_auto, memory_session_dir, recall_runtime: recall_rt, config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve, resume_picker, recall_enabled: (std.sys.Env.var("WRIT_RECALL") ?? "1") != "0", host_line }
     }
     let profile = startup.profile
     let cwd = startup.cwd
@@ -5877,6 +6055,8 @@ pub fn main() -> u8 {
     let codemode_allow: str = startup.codemode_allow.clone()
     let recall_enabled: bool = startup.recall_enabled
     let recall_rt = startup.recall_runtime
+    let enable_memory: bool = profile.has_plugin("writ.memory")
+    let memory_session_dir: str = startup.memory_session_dir.clone()
     let attachments_root: str = startup.attachments_root.clone()
     let host_line: Option<str> = startup.host_line.clone()
 
@@ -5909,9 +6089,11 @@ pub fn main() -> u8 {
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
+            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteRecallStore(store_path.clone()),
+            writ.store.SqliteMemoryStore(store_path.clone()),
+            writ.memory.LocalMemory(writ.memory.MemoryConfig { enabled: enable_memory, session_dir: memory_session_dir.clone(), default_cwd: cwd.clone() }),
             writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -5922,7 +6104,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, startup.resume_picker),
+                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
                 }
             }
         }
@@ -5949,9 +6131,11 @@ pub fn main() -> u8 {
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
+            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteRecallStore(store_path.clone()),
+            writ.store.SqliteMemoryStore(store_path.clone()),
+            writ.memory.LocalMemory(writ.memory.MemoryConfig { enabled: enable_memory, session_dir: memory_session_dir.clone(), default_cwd: cwd.clone() }),
             writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -5962,7 +6146,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, startup.resume_picker),
+                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
                 }
             }
         }
@@ -5990,9 +6174,11 @@ pub fn main() -> u8 {
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
+            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteRecallStore(store_path.clone()),
+            writ.store.SqliteMemoryStore(store_path.clone()),
+            writ.memory.LocalMemory(writ.memory.MemoryConfig { enabled: enable_memory, session_dir: memory_session_dir.clone(), default_cwd: cwd.clone() }),
             writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -6003,7 +6189,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, startup.resume_picker),
+                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
                 }
             }
         }
@@ -6025,9 +6211,11 @@ pub fn main() -> u8 {
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
+            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteRecallStore(store_path.clone()),
+            writ.store.SqliteMemoryStore(store_path.clone()),
+            writ.memory.LocalMemory(writ.memory.MemoryConfig { enabled: enable_memory, session_dir: memory_session_dir.clone(), default_cwd: cwd.clone() }),
             writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
         } {
@@ -6038,7 +6226,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, startup.resume_picker),
+                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
                 }
             }
         }

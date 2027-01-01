@@ -16,6 +16,7 @@ Package {
         Dep { name: "writ.tools", caps: [.Clock, .Fs, .Process, .Env] }
         Dep { name: "writ.session", caps: [.Env, .Fs, .Clock] }
         Dep { name: "writ.recall", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "writ.memory", caps: [.Env, .Fs, .Clock] }
         Dep { name: "writ.store", caps: [.Env, .Fs, .Clock, .Random, .Stdio] }
         Dep { name: "writ.background", caps: [.Clock, .Fs, .Process] }
         Dep { name: "writ.subagent", caps: [.Clock] }

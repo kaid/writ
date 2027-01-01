@@ -27,7 +27,12 @@ the sandbox:
   cross-session / pre-compaction history recall. Calls go straight to the core `Recall` service
   rather than `Tools.call`, so they never appear as provider `ToolSpec`s or spawn a local MCP
   process. `WRIT_RECALL=0` disables this bridge; a non-empty `WRIT_CODEMODE_ALLOW` must include
-  `recall` for it to run. `scope: "project"` automatically receives the host `cwd` supplied in
+  `recall` for it to run.
+- `memory.search({ query, scope?, cwd?, kind?, limit? })` — preloaded **read-only** curated-memory
+  search backed directly by the `Memory` service (`writ.memory` plugin). Like `recall`, it is
+  absent from provider `ToolSpec`s. Maintenance and report decisions are deliberately not
+  model-callable; those go through human-facing TUI/CLI controls. Set a non-empty
+  `WRIT_CODEMODE_ALLOW` entry `memory` when an allowlist is active. `scope: "project"` automatically receives the host `cwd` supplied in
   `CodeModeConfig.cwd`. The prompt and tool description instruct models to use recall when users
   refer to prior decisions/discussions or after compaction: try a few wording variants, use project
   scope first and `scope: "all"` as fallback, verify hits with `recall.context`, cite session/seq,

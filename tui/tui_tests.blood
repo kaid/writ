@@ -87,7 +87,7 @@ test "typing and Enter queues the prompt in the inbox, wakes the worker, and the
             .ListEfforts => false,
             .SetEffort { .. } => false,
             .CycleEffort => false,
-            .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false,
+            .SetApprovalMode { .. } => false, .Rewind { .. } => false, .MemoryMaintain { .. } => false, .ListMemoryReports => false, .MemoryDecide { .. } => false, .ListProviders => false, .SetProvider { .. } => false,
         }
         assert got
     }
@@ -199,7 +199,7 @@ test "worker task runs the core loop from the inbox and reports through the ui c
         writ.core.EchoModel,
         writ.core.PiCompactionStrategy,
         writ.core.PiSummarizer,
-        writ.core.DefaultLoop, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.NoToolPruner,
+        writ.core.DefaultLoop, writ.core.NoTurnContext, writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.NoToolPruner,
     } {
         let jobs = std.sync.Channel.new<Job>(4)
         let inbox = std.sync.Channel.new<UiMsg>(4)
@@ -262,7 +262,7 @@ test "worker task runs the core loop from the inbox and reports through the ui c
             .Usage { .. } => false,
             .ModelUsage { .. } => false,
             .JobsLoaded { .. } => false,
-            .SessionsLoaded { .. } => false, .SessionTextSearchDone { .. } => false,
+            .SessionsLoaded { .. } => false, .SessionTextSearchDone { .. } => false, .MemoryReportsLoaded { .. } => false,
             .ModelsLoaded { .. } => false,
             .ProvidersLoaded { .. } => false,
             .JobFinished { .. } => false,
@@ -320,9 +320,9 @@ test "slash commands handle help, model, unknown, clear and quit" {
     let queued = std.sync.Channel.into_vec<Job>(move jobs)
     // /model, the prompt Wake, and the mid-turn steer (no extra job), then /clear.
     assert queued.len() == 3u64
-    let models = match queued[0] { .ListModels => true, .Wake { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
-    let path_wake = match queued[1] { .Wake { .. } => true, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
-    let has_reset = match queued[2] { .Reset => true, .Wake { .. } => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let models = match queued[0] { .ListModels => true, .Wake { .. } => false, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .MemoryMaintain { .. } => false, .ListMemoryReports => false, .MemoryDecide { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let path_wake = match queued[1] { .Wake { .. } => true, .Reset => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .MemoryMaintain { .. } => false, .ListMemoryReports => false, .MemoryDecide { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
+    let has_reset = match queued[2] { .Reset => true, .Wake { .. } => false, .SetModel { .. } => false, .ListSessions => false, .SearchSessionsText { .. } => false, .Resume { .. } => false, .NewSession => false, .Compact => false, .ListJobs => false, .KillJob { .. } => false, .ListModels => false, .ListEfforts => false, .SetEffort { .. } => false, .CycleEffort => false, .SetApprovalMode { .. } => false, .Rewind { .. } => false, .MemoryMaintain { .. } => false, .ListMemoryReports => false, .MemoryDecide { .. } => false, .ListProviders => false, .SetProvider { .. } => false }
     assert models && path_wake && has_reset
 }
 
@@ -402,7 +402,7 @@ test "/model with arguments queues a switch and ModelChanged updates the header"
         .ListEfforts => false,
         .SetEffort { .. } => false,
         .CycleEffort => false,
-        .SetApprovalMode { .. } => false, .Rewind { .. } => false, .ListProviders => false, .SetProvider { .. } => false,
+        .SetApprovalMode { .. } => false, .Rewind { .. } => false, .MemoryMaintain { .. } => false, .ListMemoryReports => false, .MemoryDecide { .. } => false, .ListProviders => false, .SetProvider { .. } => false,
     }
     assert spec_ok
     assert on_ui(mut state, UiMsg.ModelChanged { model: "deepseek-v4.1-flash · high", message: "model set to deepseek-v4.1-flash · high" }) is .Redraw
@@ -2551,4 +2551,36 @@ test "promote_job_notice moves an idle next-step job notice to a wakeup next-tur
         assert st.next_turn[0u64].message.content == "background job bash-9 finished"
         assert !promote_job_notice(0u64, 0u64)
     }
+}
+
+test "memory slash commands use background memory queue and report panel decisions" {
+    let main_jobs = std.sync.Channel.new<Job>(4)
+    let main_sink = main_jobs.sink()
+    let memory_jobs = std.sync.Channel.new<Job>(4)
+    let memory_sink = memory_jobs.sink()
+    let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    state.input.set_text("/memory review")
+    assert on_event(mut state, key(terminal.KEY_ENTER), b"", main_sink) is .Redraw
+    assert state.panel is .Memory
+    assert state.pending_memory_action == "list"
+    flush_pending_memory_action(mut state, memory_sink)
+
+    let proposal = writ.core.MemoryItem { id: "q1", kind: "preference", content: "conflicting rule", status: "quarantined" }
+    assert on_ui(mut state, UiMsg.MemoryReportsLoaded { reports: [writ.core.MemoryReport {
+        id: "r1", kind: "conflict", question: "Which scope applies?", summary: "conflicting rule", proposal, status: "pending",
+    }] }) is .Redraw
+    assert state.panel_items.len() == 1u64
+    assert state.memory_pending_reports == 1u64
+    assert on_event(mut state, key('x'), b"", main_sink) is .Redraw
+    flush_pending_memory_action(mut state, memory_sink)
+
+    std.sync.Sink.release(move main_sink)
+    std.sync.Sink.release(move memory_sink)
+    let main_q = std.sync.Channel.into_vec<Job>(move main_jobs)
+    let mem_q = std.sync.Channel.into_vec<Job>(move memory_jobs)
+    assert main_q.len() == 0u64
+    assert mem_q.len() == 2u64
+    let q0_list = match mem_q[0] { .ListMemoryReports => true, _ => false }
+    let q1_reject = match mem_q[1] { .MemoryDecide { id, decision } => id == "r1" && decision == "reject", _ => false }
+    assert q0_list && q1_reject
 }

@@ -8,6 +8,7 @@
     "writ.tools",
     "writ.background",
     "writ.codemode",
+    "writ.memory",
     "writ.tui"
   ],
   "model": "auto",

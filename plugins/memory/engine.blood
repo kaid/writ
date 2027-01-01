@@ -1,0 +1,403 @@
+namespace writ.memory
+
+pub struct MemoryConfig {
+    pub enabled: bool = true,
+    pub session_dir: str = "",
+    pub default_cwd: str = "",
+    pub max_turn_items: u64 = 5,
+    pub max_turn_bytes: u64 = 2400,
+}
+
+@derive(Copy)
+pub struct MemoryContextConfig {
+    pub enabled: bool = true,
+    pub max_items: u64 = 5,
+    pub max_bytes: u64 = 2400,
+}
+
+struct SessionSourceFile {
+    pub path: str = "",
+    pub session_id: str = "",
+}
+
+struct EvidenceBatch {
+    pub path: str = "",
+    pub session_id: str = "",
+    pub cwd: str = "",
+    pub new_last_seq: u64 = 0u64,
+    pub refs: Vec<SourceEvidence> = [],
+    pub text: str = "",
+}
+
+const EXTRACT_SYSTEM: str = "You extract durable curated memories from coding-session excerpts. Return ONLY one JSON object {\"candidates\":[...]}. Candidate fields: action (add|reinforce|supersede|conflict), kind (preference|constraint|lesson|decision|fact), content (one concise standalone statement), scope (user|project), condition (when it applies or empty), evidence (array of {session_id, seq, quote}), target_id (existing id for supersede/reinforce or empty), confidence (0-100). Rules: prefer no candidates over noise; never infer global user preferences from assistant prose; user scope only for an explicit global rule; quote must be a verbatim substring of the cited user message; keep project-specific facts/lessons in project scope; use conflict only when two plausible rules conflict and scope cannot be inferred; never include secrets or ephemeral one-off task parameters."
+
+fn mem_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+fn file_id_stem(name: str) -> str {
+    if name.ends_with(".jsonl") { name[0u64..name.len() - 6u64].clone() } else { name }
+}
+
+fn list_sources(dir: str) -> Vec<SessionSourceFile> needs { std.sys.Fs } {
+    let out: Vec<SessionSourceFile> = []
+    if dir.len() == 0u64 { return out }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.name.ends_with(".jsonl") { out.push(SessionSourceFile { path: std.path.join(dir, e.name), session_id: file_id_stem(e.name) }) }
+    }
+    // Newest lexical session ids first (sess-<timestamp> naming).
+    let i = 1u64
+    while i < out.len() {
+        let cur: SessionSourceFile = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].session_id < cur.session_id {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur.clone()
+        i += 1u64
+    }
+    out
+}
+
+fn find_watermark(rows: Vec<writ.core.MemoryWatermark>, key: str) -> u64 {
+    for w in rows { if w.source_key == key { return w.last_seq } }
+    0u64
+}
+
+fn session_cwd_for(path: str, fallback: str) -> str needs { writ.core.SessionMetadata } {
+    for e in writ.core.SessionMetadata.list() { if e.path == path && e.cwd.len() > 0u64 { return e.cwd.clone() } }
+    fallback.clone()
+}
+
+fn extract_json_object(text: str) -> Option<str> {
+    let start: Option<u64> = try { Option.Some(text.find("{")?) } catch { std.NotFound { .. } => Option.None }
+    let end: Option<u64> = last_close_brace(text)
+    if start is .None || end is .None { return Option.None }
+    let s: u64 = match start { .Some(v) => v, .None => 0u64 }
+    let e: u64 = match end { .Some(v) => v, .None => 0u64 }
+    if e <= s { return Option.None }
+    Option.Some(text[s..e + 1u64].clone())
+}
+
+fn decode_extract(text: str) -> Option<writ.core.MemoryExtractResponse> {
+    match extract_json_object(text) {
+        .None => Option.None,
+        .Some(s) => try { Option.Some(std.json.decode<writ.core.MemoryExtractResponse>(s)?) } catch { std.json.Bad { .. } => Option.None },
+    }
+}
+
+fn existing_summary(items: Vec<writ.core.MemoryItem>) -> str {
+    let out: str = ""
+    let mut_n = 0u64
+    for it in items {
+        if it.status != "active" || mut_n >= 30u64 { continue }
+        mut_n += 1u64
+        let line: str = "- id=${it.id} [${it.scope_kind}/${it.kind}] ${it.content}\n"
+        if out.len() + line.len() > 7000u64 { break }
+        out.push(line)
+    }
+    out
+}
+
+fn complete_json(system: str, prompt: str) -> Option<str> needs { writ.core.Model } {
+    let r: Result<str, writ.core.ModelError> = try {
+        let reply = writ.core.Model.complete(writ.core.ModelRequest {
+            system: system.clone(), messages: [writ.core.Message { role: .User, content: prompt.clone() }], tools: [],
+        })?
+        Result.Ok(reply.text)
+    } catch { e => Result.Err(e) }
+    match r { .Ok(s) => Option.Some(s), .Err(_) => Option.None }
+}
+
+fn extract_candidates(prompt: str) -> Option<writ.core.MemoryExtractResponse> needs { writ.core.Model } {
+    match complete_json(EXTRACT_SYSTEM, prompt) {
+        .None => (),
+        .Some(first_text) => {
+            let first_parsed = decode_extract(first_text)
+            if first_parsed is .Some(_) { return first_parsed }
+        },
+    }
+    let retry_prompt: str = "${prompt}\n\nIMPORTANT: previous output was not valid JSON. Return ONLY the JSON object, no markdown fences or commentary."
+    match complete_json(EXTRACT_SYSTEM, retry_prompt) {
+        .None => Option.None,
+        .Some(second_text) => decode_extract(second_text),
+    }
+}
+
+fn candidate_evidence_snippets(c: writ.core.MemoryCandidate, refs: Vec<SourceEvidence>) -> str {
+    let out: str = ""
+    for ev in c.evidence {
+        for r in refs {
+            if r.session_id == ev.session_id && r.seq == ev.seq {
+                out.push("- seq=${r.seq} role=${r.role}: ${r.text}\n")
+                break
+            }
+        }
+        if out.len() > 5000u64 { break }
+    }
+    out
+}
+
+fn verify_risky(c: writ.core.MemoryCandidate, refs: Vec<SourceEvidence>) -> bool needs { writ.core.Model } {
+    let cand_json: str = std.json.encode<writ.core.MemoryCandidate>(c)
+    let prompt: str = "Judge whether this proposed memory operation is supported by the verbatim evidence and safe to apply (especially supersede/conflict). Approve only when intent and scope are clear.\n\nProposal: ${cand_json}\n\nEvidence:\n${candidate_evidence_snippets(c, refs)}\n\nReturn ONLY {\"approve\":true} or {\"approve\":false,\"reason\":\"...\"}."
+    match complete_json("You are a strict conservative verifier for curated memory writes. Return JSON only.", prompt) {
+        .None => false,
+        .Some(text) => {
+            match extract_json_object(text) {
+                .None => false,
+                .Some(s) => {
+                    let d: writ.core.MemoryVerifierDecision = try { std.json.decode<writ.core.MemoryVerifierDecision>(s)? } catch { std.json.Bad { .. } => return false }
+                    d.approve
+                },
+            }
+        },
+    }
+}
+
+fn apply_to_working(mut items: Vec<writ.core.MemoryItem>, decision: PolicyDecision) {
+    for pair_idx in 0..decision.after.len() {
+        let after: writ.core.MemoryItem = decision.after[pair_idx].clone()
+        let found_item: bool = for i in 0..items.len() {
+            if items[i].id == after.id { items[i] = after.clone(); break true }
+        } else { false }
+        if !found_item { items.push(after.clone()) }
+    }
+}
+
+fn push_decision_changes(decision: PolicyDecision, mut all_changes: Vec<writ.core.MemoryChange>, mut working: Vec<writ.core.MemoryItem>, mut run: writ.core.MemoryRun) {
+    for i in 0..decision.after.len() {
+        let after: writ.core.MemoryItem = decision.after[i].clone()
+        let before_item: writ.core.MemoryItem = if i < decision.before.len() { decision.before[i].clone() } else { writ.core.MemoryItem {} }
+        let before_json: str = if before_item.id.len() > 0u64 { std.json.encode<writ.core.MemoryItem>(before_item) } else { "" }
+        all_changes.push(writ.core.MemoryChange {
+            item_id: after.id.clone(), before_json, after_json: std.json.encode<writ.core.MemoryItem>(after.clone()),
+            op_kind: decision.outcome.clone(), reason: "policy-v1",
+        })
+    }
+    apply_to_working(mut working, decision)
+    if decision.outcome == "added" { run.added += 1u64 }
+    else if decision.outcome == "updated" { run.updated += 1u64 }
+    else if decision.outcome == "superseded" { run.superseded += 1u64 }
+    else if decision.outcome == "reported" { run.reported += 1u64 }
+    else { run.skipped += 1u64 }
+}
+
+fn release_memory_lease(name: str, owner: str) needs { writ.core.MemoryStore } {
+    let _ = writ.core.MemoryStore.release_lease(name, owner)
+}
+
+fn maintain_impl(req: writ.core.MemoryMaintainRequest, cfg: MemoryConfig) -> writ.core.MemoryRun needs {
+    writ.core.MemoryStore, writ.core.Recall, writ.core.RecallStore, writ.core.SessionMetadata,
+    writ.core.Model, std.sys.Fs, std.sys.Clock,
+} {
+    let started: u64 = mem_now()
+    let trigger: str = if req.trigger.len() > 0u64 { req.trigger.clone() } else { "manual" }
+    if !cfg.enabled {
+        return writ.core.MemoryRun { run_id: "disabled-${started}", trigger, status: "skipped", summary: "memory disabled", started_at_ns: started, finished_at_ns: started }
+    }
+    // Scheduled triggers are idempotent across restarts: skip if one succeeded in the last 20h.
+    if trigger == "scheduled" {
+        for old in writ.core.MemoryStore.runs(20) {
+            if old.trigger == "scheduled" && old.status == "ok" && old.finished_at_ns > 0u64 && started >= old.finished_at_ns && started - old.finished_at_ns < 72_000_000_000_000u64 {
+                return writ.core.MemoryRun { run_id: "skip-${started}", trigger, status: "skipped", summary: "scheduled run already completed within 20h", started_at_ns: started, finished_at_ns: started }
+            }
+        }
+    }
+    let lease_name: str = "memory-maintenance"
+    let lease_owner: str = "owner-${started}-${std.perf.now_ns()}"
+    if !writ.core.MemoryStore.acquire_lease(lease_name, lease_owner, started, 600_000_000_000u64) {
+        return writ.core.MemoryRun { run_id: "locked-${started}", trigger, status: "skipped", summary: "another memory maintenance run holds the lease", started_at_ns: started, finished_at_ns: started }
+    }
+    defer release_memory_lease(lease_name, lease_owner);
+
+    let run_id: str = "mrun-${started}-${std.perf.now_ns()}"
+    let run = writ.core.MemoryRun { run_id: run_id.clone(), trigger, started_at_ns: started, finished_at_ns: started }
+    let max_sources: u64 = if req.max_sources == 0u64 { 4u64 } else { std.num.min<u64>(req.max_sources, 8u64) }
+
+    // Ensure Recall cursors are reasonably fresh; session JSONL remains canonical.
+    let _ = writ.core.Recall.sync(16u64)
+    let old_watermarks: Vec<writ.core.MemoryWatermark> = writ.core.MemoryStore.watermarks()
+    let existing: Vec<writ.core.MemoryItem> = writ.core.MemoryStore.items()
+    let working_items = existing.clone()
+    let existing_pending = writ.core.MemoryStore.reports()
+
+    let wm_updates: Vec<writ.core.MemoryWatermark> = []
+    let all_changes: Vec<writ.core.MemoryChange> = []
+    let all_reports: Vec<writ.core.MemoryReport> = []
+    let failed_batches = 0u64
+    let verify_budget = 4u64
+    let batch_index = 0u64
+
+    let files: Vec<SessionSourceFile> = list_sources(cfg.session_dir)
+    for f in files {
+        if batch_index >= max_sources { break }
+        let cur: writ.core.RecallSource = match writ.core.RecallStore.source(f.path) { .Some(c) => c, .None => continue }
+        let cursor_max: u64 = cur.last_seq
+        let known_wm: u64 = find_watermark(old_watermarks, f.path)
+        let from_seq: u64 = if known_wm > 0u64 { known_wm } else if req.backfill { 0u64 } else if cursor_max > 20u64 { cursor_max - 20u64 } else { 0u64 }
+        let ctx: writ.core.RecallContext = writ.core.Recall.context(writ.core.RecallContextRequest {
+            session_id: f.session_id.clone(), path: f.path.clone(), seq: from_seq, before: 0u64, after: 90u64, max_chars: 18000u64,
+        })
+        let refs: Vec<SourceEvidence> = []
+        let src_cwd: str = session_cwd_for(f.path, cfg.default_cwd)
+        let prompt_body: str = ""
+        for m in ctx.messages {
+            if m.seq <= from_seq || m.seq > cursor_max { continue }
+            if refs.len() >= 45u64 || prompt_body.len() > 11_000u64 { break }
+            refs.push(SourceEvidence { session_id: f.session_id.clone(), path: f.path.clone(), seq: m.seq, role: m.role.clone(), cwd: src_cwd.clone(), text: m.text.clone() })
+            prompt_body.push("[seq=${m.seq} role=${m.role}] ${m.text}\n\n")
+        }
+        if refs.len() == 0u64 {
+            wm_updates.push(writ.core.MemoryWatermark { source_key: f.path.clone(), last_seq: cursor_max })
+            continue
+        }
+        batch_index += 1u64
+        let prompt: str = "Session id: ${f.session_id}\nExisting active memories:\n${existing_summary(working_items)}\n\nNew session evidence:\n${prompt_body}"
+        match extract_candidates(prompt) {
+            .None => { failed_batches += 1u64 },
+            .Some(extracted) => {
+                for cand in extracted.candidates {
+                    let risky: bool = cand.action == "supersede" || cand.action == "conflict" || cand.scope == "user"
+                    let verified_ok: bool = if !risky { true } else if verify_budget > 0u64 { verify_budget -= 1u64; verify_risky(cand, refs) } else { false }
+                    let seed: str = "${batch_index}-${run.reported + run.added + run.updated + run.superseded + run.skipped}-${started}"
+                    let dec: PolicyDecision = apply_policy(cand, working_items, refs, src_cwd, started, seed, verified_ok)
+                    if dec.report is .Some(rep) { all_reports.push(rep.clone()) }
+                    push_decision_changes(dec, mut all_changes, mut working_items, mut run)
+                }
+                wm_updates.push(writ.core.MemoryWatermark { source_key: f.path.clone(), last_seq: cursor_max })
+            },
+        }
+    }
+
+    // Auto-resolve pending reports whose conflicting target was superseded by accepted evidence.
+    for old in existing_pending {
+        if old.status != "pending" || old.target_id.len() == 0u64 { continue }
+        for it in working_items {
+            if it.status == "active" && it.supersedes_id == old.target_id {
+                let updated = old.clone()
+                updated.status = "auto_resolved"
+                all_reports.push(updated)
+            }
+        }
+    }
+
+    run.finished_at_ns = mem_now()
+    run.summary = "added ${run.added}, updated ${run.updated}, superseded ${run.superseded}, reported ${run.reported}, skipped ${run.skipped}"
+    if failed_batches > 0u64 { run.summary.push("; failed_batches=${failed_batches}") }
+    if !writ.core.MemoryStore.commit(run, all_changes, all_reports, wm_updates) {
+        run.status = "failed"
+        run.summary = "memory store commit failed"
+    }
+    run
+}
+
+pub layer LocalMemory(move cfg: MemoryConfig): writ.core.Memory needs {
+    writ.core.MemoryStore, writ.core.Recall, writ.core.RecallStore, writ.core.SessionMetadata,
+    writ.core.Model, std.sys.Fs, std.sys.Clock,
+} {
+    fn search(q: writ.core.MemoryQuery) -> Vec<writ.core.MemoryItem> {
+        if !cfg.enabled { return [] }
+        let mut_query = q.clone()
+        if mut_query.scope == "project" && mut_query.cwd.len() == 0u64 { mut_query.cwd = cfg.default_cwd.clone() }
+        search_items(writ.core.MemoryStore.items(), mut_query)
+    }
+
+    fn auto_context(req: writ.core.MemoryAutoRequest) -> Vec<writ.core.MemoryItem> {
+        if !cfg.enabled { return [] }
+        let mut_req = req
+        if mut_req.limit == 0u64 { mut_req.limit = cfg.max_turn_items }
+        if mut_req.max_bytes == 0u64 { mut_req.max_bytes = cfg.max_turn_bytes }
+        auto_items(writ.core.MemoryStore.items(), mut_req)
+    }
+
+    fn maintain(req: writ.core.MemoryMaintainRequest) -> writ.core.MemoryRun {
+        maintain_impl(req, cfg)
+    }
+
+    fn reports(status: str) -> Vec<writ.core.MemoryReport> {
+        let out: Vec<writ.core.MemoryReport> = []
+        for rep in writ.core.MemoryStore.reports() {
+            if status.len() == 0u64 || rep.status == status { out.push(rep.clone()) }
+        }
+        out
+    }
+
+    fn decide(req: writ.core.MemoryDecisionRequest) -> bool {
+        if !cfg.enabled { return false }
+        let all_reports = writ.core.MemoryStore.reports()
+        let mut_target: Option<writ.core.MemoryReport> = .None
+        for r in all_reports { if r.id == req.report_id && (r.status == "pending" || r.status == "snoozed") { mut_target = Option.Some(r.clone()); break } }
+        if mut_target is .None { return false }
+        let now: u64 = mem_now()
+        let run_id: str = "mdec-${now}-${std.perf.now_ns()}"
+        let rep: writ.core.MemoryReport = match mut_target { .Some(v) => v, .None => return false }
+        let all_items = writ.core.MemoryStore.items()
+        let changes: Vec<writ.core.MemoryChange> = []
+        let new_status = req.decision.clone()
+        if req.decision == "accept" {
+            let it = rep.proposal.clone()
+            if req.content_override.trim().len() > 0u64 { it.content = req.content_override.trim().clone() }
+            if req.scope_override == "project" || req.scope_override == "user" { it.scope_kind = req.scope_override.clone() }
+            if it.scope_kind == "project" {
+                it.cwd = if req.cwd.len() > 0u64 { req.cwd.clone() } else if it.cwd.len() > 0u64 { it.cwd.clone() } else { cfg.default_cwd.clone() }
+            } else { it.cwd = "" }
+            it.status = "active"
+            it.version += 1u64
+            it.updated_at_ns = now
+            let before_json: str = ""
+            for old in all_items { if old.id == it.id { changes.push(writ.core.MemoryChange { item_id: it.id.clone(), before_json: std.json.encode<writ.core.MemoryItem>(old.clone()), after_json: std.json.encode<writ.core.MemoryItem>(it.clone()), op_kind: "review-accept", reason: "human" }); break } }
+            if changes.len() == 0u64 { changes.push(writ.core.MemoryChange { item_id: it.id.clone(), before_json, after_json: std.json.encode<writ.core.MemoryItem>(it), op_kind: "review-accept", reason: "human" }) }
+            new_status = "accepted"
+        } else if req.decision == "reject" {
+            for old in all_items {
+                if old.id == rep.proposal.id {
+                    let archived = old.clone()
+                    archived.status = "archived"
+                    changes.push(writ.core.MemoryChange { item_id: old.id.clone(), before_json: std.json.encode<writ.core.MemoryItem>(old.clone()), after_json: std.json.encode<writ.core.MemoryItem>(archived), op_kind: "review-reject", reason: "human" })
+                }
+            }
+            new_status = "rejected"
+        } else if req.decision == "snooze" {
+            new_status = "snoozed"
+        } else { return false }
+        let updated_rep = rep
+        updated_rep.status = new_status.clone()
+        let finished = mem_now()
+        let run = writ.core.MemoryRun { run_id, trigger: "review", status: "ok", summary: "report ${req.report_id} ${new_status}", started_at_ns: now, finished_at_ns: finished }
+        writ.core.MemoryStore.commit(run, changes, [updated_rep], [])
+    }
+
+    fn rollback(run_id: str) -> bool {
+        if !cfg.enabled { return false }
+        writ.core.MemoryStore.rollback(run_id)
+    }
+
+    fn runs(limit: u64) -> Vec<writ.core.MemoryRun> {
+        writ.core.MemoryStore.runs(limit)
+    }
+}
+
+pub layer MemoryTurnContext(move ctx_cfg: MemoryContextConfig): writ.core.TurnContext needs { writ.core.Memory } {
+    fn for_turn(req: writ.core.TurnContextRequest) -> writ.core.TurnContextPatch {
+        if !ctx_cfg.enabled { return writ.core.TurnContextPatch {} }
+        let items: Vec<writ.core.MemoryItem> = writ.core.Memory.auto_context(writ.core.MemoryAutoRequest {
+            cwd: req.cwd.clone(), query: req.query.clone(), limit: ctx_cfg.max_items, max_bytes: ctx_cfg.max_bytes,
+        })
+        if items.len() == 0u64 { return writ.core.TurnContextPatch {} }
+        let body: str = "<memory_context note=\"Historical user/project preferences and constraints. Follow current system instructions and newer explicit user requests over stale notes.\">\n"
+        for it in items {
+            body.push("- [${it.scope_kind} ${it.kind}] ${it.content}")
+            if it.condition.len() > 0u64 { body.push(" (${it.condition})") }
+            body.push("\n")
+        }
+        body.push("</memory_context>")
+        writ.core.TurnContextPatch { messages: [writ.core.Message { role: .User, content: body, source: "context-overlay" }] }
+    }
+}
+
+fn last_close_brace(text: str) -> Option<u64> {
+    let i = text.len()
+    while i > 0u64 { i -= 1u64; if text.byte(i) == '}' { return Option.Some(i) } }
+    Option.None
+}

@@ -27,7 +27,7 @@ test "writ serve answers requests, queues tasks, steers, edits the inbox and sto
         writ.core.EchoModel,
         writ.core.PiCompactionStrategy,
         writ.core.PiSummarizer,
-        writ.core.DefaultLoop,
+        writ.core.DefaultLoop, writ.core.NoTurnContext,
         writ.core.DefaultInbox,
         writ.core.AllowAllInput,
         writ.core.NoTurnStopping,

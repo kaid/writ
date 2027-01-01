@@ -1,0 +1,23 @@
+namespace writ.core
+
+/// Request-only context patch for one user turn. The loop inserts these messages into a copy
+/// of ModelRequest.messages before the turn's user input; they are never appended to SessionStore.
+pub struct TurnContextPatch {
+    pub messages: Vec<Message> = [],
+}
+
+pub struct TurnContextRequest {
+    pub cwd: str = "",
+    pub query: str = "",
+}
+
+pub service TurnContext {
+    fn for_turn(req: TurnContextRequest) -> TurnContextPatch
+}
+
+pub layer NoTurnContext: TurnContext {
+    fn for_turn(req: TurnContextRequest) -> TurnContextPatch {
+        let _ = req
+        TurnContextPatch {}
+    }
+}

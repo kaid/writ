@@ -1,0 +1,35 @@
+namespace writ.store
+
+test "sqlite memory store commits, journals, rolls back and serializes leases" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-memory-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "mem.db")
+        provide { SqliteMemoryStore(db_path) } {
+            let item1 = writ.core.MemoryItem { id: "m1", kind: "preference", content: "one", cwd: "/w", updated_at_ns: 10u64 }
+            let run1 = writ.core.MemoryRun { run_id: "r1", status: "ok", started_at_ns: 10u64, finished_at_ns: 11u64 }
+            assert writ.core.MemoryStore.commit(run1, [writ.core.MemoryChange { item_id: "m1", after_json: std.json.encode<writ.core.MemoryItem>(item1), op_kind: "add" }], [], [writ.core.MemoryWatermark { source_key: "p", last_seq: 3u64 }])
+            assert writ.core.MemoryStore.items().len() == 1u64
+            assert writ.core.MemoryStore.watermarks()[0].last_seq == 3u64
+
+            let item2 = item1.clone()
+            item2.content = "two"
+            let run2 = writ.core.MemoryRun { run_id: "r2", status: "ok", started_at_ns: 20u64, finished_at_ns: 21u64 }
+            assert writ.core.MemoryStore.commit(run2, [writ.core.MemoryChange { item_id: "m1", before_json: std.json.encode<writ.core.MemoryItem>(item1), after_json: std.json.encode<writ.core.MemoryItem>(item2), op_kind: "update" }], [], [])
+            assert writ.core.MemoryStore.items()[0].content == "two"
+            assert writ.core.MemoryStore.rollback("r2")
+            assert writ.core.MemoryStore.items()[0].content == "one"
+            assert writ.core.MemoryStore.rollback("r1")
+            assert writ.core.MemoryStore.items().len() == 0u64
+
+            assert writ.core.MemoryStore.acquire_lease("daily", "a", 100u64, 50u64)
+            assert !writ.core.MemoryStore.acquire_lease("daily", "b", 120u64, 50u64)
+            assert writ.core.MemoryStore.acquire_lease("daily", "b", 160u64, 50u64)
+            assert !writ.core.MemoryStore.release_lease("daily", "a")
+            assert writ.core.MemoryStore.release_lease("daily", "b")
+            assert writ.core.MemoryStore.get_meta("missing") == ""
+            assert writ.core.MemoryStore.set_meta("last", "ok")
+            assert writ.core.MemoryStore.get_meta("last") == "ok"
+        }
+    }
+}

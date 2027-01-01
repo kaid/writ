@@ -1,0 +1,181 @@
+namespace writ.core
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct MemoryEvidence {
+    pub session_id: str = "",
+    pub path: str = "",
+    pub seq: u64 = 0u64,
+    pub role: str = "",
+    pub quote: str = "",
+}
+
+/// status: active | superseded | archived | quarantined
+/// scope_kind: user | project (project uses cwd); kind: preference | constraint | decision | fact | lesson
+@derive(std.Json, std.Show, std.Eq)
+pub struct MemoryItem {
+    pub id: str = "",
+    pub scope_kind: str = "project",
+    pub cwd: str = "",
+    pub kind: str = "fact",
+    pub content: str = "",
+    pub condition: str = "",
+    pub status: str = "active",
+    pub evidence: Vec<MemoryEvidence> = [],
+    pub supersedes_id: str = "",
+    pub version: u64 = 1u64,
+    pub created_at_ns: u64 = 0u64,
+    pub updated_at_ns: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct MemoryQuery {
+    pub query: str = "",
+    pub scope: str = "all",
+    pub cwd: str = "",
+    pub kind: str = "",
+    pub include_inactive: bool = false,
+    pub limit: u64 = 8u64,
+}
+
+@derive(std.Json)
+pub struct MemoryAutoRequest {
+    pub cwd: str = "",
+    pub query: str = "",
+    pub limit: u64 = 6u64,
+    pub max_bytes: u64 = 2400u64,
+}
+
+@derive(std.Json)
+pub struct MemoryMaintainRequest {
+    pub trigger: str = "manual", // manual | scheduled
+    pub cwd: str = "",
+    pub backfill: bool = false,
+    pub max_sources: u64 = 4u64,
+}
+
+/// Validated delta proposed by the extractor model before deterministic policy handling.
+@derive(std.Json)
+pub struct MemoryCandidate {
+    /// add | reinforce | supersede | conflict
+    pub action: str = "add",
+    pub kind: str = "fact",
+    pub content: str = "",
+    pub scope: str = "project",
+    pub condition: str = "",
+    pub evidence: Vec<MemoryEvidence> = [],
+    pub target_id: str = "",
+    pub confidence: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct MemoryExtractResponse {
+    pub candidates: Vec<MemoryCandidate> = [],
+}
+
+@derive(std.Json)
+pub struct MemoryVerifierDecision {
+    pub approve: bool = false,
+    pub reason: str = "",
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct MemoryReport {
+    pub id: str = "",
+    pub kind: str = "conflict", // conflict | high_impact | repeated_failure | structural_proposal
+    pub question: str = "",
+    pub summary: str = "",
+    pub proposal: MemoryItem,
+    pub target_id: str = "",
+    pub status: str = "pending", // pending | accepted | rejected | snoozed | auto_resolved | expired
+    pub created_at_ns: u64 = 0u64,
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct MemoryRun {
+    pub run_id: str = "",
+    pub trigger: str = "",
+    pub status: str = "ok", // ok | skipped | failed | rolled_back
+    pub summary: str = "",
+    pub added: u64 = 0u64,
+    pub updated: u64 = 0u64,
+    pub superseded: u64 = 0u64,
+    pub reported: u64 = 0u64,
+    pub skipped: u64 = 0u64,
+    pub started_at_ns: u64 = 0u64,
+    pub finished_at_ns: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct MemoryWatermark {
+    pub source_key: str = "",
+    pub last_seq: u64 = 0u64,
+}
+
+pub struct MemoryChange {
+    pub item_id: str = "",
+    pub before_json: str = "",
+    pub after_json: str = "",
+    pub op_kind: str = "",
+    pub reason: str = "",
+}
+
+pub struct MemoryDecisionRequest {
+    pub report_id: str = "",
+    pub decision: str = "", // accept | reject | snooze
+    pub content_override: str = "",
+    pub scope_override: str = "",
+    pub cwd: str = "",
+}
+
+pub service Memory {
+    fn search(q: MemoryQuery) -> Vec<MemoryItem>
+    fn auto_context(req: MemoryAutoRequest) -> Vec<MemoryItem>
+    fn maintain(req: MemoryMaintainRequest) -> MemoryRun
+    fn reports(status: str) -> Vec<MemoryReport>
+    /// Trusted control-plane entry (human frontend/CLI), never exposed to Code Mode.
+    fn decide(req: MemoryDecisionRequest) -> bool
+    fn rollback(run_id: str) -> bool
+    fn runs(limit: u64) -> Vec<MemoryRun>
+}
+
+pub layer NoMemory: Memory {
+    fn search(q: MemoryQuery) -> Vec<MemoryItem> { let _ = q; [] }
+    fn auto_context(req: MemoryAutoRequest) -> Vec<MemoryItem> { let _ = req; [] }
+    fn maintain(req: MemoryMaintainRequest) -> MemoryRun {
+        return MemoryRun { trigger: req.trigger.clone(), status: "skipped", summary: "memory disabled" }
+    }
+    fn reports(status: str) -> Vec<MemoryReport> { let _ = status; [] }
+    fn decide(req: MemoryDecisionRequest) -> bool { let _ = req; false }
+    fn rollback(run_id: str) -> bool { let _ = run_id; false }
+    fn runs(limit: u64) -> Vec<MemoryRun> { let _ = limit; [] }
+}
+
+pub service MemoryStore {
+    fn items() -> Vec<MemoryItem>
+    fn reports() -> Vec<MemoryReport>
+    fn runs(limit: u64) -> Vec<MemoryRun>
+    fn watermarks() -> Vec<MemoryWatermark>
+    fn commit(run: MemoryRun, changes: Vec<MemoryChange>, put_reports: Vec<MemoryReport>, watermarks: Vec<MemoryWatermark>) -> bool
+    fn rollback(run_id: str) -> bool
+    fn acquire_lease(name: str, owner: str, now_ns: u64, ttl_ns: u64) -> bool
+    fn release_lease(name: str, owner: str) -> bool
+    fn get_meta(key: str) -> str
+    fn set_meta(key: str, value: str) -> bool
+}
+
+pub layer NoMemoryStore: MemoryStore {
+    fn items() -> Vec<MemoryItem> { [] }
+    fn reports() -> Vec<MemoryReport> { [] }
+    fn runs(limit: u64) -> Vec<MemoryRun> { let _ = limit; [] }
+    fn watermarks() -> Vec<MemoryWatermark> { [] }
+    fn commit(run: MemoryRun, changes: Vec<MemoryChange>, put_reports: Vec<MemoryReport>, watermarks: Vec<MemoryWatermark>) -> bool {
+        let _ = run; let _ = changes; let _ = put_reports; let _ = watermarks; false
+    }
+    fn rollback(run_id: str) -> bool { let _ = run_id; false }
+    fn acquire_lease(name: str, owner: str, now_ns: u64, ttl_ns: u64) -> bool {
+        let _ = name; let _ = owner; let _ = now_ns; let _ = ttl_ns; false
+    }
+    fn release_lease(name: str, owner: str) -> bool { let _ = name; let _ = owner; false }
+    fn get_meta(key: str) -> str { let _ = key; "" }
+    fn set_meta(key: str, value: str) -> bool { let _ = key; let _ = value; false }
+}

@@ -1,0 +1,326 @@
+namespace writ.memory
+
+pub struct SourceEvidence {
+    pub session_id: str = "",
+    pub path: str = "",
+    pub seq: u64 = 0u64,
+    pub role: str = "",
+    pub cwd: str = "",
+    pub text: str = "",
+}
+
+pub struct PolicyDecision {
+    pub before: Vec<writ.core.MemoryItem> = [],
+    pub after: Vec<writ.core.MemoryItem> = [],
+    pub report: Option<writ.core.MemoryReport> = .None,
+    /// added | updated | superseded | reported | dropped
+    pub outcome: str = "dropped",
+}
+
+pub fn norm_mem_text(s: str) -> str {
+    let lower: str = std.text.ascii_lower_str(s).trim()
+    let parts: Vec<str> = []
+    for p in lower.split(" ") {
+        if p.len() > 0u64 { parts.push(p.clone()) }
+    }
+    std.text.join(parts, " ")
+}
+
+fn clip_mem(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end: u64 = s.floor_char_boundary(max_bytes)
+    s[0u64..end].clone()
+}
+
+pub fn memory_secret(text: str) -> bool {
+    let l: str = norm_mem_text(text)
+    l.contains("sk-") && l.len() > 30u64 || l.contains("ghp_") || l.contains("akia") || l.contains("-----begin") || l.contains("api_key=") || l.contains("password=") || l.contains("secret_key=")
+}
+
+fn valid_kind(k: str) -> str {
+    if k == "preference" || k == "constraint" || k == "lesson" || k == "decision" || k == "fact" { k.clone() } else { "fact" }
+}
+
+fn has_global_cue(text: str) -> bool {
+    let l: str = norm_mem_text(text)
+    l.contains("所有项目") || l.contains("全局规则") || l.contains("全局偏好") || l.contains("以后都") || l.contains("一律") || l.contains("always") || l.contains("global") || l.contains("all projects")
+}
+
+fn choose_scope(c: writ.core.MemoryCandidate, ev: Vec<writ.core.MemoryEvidence>, fallback_cwd: str) -> (str, str) {
+    if c.scope == "user" {
+        for e in ev { if e.role == "user" && has_global_cue(e.quote) { return ("user", "") } }
+    }
+    let cwd: str = if fallback_cwd.len() > 0u64 { fallback_cwd.clone() } else {
+        
+        ""
+    }
+    ("project", cwd)
+}
+
+fn find_ref(c: writ.core.MemoryEvidence, refs: Vec<SourceEvidence>) -> Option<SourceEvidence> {
+    for r in refs {
+        if r.session_id == c.session_id && r.seq == c.seq { return Option.Some(r.clone()) }
+    }
+    Option.None
+}
+
+fn verified_evidence(cand_ev: Vec<writ.core.MemoryEvidence>, refs: Vec<SourceEvidence>) -> Vec<writ.core.MemoryEvidence> {
+    let out: Vec<writ.core.MemoryEvidence> = []
+    for e in cand_ev {
+        if out.len() >= 8u64 { break }
+        if e.seq == 0u64 { continue }
+        let found = find_ref(e, refs)
+        if found is .Some(_) {
+            let r: SourceEvidence = match found { .Some(v) => v, .None => continue }
+            let q: str = norm_mem_text(e.quote)
+            let original: str = norm_mem_text(r.text)
+            if q.len() < 2u64 || !original.contains(q) { continue }
+            let dup: bool = for old in out { if old.session_id == r.session_id && old.seq == r.seq { break true } } else { false }
+            if !dup {
+                out.push(writ.core.MemoryEvidence {
+                    session_id: r.session_id.clone(), path: r.path.clone(), seq: r.seq,
+                    role: r.role.clone(), quote: clip_mem(r.text.trim(), 240u64),
+                })
+            }
+        }
+    }
+    out
+}
+
+fn has_user_ev(ev: Vec<writ.core.MemoryEvidence>) -> bool {
+    for e in ev { if e.role == "user" { return true } }
+    false
+}
+
+fn distinct_sessions(ev: Vec<writ.core.MemoryEvidence>) -> u64 {
+    let ids: Vec<str> = []
+    for e in ev {
+        let mut_exists = false
+        for id in ids { if id == e.session_id { mut_exists = true } }
+        if !mut_exists { ids.push(e.session_id.clone()) }
+    }
+    ids.len()
+}
+
+fn same_scope(a: writ.core.MemoryItem, b: writ.core.MemoryItem) -> bool {
+    a.scope_kind == b.scope_kind && (a.scope_kind == "user" || a.cwd == b.cwd)
+}
+
+fn same_content(a: str, b: str) -> bool {
+    let x: str = norm_mem_text(a)
+    let y: str = norm_mem_text(b)
+    if x == y { return true }
+    let short: u64 = std.num.min<u64>(x.len(), y.len())
+    short >= 16u64 && (x.contains(y) || y.contains(x))
+}
+
+fn merge_evidence(a: Vec<writ.core.MemoryEvidence>, b: Vec<writ.core.MemoryEvidence>) -> Vec<writ.core.MemoryEvidence> {
+    let out = a.clone()
+    for e in b {
+        let mut_exists = false
+        for old in out { if old.session_id == e.session_id && old.seq == e.seq { mut_exists = true } }
+        if !mut_exists && out.len() < 16u64 { out.push(e.clone()) }
+    }
+    out
+}
+
+struct TargetSpec {
+    pub id: str = "",
+    pub content: str = "",
+    pub scope_kind: str = "",
+    pub cwd: str = "",
+}
+
+fn find_target(items: Vec<writ.core.MemoryItem>, spec: TargetSpec) -> i64 {
+    if spec.id.len() > 0u64 {
+        for i in 0..items.len() { if items[i].id == spec.id && items[i].status == "active" { return i.to_i64() } }
+    }
+    let probe = writ.core.MemoryItem { scope_kind: spec.scope_kind.clone(), cwd: spec.cwd.clone(), content: spec.content.clone() }
+    for i in 0..items.len() {
+        if items[i].status == "active" && same_scope(items[i], probe) && same_content(items[i].content, spec.content) { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn new_item_id(seed: str) -> str { "mem-${seed}" }
+
+pub fn apply_policy(c: writ.core.MemoryCandidate, existing: Vec<writ.core.MemoryItem>, refs: Vec<SourceEvidence>, fallback_cwd: str, now_ns: u64, id_seed: str, verified_risky: bool) -> PolicyDecision {
+    let content: str = c.content.trim().clone()
+    if content.len() < 6u64 || content.len() > 1200u64 || memory_secret(content) {
+        return PolicyDecision {}
+    }
+    let ev: Vec<writ.core.MemoryEvidence> = verified_evidence(c.evidence, refs)
+    if ev.len() == 0u64 { return PolicyDecision {} }
+    let (scope_kind, cwd) = choose_scope(c, ev, fallback_cwd)
+    let kind: str = valid_kind(c.kind)
+
+    // Explicit duplicate reinforcement merges evidence into an active item instead of adding noise.
+    let dup_idx: i64 = find_target(existing, TargetSpec { content: content.clone(), scope_kind: scope_kind.clone(), cwd: cwd.clone() })
+    if c.action == "add" || c.action == "reinforce" {
+        if dup_idx >= 0i64 {
+            let before: writ.core.MemoryItem = existing[dup_idx.to_u64()].clone()
+            let mut_after = before.clone()
+            mut_after.evidence = merge_evidence(before.evidence, ev)
+            mut_after.version += 1u64
+            mut_after.updated_at_ns = now_ns
+            return PolicyDecision { before: [before], after: [mut_after], report: .None, outcome: "updated" }
+        }
+    }
+
+    let item = writ.core.MemoryItem {
+        id: new_item_id(id_seed), scope_kind: scope_kind.clone(), cwd: cwd.clone(), kind: kind.clone(), content: clip_mem(content, 900u64),
+        condition: clip_mem(c.condition.trim(), 300u64), status: "active", evidence: ev,
+        supersedes_id: "", version: 1u64, created_at_ns: now_ns, updated_at_ns: now_ns,
+    }
+
+    if c.action == "conflict" {
+        if !verified_risky { return PolicyDecision {} }
+        let mut_q = item.clone()
+        mut_q.status = "quarantined"
+        let report = writ.core.MemoryReport {
+            id: "rep-${id_seed}", kind: "conflict",
+            question: "这条偏好/规则与已有记忆存在边界冲突，适用范围应该是什么？",
+            summary: content, proposal: mut_q.clone(), target_id: c.target_id.clone(),
+            status: "pending", created_at_ns: now_ns,
+        }
+        return PolicyDecision { before: [], after: [mut_q], report: Option.Some(report), outcome: "reported" }
+    }
+
+    if c.action == "supersede" {
+        let target_idx: i64 = find_target(existing, TargetSpec { id: c.target_id.clone(), content: content.clone(), scope_kind: scope_kind.clone(), cwd: cwd.clone() })
+        if target_idx < 0i64 { return PolicyDecision {} }
+        if !verified_risky { return PolicyDecision {} }
+        let before_old: writ.core.MemoryItem = existing[target_idx.to_u64()].clone()
+        let mut_after_old = before_old.clone()
+        mut_after_old.status = "superseded"
+        mut_after_old.updated_at_ns = now_ns
+        let mut_new = item
+        mut_new.supersedes_id = before_old.id.clone()
+        return PolicyDecision {
+            before: [before_old, writ.core.MemoryItem {}], after: [mut_after_old, mut_new],
+            report: .None, outcome: "superseded",
+        }
+    }
+
+    // Deterministic trust policy for plain ADD: model confidence never grants auto-apply by itself.
+    let user_backed: bool = has_user_ev(item.evidence)
+    if kind == "preference" || kind == "constraint" {
+        if !user_backed || c.confidence < 60u64 { return PolicyDecision {} }
+    } else {
+        if distinct_sessions(item.evidence) < 2u64 && !(user_backed && c.confidence >= 85u64) { return PolicyDecision {} }
+    }
+    PolicyDecision { before: [], after: [item], report: .None, outcome: "added" }
+}
+
+fn cjk_bigrams_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cps: Vec<u64> = []
+    let offs: Vec<u64> = []
+    let pos = 0u64
+    for ch in text.chars() {
+        let u: u32 = ch
+        let cp: u64 = u.to_u64()
+        cps.push(cp); offs.push(pos)
+        if cp < 128u64 { pos += 1u64 } else if cp < 2048u64 { pos += 2u64 } else if cp < 65536u64 { pos += 3u64 } else { pos += 4u64 }
+    }
+    offs.push(text.len())
+    for i in 0u64..cps.len() {
+        if cps[i] < 0x3400u64 { continue }
+        if i + 1u64 < cps.len() && cps[i + 1u64] >= 0x3400u64 {
+            out.push(text[offs[i]..offs[i + 2u64]].clone())
+        }
+    }
+    out
+}
+
+fn relevance(text: str, query: str) -> i64 {
+    let t: str = norm_mem_text(text)
+    let q: str = norm_mem_text(query)
+    if q.len() == 0u64 { return 1i64 }
+    let score = 0i64
+    if t.contains(q) { score += 80i64 }
+    for word in q.split(" ") {
+        if word.len() >= 2u64 && t.contains(word) { score += 15i64 }
+    }
+    for bg in cjk_bigrams_of(query) { if t.contains(bg) { score += 6i64 } }
+    score
+}
+
+pub fn search_items(items: Vec<writ.core.MemoryItem>, q: writ.core.MemoryQuery) -> Vec<writ.core.MemoryItem> {
+    let limit: u64 = if q.limit == 0u64 { 8u64 } else { std.num.min<u64>(q.limit, 50u64) }
+    let scored: Vec<(i64, writ.core.MemoryItem)> = []
+    for item in items {
+        if !q.include_inactive && item.status != "active" { continue }
+        if q.kind.len() > 0u64 && item.kind != q.kind { continue }
+        if q.scope == "user" && item.scope_kind != "user" { continue }
+        if q.scope == "project" {
+            let in_proj: bool = item.scope_kind == "project" && (q.cwd.len() == 0u64 || item.cwd == q.cwd)
+            if !in_proj && item.scope_kind != "user" { continue }
+        }
+        let rel: i64 = relevance("${item.content} ${item.condition}", q.query)
+        if q.query.trim().len() > 0u64 && rel == 0i64 { continue }
+        let scope_bonus: i64 = if item.scope_kind == "project" { 20i64 } else { 0i64 }
+        scored.push((rel + scope_bonus, item.clone()))
+    }
+    // Stable insertion sort by score descending then updated_at descending.
+    let i = 1u64
+    while i < scored.len() {
+        let cur = scored[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = scored[j - 1u64].clone()
+            if prev.0 > cur.0 { break }
+            if prev.0 == cur.0 && prev.1.updated_at_ns >= cur.1.updated_at_ns { break }
+            scored[j] = prev.clone()
+            j -= 1u64
+        }
+        scored[j] = cur.clone()
+        i += 1u64
+    }
+    let out: Vec<writ.core.MemoryItem> = []
+    for pair in scored {
+        if out.len() >= limit { break }
+        out.push(pair.1.clone())
+    }
+    out
+}
+
+pub fn auto_items(items: Vec<writ.core.MemoryItem>, req: writ.core.MemoryAutoRequest) -> Vec<writ.core.MemoryItem> {
+    let pool: Vec<writ.core.MemoryItem> = []
+    for item in items {
+        if item.status != "active" { continue }
+        if item.kind != "preference" && item.kind != "constraint" { continue }
+        let in_scope: bool = item.scope_kind == "user" || (item.scope_kind == "project" && item.cwd == req.cwd)
+        if in_scope { pool.push(item.clone()) }
+    }
+    // Prefer project-specific, user-evidence-backed and recently updated rules.
+    let sorted: Vec<writ.core.MemoryItem> = []
+    for p in pool { sorted.push(p.clone()) }
+    let i = 1u64
+    while i < sorted.len() {
+        let cur: writ.core.MemoryItem = sorted[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev: writ.core.MemoryItem = sorted[j - 1u64].clone()
+            let cur_proj: i64 = if cur.scope_kind == "project" { 1i64 } else { 0i64 }
+            let prev_proj: i64 = if prev.scope_kind == "project" { 1i64 } else { 0i64 }
+            if prev_proj > cur_proj { break }
+            if prev_proj == cur_proj && prev.updated_at_ns >= cur.updated_at_ns { break }
+            sorted[j] = prev.clone()
+            j -= 1u64
+        }
+        sorted[j] = cur.clone()
+        i += 1u64
+    }
+    let out: Vec<writ.core.MemoryItem> = []
+    let used_bytes = 0u64
+    let max_bytes: u64 = if req.max_bytes == 0u64 { 2400u64 } else { req.max_bytes }
+    let limit: u64 = if req.limit == 0u64 { 6u64 } else { req.limit }
+    for item in sorted {
+        if out.len() >= limit { break }
+        if used_bytes + item.content.len() + item.condition.len() + 32u64 > max_bytes { continue }
+        used_bytes += item.content.len() + item.condition.len() + 32u64
+        out.push(item.clone())
+    }
+    out
+}
