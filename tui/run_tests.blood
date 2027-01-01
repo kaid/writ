@@ -240,6 +240,9 @@ layer RunSwitch: writ.core.ModelSwitch {
     fn input_modalities() -> Vec<str> { ["text"] }
     fn context_window() -> u64 { 0u64 }
     fn output_reserve() -> u64 { 0u64 }
+    fn resolve_model(model: str) -> writ.core.ModelInfo {
+        writ.core.ModelInfo { provider: "test", model: model.clone(), input_modalities: ["text"] }
+    }
 }
 
 layer RunAllTools: writ.core.Tools {

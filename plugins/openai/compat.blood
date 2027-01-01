@@ -172,9 +172,8 @@ priv fn builtin_efforts(model: str) -> Vec<str> {
     canonical_efforts()
 }
 
-/// Supported effort levels for one model: exact config rule, then most-specific glob rule,
-/// then built-in family profile, then all canonical levels.
-pub fn efforts_for_model(model: str, rules: Vec<EffortRule>) -> Vec<str> {
+/// Config-rule effort list for a model (exact id or most-specific glob), or `.None` when no rule matches.
+pub fn configured_efforts_for(model: str, rules: Vec<EffortRule>) -> Option<Vec<str>> {
     let lower_model: str = std.text.lower(model.trim())
     let best: Vec<str> = []
     let best_score: u64 = 0u64
@@ -183,7 +182,7 @@ pub fn efforts_for_model(model: str, rules: Vec<EffortRule>) -> Vec<str> {
         let pattern: str = std.text.lower(rule.pattern.trim())
         if pattern.len() == 0u64 { continue }
         if pattern == lower_model {
-            return normalize_efforts(rule.efforts)
+            return .Some(normalize_efforts(rule.efforts))
         }
         if pattern.contains("*") || pattern.contains("?") {
             if glob_match(pattern, lower_model) {
@@ -196,14 +195,47 @@ pub fn efforts_for_model(model: str, rules: Vec<EffortRule>) -> Vec<str> {
             }
         }
     }
-    if matched { return best }
-    builtin_efforts(lower_model)
+    if matched { return .Some(best) }
+    .None
+}
+
+/// Supported effort levels for one model: exact config rule, then most-specific glob rule,
+/// then built-in family profile, then all canonical levels.
+pub fn efforts_for_model(model: str, rules: Vec<EffortRule>) -> Vec<str> {
+    match configured_efforts_for(model, rules) {
+        .Some(e) => return e,
+        .None => return builtin_efforts(model),
+    }
+}
+
+/// Spec-aware effort levels: explicit config rules > models.dev reference spec > built-in family
+/// profile. A models.dev model explicitly marked non-reasoning yields no selectable efforts;
+/// models.dev entries that only carry a bare flag/toggle without effort values keep the family fallback.
+pub fn efforts_for_model_with_specs(model: str, rules: Vec<EffortRule>, specs: Vec<writ.core.ModelSpec>) -> Vec<str> {
+    if configured_efforts_for(model, rules) is .Some(e) { return e }
+    match find_model_spec(specs, model) {
+        .Some(spec) => {
+            if !spec.reasoning { return [] }
+            let explicit: Vec<str> = normalize_efforts(spec.reasoning_efforts)
+            if explicit.len() > 0u64 { return explicit }
+            builtin_efforts(model)
+        },
+        .None => builtin_efforts(model),
+    }
 }
 
 /// Clamp a desired level to one the model supports. Invalid input falls back to `high`;
 /// unsupported levels snap to the nearest canonical level (ties prefer the higher level).
 pub fn clamp_effort(model: str, desired: str, rules: Vec<EffortRule>) -> str {
-    let allowed: Vec<str> = efforts_for_model(model, rules)
+    clamp_effort_allowed(desired, efforts_for_model(model, rules))
+}
+
+/// Clamp against spec-aware supported efforts (empty list -> `""`, which omits reasoning_effort on the wire).
+pub fn clamp_effort_with_specs(model: str, desired: str, rules: Vec<EffortRule>, specs: Vec<writ.core.ModelSpec>) -> str {
+    clamp_effort_allowed(desired, efforts_for_model_with_specs(model, rules, specs))
+}
+
+priv fn clamp_effort_allowed(desired: str, allowed: Vec<str>) -> str {
     if allowed.len() == 0u64 { return "" }
     let raw: str = desired.trim()
     let want: str = if effort_valid(raw) { raw.clone() } else { DEFAULT_EFFORT.clone() }
@@ -523,6 +555,8 @@ pub struct OpenAiConfig {
     /// Provider route id (`opencode`, `vercel`, ...). Assistant reasoning is replayed only from
     /// messages stamped with this same route.
     pub provider_id: str = "",
+    /// Base URL for models.dev reference metadata (empty disables reference lookups/fetches).
+    pub models_dev_url: str = "https://models.dev",
 }
 
 pub struct Engine {
@@ -532,6 +566,9 @@ pub struct Engine {
     /// Last time `context_window` probed the catalog for a model it did not know, so a model
     /// missing from the provider catalog cannot trigger a fetch on every lookup.
     pub context_probe_ns: std.sync.Shared<std.sync.Mutex<u64>>,
+    /// Reference capability specs from models.dev (loaded from cache or refreshed in background).
+    pub spec_models: std.sync.Shared<std.sync.Mutex<Vec<writ.core.ModelSpec>>>,
+    pub specs_fetched_ns: std.sync.Shared<std.sync.Mutex<u64>>,
 }
 
 pub fn engine_new(move initial: OpenAiConfig) -> Engine {
@@ -542,6 +579,8 @@ pub fn engine_new(move initial: OpenAiConfig) -> Engine {
         remote_models: std.sync.Shared.new_mutex<Vec<writ.core.ModelChoice>>([]),
         models_fetched_ns: std.sync.Shared.new_mutex<u64>(0u64),
         context_probe_ns: std.sync.Shared.new_mutex<u64>(0u64),
+        spec_models: std.sync.Shared.new_mutex<Vec<writ.core.ModelSpec>>([]),
+        specs_fetched_ns: std.sync.Shared.new_mutex<u64>(0u64),
     }
 }
 
@@ -550,6 +589,8 @@ pub fn release_engine(move engine: Engine) {
     std.sync.Shared.release_mutex(move engine.remote_models)
     std.sync.Shared.release_mutex(move engine.models_fetched_ns)
     std.sync.Shared.release_mutex(move engine.context_probe_ns)
+    std.sync.Shared.release_mutex(move engine.spec_models)
+    std.sync.Shared.release_mutex(move engine.specs_fetched_ns)
 }
 
 /// Caption of the user message that carries tool-result images (OpenAI tool messages are text
@@ -1247,7 +1288,7 @@ pub fn normalize_usage(raw: ApiUsage) -> Option<writ.core.TokenUsage> {
     })
 }
 
-pub fn complete(engine: Engine, req: writ.core.ModelRequest) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache } fails { writ.core.ModelError } {
+pub fn complete(engine: Engine, req: writ.core.ModelRequest) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } fails { writ.core.ModelError } {
         let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
         if cfg.api_key.len() == 0 {
             fail writ.core.ModelError { message: "no OpenCode credential: set OPENCODE_API_KEY, or sign in with pi/opencode-console", kind: .Auth }
@@ -1312,7 +1353,7 @@ pub fn stream(
     req: writ.core.ModelRequest,
     on_event: |writ.core.ModelStreamEvent| -> (),
     cancelled: || -> bool,
-) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache } fails { writ.core.ModelError } {
+) -> writ.core.ModelReply needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } fails { writ.core.ModelError } {
         if cancelled() {
             fail writ.core.ModelError { message: "cancelled", kind: .Cancelled }
         }
@@ -1483,22 +1524,36 @@ pub fn stream(
 /// Resolves one request's image values for the engine's active model: data URLs when the model
 /// accepts images (or its modalities are unknown), placeholders when it declares text-only input
 /// or the store cannot produce the bytes.
-pub fn resolve_for_engine(engine: Engine, model: str, messages: Vec<writ.core.Message>) -> Vec<Vec<str>> needs { writ.core.Attachments, std.sys.Fs, writ.core.ModelCatalogCache } {
+pub fn resolve_for_engine(engine: Engine, model: str, messages: Vec<writ.core.Message>) -> Vec<Vec<str>> needs { writ.core.Attachments, std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
     let allow: bool = !writ.core.modalities_refuse_images(current_input_modalities(engine))
     resolve_request_images(messages, model, allow)
 }
 
 /// Input modalities the active model declares, looked up in the in-memory catalog, then the disk
 /// cache, then the fallback choices. Empty when the provider never declares modalities (unknown).
-pub fn current_input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache } {
+pub fn current_input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
+    input_modalities_for(engine, "")
+}
+
+fn input_modalities_for(engine: Engine, model: str) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
     let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let target: str = if model.len() > 0u64 { model.clone() } else { cfg.model.clone() }
     let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
-    let found: Option<Vec<str>> = find_input_modalities(cached, cfg.model.clone())
+    let found: Option<Vec<str>> = find_input_modalities(cached, target)
     if found is .Some(value) { return value }
-    let (disk, _stamp) = read_disk_models(cfg.clone())
-    let found = find_input_modalities(disk, cfg.model.clone())
+    let (disk, _stamp) = read_disk_models(cfg)
+    let found = find_input_modalities(disk, target)
     if found is .Some(value) { return value }
-    match find_input_modalities(cfg.fallback_models, cfg.model) {
+    // Provider catalog did not declare input modalities: fall back to models.dev reference spec
+    // before generic config fallbacks (empty remains unknown, never assumed text-only).
+    let specs: Vec<writ.core.ModelSpec> = engine_specs(engine)
+    match find_model_spec(specs, target) {
+        .Some(spec) => {
+            if spec.input_modalities.len() > 0u64 { return spec.input_modalities }
+        },
+        .None => (),
+    }
+    match find_input_modalities(cfg.fallback_models, target) {
         .Some(value) => value,
         .None => [],
     }
@@ -1514,7 +1569,7 @@ priv fn find_input_modalities(choices: Vec<writ.core.ModelChoice>, model: str) -
 }
 
 /// `ModelSwitch.input_modalities` for engine-backed provider layers.
-pub fn input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache } {
+pub fn input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
     current_input_modalities(engine)
 }
 
@@ -1529,20 +1584,32 @@ priv fn find_context_window(choices: Vec<writ.core.ModelChoice>, model: str) -> 
 
 /// Resolve the active model's context window: explicit config rule, then the in-memory catalog,
 /// then the disk catalog cache, then the provider fallback (default 128k).
-pub fn context_window(engine: Engine) -> u64 needs { std.sys.Fs, writ.core.ModelCatalogCache } {
+pub fn context_window(engine: Engine) -> u64 needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
+    context_window_for(engine, "")
+}
+
+fn context_window_for(engine: Engine, model: str) -> u64 needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
     let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
-    match configured_context_window(cfg.model.clone(), cfg.context_rules.clone()) {
+    let target: str = if model.len() > 0u64 { model.clone() } else { cfg.model.clone() }
+    match configured_context_window(target, cfg.context_rules) {
         .Some(w) => return w,
         .None => (),
     }
     let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
-    match find_context_window(cached, cfg.model.clone()) {
+    match find_context_window(cached, target) {
         .Some(w) => return w,
         .None => (),
     }
-    let (disk, _stamp) = read_disk_models(cfg.clone())
-    match find_context_window(disk, cfg.model.clone()) {
+    let (disk, _stamp) = read_disk_models(cfg)
+    match find_context_window(disk, target) {
         .Some(w) => return w,
+        .None => (),
+    }
+    let specs: Vec<writ.core.ModelSpec> = engine_specs(engine)
+    match find_model_spec(specs, target) {
+        .Some(spec) => {
+            if spec.context_window > 0u64 { return spec.context_window }
+        },
         .None => (),
     }
     if cfg.context_window == 0u64 { writ.core.DEFAULT_CONTEXT_WINDOW } else { cfg.context_window }
@@ -1583,9 +1650,10 @@ pub fn select(engine: Engine, spec: str) -> bool {
             .Some(value) => value.clone(),
             .None => "",
         }
+        let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
         if explicit_effort {
             let supported: bool = std.sync.Shared.with_mutex(engine.state, { c =>
-                efforts_for_model(model_text.clone(), c.effort_rules).contains(effort_text.clone())
+                efforts_for_model_with_specs(model_text.clone(), c.effort_rules, specs.clone()).contains(effort_text.clone())
             })
             if !supported { return false }
         }
@@ -1594,7 +1662,7 @@ pub fn select(engine: Engine, spec: str) -> bool {
             if explicit_effort {
                 c.effort = effort_text.clone()
             } else {
-                c.effort = clamp_effort(c.model, c.effort, c.effort_rules)
+                c.effort = clamp_effort_with_specs(c.model, c.effort, c.effort_rules, specs.clone())
             }
         })
         true
@@ -1642,36 +1710,43 @@ priv fn fetch_and_store(engine: Engine) -> Vec<writ.core.ModelChoice> needs { ht
     fetched
 }
 
-/// Provider catalog for `/model` and input-modality lookups. A stale cache (or a legacy one
-/// with no timestamp) refreshes automatically; a failed fetch keeps the cached entries.
+/// Provider catalog for `/model` and input-modality lookups. Cache-first (memory, then SQLite/JSON
+/// catalog cache): any existing cached catalog returns immediately without blocking on network
+/// (stale-while-revalidate). Only a cold start with no cached catalog fetches synchronously.
 pub fn choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
     let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
-    let (cached, stamp) = load_catalog(engine)
-    let now: u64 = std.perf.now_ns()
-    if !catalog_stale(cached, stamp, now) {
+    let (cached, _stamp) = load_catalog(engine)
+    if cached.len() > 0u64 {
         return merge_model_choices(cfg, cached)
     }
     let fetched: Vec<writ.core.ModelChoice> = fetch_and_store(engine)
     if fetched.len() > 0u64 {
         return merge_model_choices(cfg, fetched)
     }
-    if cached.len() > 0u64 {
-        return merge_model_choices(cfg, cached)
-    }
     merge_model_choices(cfg, [])
 }
 
-/// Explicit refresh entry point; the TTL and legacy-stamp rules are the same as `choices`, so
-/// a fresh cache is returned without touching the network.
-pub fn refresh_choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
-    choices(engine)
+/// Explicit network refresh entry point (called by the TUI on a worker thread after showing
+/// the cached catalog). Fetches the provider catalog and refreshes stale reference metadata
+/// from models.dev; a failed provider fetch keeps the previously cached catalog.
+pub fn refresh_choices(engine: Engine) -> Vec<writ.core.ModelChoice> needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let fetched: Vec<writ.core.ModelChoice> = fetch_and_store(engine)
+    let out: Vec<writ.core.ModelChoice> = if fetched.len() > 0u64 {
+        merge_model_choices(cfg, fetched)
+    } else {
+        let (cached, _) = load_catalog(engine)
+        merge_model_choices(cfg, cached)
+    }
+    refresh_specs_if_stale(engine)
+    out
 }
 
 /// `context_window` with automatic cache invalidation: when explicit config rules and the
 /// cached catalog do not yield a positive window for the active model, the catalog is refreshed
 /// (at most once per TTL) before falling back to the provider default. This is what makes the
 /// next run actually honor a freshly published 1M window instead of a stale 128k fallback.
-pub fn context_window_refresh(engine: Engine) -> u64 needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache } {
+pub fn context_window_refresh(engine: Engine) -> u64 needs { http.Client, std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
     let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
     match configured_context_window(cfg.model.clone(), cfg.context_rules.clone()) {
         .Some(w) => return w,
@@ -1711,7 +1786,7 @@ pub fn context_window_refresh(engine: Engine) -> u64 needs { http.Client, std.sy
         .Some(w) => return w,
         .None => (),
     }
-    if cfg.context_window == 0u64 { writ.core.DEFAULT_CONTEXT_WINDOW } else { cfg.context_window }
+    context_window_for(engine, cfg.model)
 }
 
 pub fn current_effort(engine: Engine) -> str {
@@ -1724,9 +1799,10 @@ pub fn select_model(engine: Engine, model: str) -> bool {
             .None => return false,
         }
         let stored: str = parsed.clone()
+        let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
         std.sync.Shared.with_mutex(engine.state, { mut c =>
             c.model = stored.clone()
-            c.effort = clamp_effort(c.model, c.effort, c.effort_rules)
+            c.effort = clamp_effort_with_specs(c.model, c.effort, c.effort_rules, specs)
         })
         true
     }
@@ -1737,16 +1813,56 @@ pub fn select_effort(engine: Engine, effort: str) -> bool {
             .None => return false,
         }
         let stored: str = value.clone()
+        let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
         std.sync.Shared.with_mutex(engine.state, { mut c =>
-            let supported: bool = efforts_for_model(c.model, c.effort_rules).contains(stored.clone())
+            let supported: bool = efforts_for_model_with_specs(c.model, c.effort_rules, specs).contains(stored.clone())
             if supported { c.effort = stored.clone() }
             supported
         })
     }
 
 pub fn efforts(engine: Engine) -> Vec<str> {
+        let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
         std.sync.Shared.with_mutex(engine.state, { c =>
-            efforts_for_model(c.model, c.effort_rules)
+            efforts_for_model_with_specs(c.model, c.effort_rules, specs)
         })
     }
+
+priv fn in_memory_specs(engine: Engine) -> Vec<writ.core.ModelSpec> {
+    std.sync.Shared.with_mutex(engine.spec_models, { list => list.clone() })
+}
+
+/// DSH-style exact-model resolution (`LlmAdapter.resolveModel`): merges config overrides,
+/// provider catalog cache and models.dev reference specs for one model id without network I/O.
+pub fn resolve_model(engine: Engine, model: str) -> writ.core.ModelInfo needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let target: str = if model.trim().len() > 0u64 { model.trim().clone() } else { cfg.model.clone() }
+    let specs: Vec<writ.core.ModelSpec> = engine_specs(engine)
+    let window: u64 = context_window_for(engine, target)
+    let mods: Vec<str> = input_modalities_for(engine, target)
+    let reserve: u64 = if cfg.max_tokens == 0u64 { writ.core.DEFAULT_OUTPUT_RESERVE } else { cfg.max_tokens }
+    let efforts_list: Vec<str> = efforts_for_model_with_specs(target, cfg.effort_rules, specs)
+    let supports_reasoning: bool = match configured_efforts_for(target, cfg.effort_rules) {
+        .Some(e) => e.len() > 0u64,
+        .None => match find_model_spec(specs, target) {
+            .Some(spec) => spec.reasoning,
+            .None => efforts_list.len() > 0u64,
+        },
+    }
+    let reasoning: Option<writ.core.ModelReasoning> = if supports_reasoning {
+        let def_effort: str = if efforts_list.contains(cfg.effort) { cfg.effort.clone() } else { "" }
+        .Some(writ.core.ModelReasoning { efforts: efforts_list, default_effort: def_effort })
+    } else {
+        .None
+    }
+    writ.core.ModelInfo {
+        provider: cfg.provider_id.clone(),
+        model: target.clone(),
+        label: target,
+        context_window: window,
+        output_reserve: reserve,
+        input_modalities: mods,
+        reasoning,
+    }
+}
 

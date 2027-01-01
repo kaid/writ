@@ -4343,6 +4343,8 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
         },
         .ModelsLoaded { choices } => {
             if s.panel is .Models {
+                // First cached load resets cursor; background refresh keeps cursor/filter position.
+                let first_load: bool = s.panel_all_items.len() == 0u64
                 let items: Vec<PanelItem> = []
                 for c in choices {
                     let qualified: str = "${c.provider}/${c.model}"
@@ -4354,7 +4356,7 @@ pub fn on_ui(mut s: State, move msg: UiMsg) -> tui.Action {
                     items.push(PanelItem { label, value: qualified, search })
                 }
                 s.panel_all_items = items
-                rebuild_model_panel(mut s, false)
+                rebuild_model_panel(mut s, first_load)
                 s.panel_loading = false
                 s.busy = false
                 s.status = if s.panel_all_items.len() == 0u64 { tr(s.lang, "status.no_models") } else { tr(s.lang, "status.models") }
@@ -4827,12 +4829,16 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     },
                     .ListModels => {
+                        // `choices()` is cache-first (no network when cached); `refresh_choices()`
+                        // revalidates over HTTP in the background on this worker thread.
                         let cached = writ.core.ModelSwitch.choices()
-                        let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: cached })
+                        let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: cached.clone() })
                         let _ = waker.wake()
                         let refreshed = writ.core.ModelSwitch.refresh_choices()
-                        let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: refreshed })
-                        let _ = waker.wake()
+                        if refreshed != cached {
+                            let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: refreshed })
+                            let _ = waker.wake()
+                        }
                     },
                     .ListProviders => {
                         let providers = writ.core.ModelSwitch.providers()

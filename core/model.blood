@@ -88,6 +88,29 @@ pub struct ModelChoice {
     pub input_modalities: Vec<str> = [],
 }
 
+/// Selectable reasoning levels for one exact provider/model route. `efforts` are adapter-owned
+/// opaque ids ordered from least to most reasoning; `default_effort` (empty = provider default)
+/// is applied only when the caller omitted an effort.
+@derive(std.Show, std.Eq)
+pub struct ModelReasoning {
+    pub efforts: Vec<str> = [],
+    pub default_effort: str = "",
+}
+
+/// Exact-model capability metadata resolved by the active adapter (DSH `LlmResolvedModelInfo`):
+/// context window, output reserve, input modalities and optional reasoning levels. Unknown
+/// scalar capacities are 0; empty `input_modalities` means the provider did not declare them.
+@derive(std.Show, std.Eq)
+pub struct ModelInfo {
+    pub provider: str = "",
+    pub model: str = "",
+    pub label: str = "",
+    pub context_window: u64 = 0u64,
+    pub output_reserve: u64 = 0u64,
+    pub input_modalities: Vec<str> = [],
+    pub reasoning: Option<ModelReasoning> = .None,
+}
+
 /// True when a declared modality list says the model accepts images. An empty list means the
 /// provider did not declare modalities, which is treated as "unknown" rather than "text only".
 pub fn modalities_allow_images(modalities: Vec<str>) -> bool {
@@ -128,6 +151,9 @@ pub service ModelSwitch {
     fn context_window() -> u64
     /// Output tokens reserved for the reply (0 means unknown -> core default).
     fn output_reserve() -> u64
+    /// Resolve exact-model metadata (`model == ""` resolves the active model). Independent of
+    /// advisory `choices()` catalog membership: unlisted model ids still resolve.
+    fn resolve_model(model: str) -> ModelInfo
 }
 
 pub service Model {
@@ -224,5 +250,17 @@ pub layer EchoModel: Model, ModelSwitch {
 
     fn output_reserve() -> u64 {
         DEFAULT_OUTPUT_RESERVE
+    }
+
+    fn resolve_model(model: str) -> ModelInfo {
+        ModelInfo {
+            provider: "echo",
+            model: model.clone(),
+            label: "echo",
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            output_reserve: DEFAULT_OUTPUT_RESERVE,
+            input_modalities: ["text"],
+            reasoning: .None,
+        }
     }
 }

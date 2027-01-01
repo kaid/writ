@@ -324,7 +324,7 @@ priv fn engine_from_config(cfg: OpenCodeConfig) -> writ.openai.Engine {
     writ.openai.engine_new(move ready)
 }
 
-pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache } {
+pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
     let engine: writ.openai.Engine = engine_from_config(cfg);
     defer writ.openai.release_engine(move engine);
 
@@ -393,10 +393,14 @@ pub layer OpenCodeModel(move cfg: OpenCodeConfig): writ.core.Model, writ.core.Mo
     }
 
     fn context_window() -> u64 {
-        writ.openai.context_window_refresh(engine)
+        writ.openai.context_window(engine)
     }
 
     fn output_reserve() -> u64 {
         writ.openai.output_reserve(engine)
+    }
+
+    fn resolve_model(model: str) -> writ.core.ModelInfo {
+        writ.openai.resolve_model(engine, model)
     }
 }

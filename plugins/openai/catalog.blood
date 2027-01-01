@@ -1,0 +1,229 @@
+/// Reference model capability metadata from models.dev (`https://models.dev/api.json`).
+/// Analogous to DSH's pi-ai installed catalog consumed inside the adapter: it supplements
+/// per-model metadata (reasoning flag/effort values, fallback modalities and context window)
+/// and never replaces the provider's own model-list catalog or config overrides.
+namespace writ.openai
+
+pub const MODELS_DEV_DEFAULT_URL: str = "https://models.dev"
+/// Reference metadata refreshes slowly (24h); cached entries always answer first.
+pub const MODELS_DEV_TTL_NS: u64 = 86_400_000_000_000u64
+priv const MODELS_DEV_MAX_BODY_BYTES: u64 = 32_000_000u64
+
+@derive(std.Json)
+priv struct DevReasoningOption {
+    @std.Json(rename: "type") pub kind: str = "",
+    pub values: Vec<str> = [],
+}
+
+@derive(Copy, std.Json)
+priv struct DevLimit {
+    pub context: Option<u64> = .None,
+    pub output: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct DevModalities {
+    pub input: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct DevModel {
+    pub id: str = "",
+    pub reasoning: bool = false,
+    pub reasoning_options: Option<Vec<DevReasoningOption>> = .None,
+    pub modalities: Option<DevModalities> = .None,
+    pub limit: Option<DevLimit> = .None,
+}
+
+@derive(std.Json)
+priv struct DevProvider {
+    pub models: std.Map<str, DevModel> = std.Map.new<str, DevModel>(),
+}
+
+/// Normalizes a writ route id to the models.dev provider key (`vercel-ai-gateway` -> `vercel`).
+pub fn models_dev_provider_id(provider_id: str) -> str {
+    if provider_id == "vercel-ai-gateway" { return "vercel" }
+    provider_id.clone()
+}
+
+priv fn dev_valid_window(raw: Option<u64>) -> u64 {
+    match raw {
+        .Some(v) => {
+            if v >= 4096u64 && v <= 16_000_000u64 { v } else { 0u64 }
+        },
+        .None => 0u64,
+    }
+}
+
+/// Extracts normalized effort ids from models.dev `reasoning_options`. Only explicit
+/// `{"type": "effort", "values": [...]}` entries contribute; `toggle` and `budget_tokens`
+/// options never fabricate effort levels ("none" is normalized to "off").
+pub fn dev_reasoning_efforts(options: Option<Vec<DevReasoningOption>>) -> Vec<str> {
+    let raw: Vec<str> = []
+    match options {
+        .Some(list) => {
+            for opt in list {
+                if opt.kind == "effort" {
+                    for value in opt.values {
+                        let v: str = std.text.lower(value.trim())
+                        if v == "none" {
+                            raw.push("off")
+                        } else if effort_valid(v) {
+                            raw.push(v)
+                        }
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    normalize_efforts(raw)
+}
+
+/// Parses models.dev `api.json` for one provider route. Only entries in that provider's
+/// `models` object are used (never cross-provider canonical guesses). Malformed JSON or an
+/// unknown provider returns an empty list.
+pub fn parse_models_dev_specs(body: str, provider_id: str) -> Vec<writ.core.ModelSpec> {
+    let out: Vec<writ.core.ModelSpec> = []
+    let decoded: std.Map<str, DevProvider> = try {
+        std.json.decode<std.Map<str, DevProvider>>(body)?
+    } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let key: str = models_dev_provider_id(provider_id)
+    let entry_opt: Option<DevProvider> = decoded.lookup(key)
+    match entry_opt {
+        .None => return [],
+        .Some(entry) => {
+            for pair in std.Map.entries(entry.models) {
+                let m: DevModel = pair.1
+                let id: str = if pair.0.trim().len() > 0u64 { pair.0.trim().clone() } else { m.id.trim().clone() }
+                if id.len() == 0u64 { continue }
+                let seen = false
+                for existing in out { if existing.model == id { seen = true } }
+                if seen { continue }
+                let efforts: Vec<str> = dev_reasoning_efforts(m.reasoning_options)
+                let modalities: Vec<str> = []
+                if m.modalities is .Some(mods) {
+                    for input in mods.input { modalities.push(input.clone()) }
+                }
+                let context_window: u64 = match m.limit {
+                    .Some(lim) => dev_valid_window(lim.context),
+                    .None => 0u64,
+                }
+                let output_limit: u64 = match m.limit {
+                    .Some(lim) => match lim.output { .Some(v) => v, .None => 0u64 },
+                    .None => 0u64,
+                }
+                out.push(writ.core.ModelSpec {
+                    model: id,
+                    reasoning: m.reasoning,
+                    reasoning_efforts: efforts,
+                    input_modalities: modalities,
+                    context_window,
+                    output_limit,
+                })
+            }
+        },
+    }
+    out
+}
+
+/// Exact-id lookup of one model spec in a loaded spec list.
+pub fn find_model_spec(specs: Vec<writ.core.ModelSpec>, model: str) -> Option<writ.core.ModelSpec> {
+    let want: str = model.trim().clone()
+    for s in specs {
+        if s.model == want { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn fetch_models_dev_body(url_base: str) -> Option<str> needs { http.Client } {
+    let base: str = if url_base.ends_with("/") { url_base[0..url_base.len() - 1u64] } else { url_base }
+    let url: str = "${base}/api.json"
+    let request: http.ClientRequest = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+        connect_ms: 3_000u64,
+        headers_ms: 6_000u64,
+        total_ms: 10_000u64,
+        idle_ms: 8_000u64,
+    }).with_max_response_bytes(MODELS_DEV_MAX_BODY_BYTES)
+    let response: http.ClientResponse = try {
+        http.Client.execute(request)?
+    } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    if response.status < 200u16 || response.status >= 300u16 { return .None }
+    let text: str = try {
+        response.text()?
+    } catch {
+        http.ClientError.Request { .. } => return .None,
+        http.ClientError.Response { .. } => return .None,
+    }
+    .Some(text)
+}
+
+/// Loads cached specs into the engine's in-memory map when not yet loaded (never touches the
+/// network, so `resolve_model` and UI lookups stay fast).
+pub fn ensure_specs_cached(engine: Engine) needs { writ.core.ModelMetadataCache } {
+    let have: bool = std.sync.Shared.with_mutex(engine.spec_models, { list => list.len() > 0u64 })
+    if have { return }
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    if cfg.models_dev_url.len() == 0u64 { return }
+    let key: str = models_dev_provider_id(cfg.provider_id)
+    match writ.core.ModelMetadataCache.load_specs(key) {
+        .Some(cached) => {
+            std.sync.Shared.with_mutex(engine.spec_models, { mut list =>
+                for s in cached.models { list.push(s.clone()) }
+            })
+            std.sync.Shared.with_mutex(engine.specs_fetched_ns, { mut v => v = cached.fetched_at_ns })
+        },
+        .None => (),
+    }
+}
+
+/// Current in-memory reference specs for an engine (after loading persisted cache if present).
+pub fn engine_specs(engine: Engine) -> Vec<writ.core.ModelSpec> needs { writ.core.ModelMetadataCache } {
+    ensure_specs_cached(engine)
+    std.sync.Shared.with_mutex(engine.spec_models, { list => list.clone() })
+}
+
+/// Fetches fresh models.dev specs over HTTP, persists them via `ModelMetadataCache` and updates
+/// the engine's in-memory copy. Network or parse failure keeps the previously cached specs.
+pub fn refresh_model_specs(engine: Engine) -> Vec<writ.core.ModelSpec> needs { http.Client, writ.core.ModelMetadataCache } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    if cfg.models_dev_url.len() == 0u64 { return engine_specs_no_cache(engine) }
+    match fetch_models_dev_body(cfg.models_dev_url.clone()) {
+        .None => engine_specs_no_cache(engine),
+        .Some(body) => {
+            let parsed: Vec<writ.core.ModelSpec> = parse_models_dev_specs(body, cfg.provider_id)
+            if parsed.len() == 0u64 { return engine_specs_no_cache(engine) }
+            let now: u64 = std.perf.now_ns()
+            let key: str = models_dev_provider_id(cfg.provider_id)
+            let _ = writ.core.ModelMetadataCache.save_specs(key, now, parsed)
+            std.sync.Shared.with_mutex(engine.spec_models, { mut list =>
+                list.clear()
+                for s in parsed.clone() { list.push(s.clone()) }
+            })
+            std.sync.Shared.with_mutex(engine.specs_fetched_ns, { mut v => v = now })
+            parsed
+        },
+    }
+}
+
+priv fn engine_specs_no_cache(engine: Engine) -> Vec<writ.core.ModelSpec> {
+    std.sync.Shared.with_mutex(engine.spec_models, { list => list.clone() })
+}
+
+/// Background-refresh hook used by `refresh_choices`: serves cached specs immediately and
+/// fetches over HTTP only when nothing is cached or the snapshot is older than the TTL.
+pub fn refresh_specs_if_stale(engine: Engine) needs { http.Client, writ.core.ModelMetadataCache } {
+    ensure_specs_cached(engine)
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    if cfg.models_dev_url.len() == 0u64 { return }
+    let now: u64 = std.perf.now_ns()
+    let stamp: u64 = std.sync.Shared.with_mutex(engine.specs_fetched_ns, { v => v })
+    let count: u64 = std.sync.Shared.with_mutex(engine.spec_models, { list => list.len() })
+    if count > 0u64 && stamp > 0u64 && now >= stamp && now - stamp < MODELS_DEV_TTL_NS { return }
+    let _ = refresh_model_specs(engine)
+}

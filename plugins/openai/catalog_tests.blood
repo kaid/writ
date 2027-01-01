@@ -1,0 +1,184 @@
+namespace writ.openai
+
+priv const DEV_FIXTURE: str = r#"{
+  "vercel": {
+    "models": {
+      "openai/gpt-5": {
+        "id": "openai/gpt-5",
+        "reasoning": true,
+        "reasoning_options": [{"type":"effort","values":["minimal","low","medium","high"]}],
+        "modalities": {"input":["text","image"],"output":["text"]},
+        "limit": {"context":400000,"output":128000}
+      },
+      "openai/gpt-4o": {
+        "id": "openai/gpt-4o",
+        "reasoning": false,
+        "reasoning_options": [],
+        "modalities": {"input":["text","image"],"output":["text"]},
+        "limit": {"context":128000,"output":16384}
+      },
+      "anthropic/claude-sonnet-4.5": {
+        "id": "anthropic/claude-sonnet-4.5",
+        "reasoning": true,
+        "reasoning_options": [{"type":"toggle"},{"type":"budget_tokens","min":1024}],
+        "modalities": {"input":["text","image"],"output":["text"]},
+        "limit": {"context":1000000,"output":64000}
+      },
+      "none/model": {
+        "id": "none/model",
+        "reasoning": true,
+        "reasoning_options": [{"type":"effort","values":["none","low","medium"]}],
+        "limit": {"context":200000,"output":8192}
+      },
+      "provider/wins": {
+        "id": "provider/wins",
+        "reasoning": true,
+        "modalities": {"input":["text","image"]},
+        "limit": {"context":400000,"output":128000}
+      }
+    }
+  },
+  "other": {
+    "models": {
+      "only/other": { "id": "only/other", "reasoning": true }
+    }
+  }
+}"#
+
+test "models.dev parser keeps provider-scoped entries and explicit effort values only" {
+    let specs = parse_models_dev_specs(DEV_FIXTURE, "vercel")
+    assert specs.len() == 5u64
+    assert parse_models_dev_specs(DEV_FIXTURE, "vercel-ai-gateway").len() == 5u64
+    assert parse_models_dev_specs(DEV_FIXTURE, "unknown-provider").len() == 0u64
+    assert parse_models_dev_specs("not json", "vercel").len() == 0u64
+    assert find_model_spec(specs, "only/other") is .None
+
+    let gpt5: writ.core.ModelSpec = match find_model_spec(specs, "openai/gpt-5") {
+        .Some(s) => s,
+        .None => { assert false; return }
+    }
+    assert gpt5.reasoning
+    assert gpt5.reasoning_efforts == ["minimal", "low", "medium", "high"]
+    assert gpt5.input_modalities == ["text", "image"]
+    assert gpt5.context_window == 400_000u64
+
+    // "none" effort normalizes to canonical "off".
+    let nonem: writ.core.ModelSpec = match find_model_spec(specs, "none/model") {
+        .Some(s) => s,
+        .None => { assert false; return }
+    }
+    assert nonem.reasoning_efforts == ["off", "low", "medium"]
+
+    // Toggle / budget_tokens options never fabricate effort levels.
+    let claude: writ.core.ModelSpec = match find_model_spec(specs, "anthropic/claude-sonnet-4.5") {
+        .Some(s) => s,
+        .None => { assert false; return }
+    }
+    assert claude.reasoning
+    assert claude.reasoning_efforts.len() == 0u64
+    assert claude.context_window == 1_000_000u64
+}
+
+test "spec-aware effort merge respects config rules, non-reasoning flags and family fallback" {
+    let specs = parse_models_dev_specs(DEV_FIXTURE, "vercel")
+    // Non-reasoning model from models.dev yields no effort levels (unlike builtin fallback).
+    assert efforts_for_model_with_specs("openai/gpt-4o", [], specs).len() == 0u64
+    assert efforts_for_model("openai/gpt-4o", []).len() > 0u64
+    // Explicit models.dev values win over family guess.
+    assert efforts_for_model_with_specs("openai/gpt-5", [], specs) == ["minimal", "low", "medium", "high"]
+    // Toggle-only reasoning model keeps the claude family effort fallback.
+    assert efforts_for_model_with_specs("anthropic/claude-sonnet-4.5", [], specs) == ["off", "low", "medium", "high", "max"]
+    // Explicit config rules always win over models.dev.
+    let rules: Vec<EffortRule> = [EffortRule { pattern: "openai/gpt-4o", efforts: ["low", "high"] }]
+    assert efforts_for_model_with_specs("openai/gpt-4o", rules, specs) == ["low", "high"]
+    assert clamp_effort_with_specs("openai/gpt-4o", "high", [], specs) == ""
+}
+
+test "models.dev specs persist in SQLite and resolve exact-model metadata through ModelSwitch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-modelsdev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+
+        let provider_models = r#"{"data":[{"id":"provider/wins","type":"language","context_window":200000,"modalities":{"input":["text"]}},{"id":"openai/gpt-5","type":"language"}]}"#
+        let routes: Vec<ProviderRoute> = [
+            ProviderRoute {
+                id: "vercel",
+                name: "vercel",
+                config: OpenAiConfig {
+                    api_key: "k",
+                    base_url: "https://gw.test/v1",
+                    model: "openai/gpt-5",
+                    provider_id: "vercel",
+                    context_window: 128_000u64,
+                    models_dev_url: "https://models.dev",
+                },
+            },
+        ]
+
+        provide { writ.store.SqliteMetadataStore(db_path) } {
+            provide { writ.core.NoAttachments, http.Client.Stub(.empty()), MultiOpenAiModel(move routes.clone()) } {
+                http.ClientStubCtrl.on_get("/v1/models", 200u16, provider_models)
+                http.ClientStubCtrl.on_get("/api.json", 200u16, DEV_FIXTURE)
+                let refreshed = writ.core.ModelSwitch.refresh_choices()
+                assert refreshed.len() == 2u64
+
+                // Provider-declared context window and modalities win over models.dev.
+                let wins = writ.core.ModelSwitch.resolve_model("vercel/provider/wins")
+                assert wins.context_window == 200_000u64
+                assert wins.input_modalities == ["text"]
+
+                // Models absent from provider window/modalities get them from models.dev.
+                let gpt5 = writ.core.ModelSwitch.resolve_model("vercel/openai/gpt-5")
+                assert gpt5.model == "openai/gpt-5"
+                assert gpt5.provider == "vercel"
+                assert gpt5.context_window == 400_000u64
+                assert gpt5.input_modalities == ["text", "image"]
+                if gpt5.reasoning is .Some(r) {
+                    assert r.efforts == ["minimal", "low", "medium", "high"]
+                    assert r.default_effort == "high"
+                } else {
+                    assert false
+                }
+
+                // Non-reasoning model resolves to None reasoning and omits reasoning_effort after switch.
+                assert writ.core.ModelSwitch.select_model("vercel/openai/gpt-4o")
+                assert writ.core.ModelSwitch.efforts().len() == 0u64
+                assert !writ.core.ModelSwitch.select_effort("high")
+                assert writ.core.ModelSwitch.current_effort() == ""
+                let plain = writ.core.ModelSwitch.resolve_model("vercel/openai/gpt-4o")
+                assert plain.reasoning is .None
+                assert plain.input_modalities == ["text", "image"]
+            }
+
+            // A fresh engine process/scope loads reference specs from SQLite without hitting models.dev.
+            let routes2: Vec<ProviderRoute> = [
+                ProviderRoute {
+                    id: "vercel",
+                    name: "vercel",
+                    config: OpenAiConfig {
+                        api_key: "k",
+                        base_url: "https://gw.test/v1",
+                        model: "openai/gpt-5",
+                        provider_id: "vercel",
+                        context_window: 128_000u64,
+                    },
+                },
+            ]
+            provide { writ.core.NoAttachments, http.Client.Stub(.empty()), MultiOpenAiModel(move routes2) } {
+                // Only stub provider /models so any models.dev network call would fail (and is not needed).
+                http.ClientStubCtrl.on_get("/v1/models", 200u16, provider_models)
+                let cached = writ.core.ModelSwitch.choices()
+                assert cached.len() == 2u64
+                let info = writ.core.ModelSwitch.resolve_model("openai/gpt-5")
+                assert info.context_window == 400_000u64
+                assert info.input_modalities == ["text", "image"]
+                if info.reasoning is .Some(r) {
+                    assert r.efforts == ["minimal", "low", "medium", "high"]
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+}

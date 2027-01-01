@@ -640,7 +640,15 @@ test "opencode model list falls back to built-ins when discovery fails" {
     }
 }
 
-test "opencode caches the model catalog on disk and refreshes stale cache" {
+priv fn models_endpoint_requests() -> u64 needs { http.ClientStubCtrl } {
+    let count: u64 = 0u64
+    for r in http.ClientStubCtrl.requests() {
+        if r.url.ends_with("/models") { count += 1u64 }
+    }
+    count
+}
+
+test "opencode caches the model catalog on disk with cache-first reads and explicit refresh" {
     provide { writ.core.NoMetadataStore,  std.sys.MemFs } {
         let cfg = OpenCodeConfig {
             api_key: "test-key",
@@ -672,13 +680,14 @@ test "opencode caches the model catalog on disk and refreshes stale cache" {
             let cached = writ.core.ModelSwitch.choices()
             assert cached.len() == 2u64
             assert http.ClientStubCtrl.request_count() == 0u64
+            // With no stub route for /models, refresh_choices keeps the cached catalog.
             let refreshed = writ.core.ModelSwitch.refresh_choices()
             assert refreshed.len() == 2u64
-            assert http.ClientStubCtrl.request_count() == 0u64
+            assert models_endpoint_requests() == 1u64
         }
 
-        // Force a stale cache: both choices() and refresh_choices() auto-refresh, so the old
-        // cached model never survives into a new run.
+        // Stale cache: choices() still serves it instantly without network (stale-while-revalidate);
+        // refresh_choices() then revalidates over HTTP and replaces it in the cache.
         std.sys.Fs.write("/cache/models.json", std.bytes.of_str(r#"{"fetched_at_ns":1,"models":[{"model":"old-model","label":"Old"}]}"#))?
         let cfg3 = OpenCodeConfig {
             api_key: "test-key",
@@ -690,16 +699,21 @@ test "opencode caches the model catalog on disk and refreshes stale cache" {
         provide { writ.core.NoMetadataStore,  writ.core.NoAttachments, http.Client.Stub(.empty()), OpenCodeModel(move cfg3) } {
             let payload = r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash 1214","type":"chat"},{"id":"kimi-k3","name":"Kimi K3","type":"chat"}]}"#
             http.ClientStubCtrl.on_get("/inference/go/openai/v1/models", 200u16, payload)
-            let fresh = writ.core.ModelSwitch.choices()
-            assert fresh.len() == 2u64
-            let old_seen = false
-            for c in fresh { if c.model == "old-model" { old_seen = true } }
-            assert !old_seen
-            assert http.ClientStubCtrl.request_count() == 1u64
-            // Now the cache is fresh: an explicit refresh does not hit the network again.
+            let cached = writ.core.ModelSwitch.choices()
+            assert cached.len() >= 1u64
+            assert cached[0].model == "old-model"
+            assert http.ClientStubCtrl.request_count() == 0u64
+
             let refreshed = writ.core.ModelSwitch.refresh_choices()
             assert refreshed.len() == 2u64
-            assert http.ClientStubCtrl.request_count() == 1u64
+            let old_seen = false
+            for c in refreshed { if c.model == "old-model" { old_seen = true } }
+            assert !old_seen
+            assert models_endpoint_requests() == 1u64
+            // Subsequent choices() reads the freshly stored memory cache without more HTTP.
+            let again = writ.core.ModelSwitch.choices()
+            assert again.len() == 2u64
+            assert models_endpoint_requests() == 1u64
         }
         let updated = std.sys.Fs.read_text("/cache/models.json")?
         assert updated.contains("kimi-k3")

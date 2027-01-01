@@ -9,12 +9,12 @@ composition picks the layers with `provide { ... }` and the loop only asks for t
 
 | Seam | Default / current layer | Purpose |
 |---|---|---|
-| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel`, `writ.openai.MultiOpenAiModel` (composite over provider routes) | complete/stream and switch provider/model at runtime; `ModelChoice.input_modalities` / `ModelSwitch.input_modalities()` report declared text/image input |
+| `writ.core.Model` + `ModelSwitch` | `EchoModel` (offline), `writ.opencode.OpenCodeModel`, `writ.vercel.VercelModel`, `writ.openai.MultiOpenAiModel` (composite over provider routes) | complete/stream and switch provider/model at runtime; `ModelChoice.input_modalities` / `ModelSwitch.input_modalities()` report declared text/image input; `ModelSwitch.resolve_model(model)` returns exact-model `ModelInfo` (context/output reserve, input modalities, optional `ModelReasoning` efforts + default) merged from config overrides, provider catalog and reference specs |
 | `writ.core.Tools` | `NoTools`, `writ.tools.BuiltinTools`, `writ.tools.ImageReadTools`, `writ.mcp.McpTools`, `writ.codemode.CodeModeTools` | expose tool specs and execute tool calls |
 | `writ.core.Attachments` | `NoAttachments`, `writ.attachment.LocalAttachments` | content-addressed image store: `save_image(bytes, name) -> ImageRef`, `image_bytes(ref)` |
 | `writ.core.Prompt` | `MinimalPrompt` | build the compact oppi/pi-style system prompt |
 | `writ.core.SessionStore` | `MemorySession`, `writ.session.FileSession` | append-only event log (truth) + pure projection to model messages |
-| `writ.core.SessionMetadata` / `ModelCatalogCache` | `NoMetadataStore` (inert/JSON fallback), `writ.store.SqliteMetadataStore` | rebuildable session index/prefs and provider model catalog caches; the JSONL log remains canonical |
+| `writ.core.SessionMetadata` / `ModelCatalogCache` / `ModelMetadataCache` | `NoMetadataStore` (inert/JSON fallback), `writ.store.SqliteMetadataStore` | rebuildable session index/prefs, provider model catalog caches (`model_cache`) and reference model capability specs (`model_spec_cache`); the JSONL log remains canonical |
 | `writ.core.Jobs` | `NoJobs` (inert), `writ.background.LocalJobs` | in-memory background-job registry: identity, owner, lifecycle, output ring/cursors, kill/poll; producers (`bash`) register and settle |
 | `writ.core.JobMetadataStore` | `NoJobMetadata` (inert), `writ.store.SqliteJobMetadata` | optional derived job records (`JobRecord`: id/owner/kind/label/status/exit code/pid/log path/cursor); written on register/settle only |
 | `writ.core.JobRunner` | `NoJobRunner` (inert), `writ.background.QueueJobRunner` | data-only queue of background tool tasks (`JobTask`: id/kind/tool/arguments) drained by the frontend's runner task, which executes `writ.core.Tools.call` and settles the job (`codemode` / `subagent` `run_in_background`) |

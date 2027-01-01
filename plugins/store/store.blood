@@ -51,7 +51,7 @@ pub struct StoredJob {
     pub durability: str = "process",
 }
 
-const SCHEMA: str = "CREATE TABLE IF NOT EXISTS model_cache_meta(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS model_cache(provider TEXT NOT NULL, position INTEGER NOT NULL, model TEXT NOT NULL, label TEXT NOT NULL, context_window INTEGER NOT NULL, input_modalities TEXT NOT NULL, PRIMARY KEY(provider, model)); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, path TEXT NOT NULL, messages INTEGER NOT NULL, tokens INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS session_prefs(session_id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL);"
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS model_cache_meta(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS model_cache(provider TEXT NOT NULL, position INTEGER NOT NULL, model TEXT NOT NULL, label TEXT NOT NULL, context_window INTEGER NOT NULL, input_modalities TEXT NOT NULL, PRIMARY KEY(provider, model)); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, path TEXT NOT NULL, messages INTEGER NOT NULL, tokens INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS session_prefs(session_id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL); CREATE TABLE IF NOT EXISTS model_spec_cache(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL, payload TEXT NOT NULL);"
 
 /// Additive job metadata schema (version 2): the `jobs` table and the schema version marker.
 const JOB_SCHEMA: str = "CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, exit_code INTEGER, pid INTEGER NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL, log_path TEXT NOT NULL, read_cursor INTEGER NOT NULL, durability TEXT NOT NULL); CREATE TABLE IF NOT EXISTS schema_meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);"
@@ -97,6 +97,42 @@ pub fn save_model_catalog(path: str, provider: str, fetched_at_ns: u64, models: 
         "INSERT INTO model_cache_meta(provider, fetched_at_ns) VALUES(?, ?) ON CONFLICT(provider) DO UPDATE SET fetched_at_ns = excluded.fetched_at_ns",
         [text_val(provider), .Int(fetched_at_ns.to_i64())],
     )?
+}
+
+/// Save reference model capability specs (e.g. models.dev) for one provider as a single JSON
+/// payload row; one row per provider keeps replace atomic and needs no schema migration.
+pub fn save_model_specs(path: str, provider: str, fetched_at_ns: u64, models: Vec<writ.core.ModelSpec>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let payload: str = std.json.encode<Vec<writ.core.ModelSpec>>(models)
+    let _ = db.exec_params(
+        "INSERT INTO model_spec_cache(provider, fetched_at_ns, payload) VALUES(?, ?, ?) ON CONFLICT(provider) DO UPDATE SET fetched_at_ns = excluded.fetched_at_ns, payload = excluded.payload",
+        [text_val(provider), .Int(fetched_at_ns.to_i64()), text_val(payload)],
+    )?
+}
+
+/// Load reference model capability specs cached for one provider; `None` when missing/corrupt.
+pub fn load_model_specs(path: str, provider: str) -> Option<writ.core.CachedModelSpecs> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let rows = db.query_params("SELECT fetched_at_ns, payload FROM model_spec_cache WHERE provider = ?", [text_val(provider)])?
+    if rows.len() == 0u64 { return .None }
+    let fetched: u64 = match rows.cell(0u64, 0u64) {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }.to_u64()
+    let payload: str = match rows.cell(0u64, 1u64) {
+        .Some(v) => v.as_str() ?? "[]",
+        .None => "[]",
+    }
+    let models: Vec<writ.core.ModelSpec> = try {
+        std.json.decode<Vec<writ.core.ModelSpec>>(payload)?
+    } catch {
+        err => { let _ = err; [] }
+    }
+    .Some(writ.core.CachedModelSpecs { fetched_at_ns: fetched, models })
 }
 
 /// Load one provider's cached model catalog. `None` when missing.
@@ -471,7 +507,7 @@ pub layer SqliteJobMetadata(move db_path: str): writ.core.JobMetadataStore needs
 /// SQLite-backed metadata layer for writ.core.SessionMetadata and writ.core.ModelCatalogCache.
 /// Every operation is best-effort: when SQLite cannot be opened/read/written the layer returns
 /// the inert fallback (empty/false/None), letting callers use their legacy JSON files.
-pub layer SqliteMetadataStore(move db_path: str): writ.core.SessionMetadata, writ.core.ModelCatalogCache needs { std.sys.Fs } {
+pub layer SqliteMetadataStore(move db_path: str): writ.core.SessionMetadata, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache needs { std.sys.Fs } {
     fn list() -> Vec<writ.core.SessionIndexEntry> {
         let loaded: Result<Vec<StoredSession>, bsqlite.Error> = try {
             Result.Ok(list_sessions(db_path)?)
@@ -598,6 +634,31 @@ pub layer SqliteMetadataStore(move db_path: str): writ.core.SessionMetadata, wri
         }
         let saved: Result<(), bsqlite.Error> = try {
             save_model_catalog(db_path, provider, fetched_at_ns, stored)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        match saved {
+            .Ok(_) => true,
+            .Err(err) => { let _ = err; false },
+        }
+    }
+
+    fn load_specs(provider: str) -> Option<writ.core.CachedModelSpecs> {
+        let loaded: Result<Option<writ.core.CachedModelSpecs>, bsqlite.Error> = try {
+            Result.Ok(load_model_specs(db_path, provider)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match loaded {
+            .Ok(opt) => opt,
+            .Err(err) => { let _ = err; .None },
+        }
+    }
+
+    fn save_specs(provider: str, fetched_at_ns: u64, models: Vec<writ.core.ModelSpec>) -> bool {
+        let saved: Result<(), bsqlite.Error> = try {
+            save_model_specs(db_path, provider, fetched_at_ns, models)?
             Result.Ok(())
         } catch {
             err => Result.Err(err),

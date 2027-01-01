@@ -99,7 +99,7 @@ priv fn release_multi(move entries: Vec<ProviderEntry>, move active: std.sync.Sh
 }
 
 /// Composite `Model` + `ModelSwitch`: one live engine per configured provider route.
-pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache } {
+pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, writ.core.ModelSwitch needs { http.Client, std.sys.Fs, writ.core.Attachments, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
     let entries: Vec<ProviderEntry> = build_multi(move routes)
     let active: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64);
     defer release_multi(move entries, move active);
@@ -298,7 +298,7 @@ pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, wr
             return writ.core.DEFAULT_CONTEXT_WINDOW
         }
         let idx: u64 = multi_current(entries, active)
-        writ.openai.context_window_refresh(entries[idx].engine)
+        writ.openai.context_window(entries[idx].engine)
     }
 
     fn output_reserve() -> u64 {
@@ -307,5 +307,23 @@ pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, wr
         }
         let idx: u64 = multi_current(entries, active)
         writ.openai.output_reserve(entries[idx].engine)
+    }
+
+    fn resolve_model(model: str) -> writ.core.ModelInfo {
+        if entries.len() == 0u64 {
+            return writ.core.ModelInfo {}
+        }
+        let trimmed: str = model.trim().clone()
+        if trimmed.len() == 0u64 {
+            let idx: u64 = multi_current(entries, active)
+            return writ.openai.resolve_model(entries[idx].engine, "")
+        }
+        match multi_split(entries, trimmed) {
+            .Some(pair) => writ.openai.resolve_model(entries[pair.0].engine, pair.1),
+            .None => {
+                let idx: u64 = multi_current(entries, active)
+                writ.openai.resolve_model(entries[idx].engine, trimmed)
+            },
+        }
     }
 }

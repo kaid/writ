@@ -54,3 +54,27 @@ effort, catalog cache, context-window and output-reserve state.
   the disk catalog, and `ModelSwitch.input_modalities()` reports the active model's list. An
   empty list means the provider did not declare modalities: requests are attempted rather than
   refused.
+
+## Model catalog caching and reference specs (models.dev)
+
+- **Where caches live**: the provider's `/models` catalog lives in `ModelCatalogCache`
+  (SQLite `model_cache` via `writ.store.SqliteMetadataStore`, JSON file fallback only when no
+  metadata backend is provided). Reference capability specs from models.dev live in a separate
+  `ModelMetadataCache` (SQLite `model_spec_cache`) so third-party data never overwrites the
+  provider's own catalog entries. Neither touches the JSONL session log.
+- **Cache-first reads**: `ModelSwitch.choices()` returns memory/disk cache immediately when any
+  cached catalog exists (stale-while-revalidate, never blocking `/model` on TTL expiry); only a
+  cold start with no cached catalog fetches synchronously. `ModelSwitch.refresh_choices()` is the
+  explicit HTTP revalidation: it fetches `/models` and refreshes stale (>24h) models.dev specs.
+  The TUI `/model` panel renders `choices()` first, then revalidates in the background via
+  `refresh_choices()`, keeping the user's filter/cursor when the refreshed list arrives.
+- **models.dev reference specs** (`catalog.blood`): parsed from `api.json` **provider-scoped**
+  entries (`models_dev_provider_id` normalizes `vercel-ai-gateway` -> `vercel`), never cross-provider
+  canonical guesses. Merge order (highest first): explicit config rules (`effort_rules` /
+  `context_rules`) > provider `/models` declared `context_window` / `modalities.input` >
+  models.dev spec > route fallback (`context_window` / `fallback_models`) and model-family effort
+  heuristic. `reasoning_efforts` are only taken from explicit `reasoning_options` of
+  `type: "effort"` (`"none"` -> `"off"`); `toggle` / `budget_tokens`-only entries keep the family
+  effort fallback, and `reasoning: false` models resolve to no selectable efforts (requests omit
+  `reasoning_effort`). `ModelSwitch.resolve_model` / `context_window()` / `input_modalities()`
+  read cached specs only and never block on models.dev network I/O.

@@ -33,9 +33,36 @@ pub service ModelCatalogCache {
     fn save(provider: str, fetched_at_ns: u64, models: Vec<ModelChoice>) -> bool
 }
 
+/// One reference-catalog model capability record (e.g. from models.dev's provider-scoped
+/// catalog). Used as an exact-model metadata fallback, never as a provider's live model list.
+@derive(std.Json, std.Show, std.Eq)
+pub struct ModelSpec {
+    pub model: str = "",
+    pub reasoning: bool = false,
+    /// Explicit `reasoning_options` effort values when the catalog declares them ("none"
+    /// normalized to "off"). Empty when the source only gave a bare reasoning flag or toggle.
+    pub reasoning_efforts: Vec<str> = [],
+    pub input_modalities: Vec<str> = [],
+    pub context_window: u64 = 0u64,
+    pub output_limit: u64 = 0u64,
+}
+
+/// Cached reference-model-spec snapshot for one provider.
+pub struct CachedModelSpecs {
+    pub fetched_at_ns: u64 = 0u64,
+    pub models: Vec<ModelSpec> = [],
+}
+
+/// Narrow derived cache for reference model capability specs (kept apart from the provider's
+/// own model-list cache so provider-declared fields are never conflated with third-party data).
+pub service ModelMetadataCache {
+    fn load_specs(provider: str) -> Option<CachedModelSpecs>
+    fn save_specs(provider: str, fetched_at_ns: u64, models: Vec<ModelSpec>) -> bool
+}
+
 /// Default inert metadata layer: session code falls back to JSONL scans/state files and
 /// providers fall back to their JSON catalog files. Replace with a real layer in composition.
-pub layer NoMetadataStore: SessionMetadata, ModelCatalogCache {
+pub layer NoMetadataStore: SessionMetadata, ModelCatalogCache, ModelMetadataCache {
     fn list() -> Vec<SessionIndexEntry> { [] }
     fn upsert(entry: SessionIndexEntry) { let _ = entry }
     fn remove(id: str) -> bool { let _ = id; false }
@@ -52,4 +79,16 @@ pub layer NoMetadataStore: SessionMetadata, ModelCatalogCache {
         let _ = models
         false
     }
+
+    fn load_specs(provider: str) -> Option<CachedModelSpecs> {
+        let _ = provider
+        .None
+    }
+    fn save_specs(provider: str, fetched_at_ns: u64, models: Vec<ModelSpec>) -> bool {
+        let _ = provider
+        let _ = fetched_at_ns
+        let _ = models
+        false
+    }
 }
+

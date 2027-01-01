@@ -215,6 +215,9 @@ priv layer VisionSwitch: writ.core.ModelSwitch {
     fn input_modalities() -> Vec<str> { ["text", "image"] }
     fn context_window() -> u64 { writ.core.DEFAULT_CONTEXT_WINDOW }
     fn output_reserve() -> u64 { writ.core.DEFAULT_OUTPUT_RESERVE }
+    fn resolve_model(model: str) -> writ.core.ModelInfo {
+        writ.core.ModelInfo { provider: "vision", model: model.clone(), context_window: writ.core.DEFAULT_CONTEXT_WINDOW, input_modalities: ["text", "image"] }
+    }
 }
 
 test "read_image refuses a text-only model and read points images at read_image" {
