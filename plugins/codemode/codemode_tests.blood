@@ -177,3 +177,34 @@ test "run_in_background is rejected when no job registry or runner is composed" 
         assert res.content.contains("run_in_background is unavailable")
     }
 }
+
+layer UnicodeCatalogTools: writ.core.Tools {
+    fn specs() -> Vec<writ.core.ToolSpec> {
+        [
+            writ.core.ToolSpec {
+                name: "mcp__firecrawl__firecrawl_search",
+                description: "Search the web and scrape Firecrawl results with rich formatting — handles 中文、日本語 and emoji 😀 cleanly without early sentence breaks in the description text so truncation kicks in",
+                parameters: r#"{"type":"object","properties":{"query":{"type":"string","description":"搜索查询 — UTF-8 字符串参数说明以及很长的描述文本用来触发 compact_one_line 的截断省略号逻辑与多字节字符边界检查"},"mode":{"enum":["标准","极速"]}},"required":["query"]}"#,
+            },
+        ]
+    }
+    fn call(call: writ.core.ToolCall) -> writ.core.ToolResult {
+        writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "ok", is_error: false }
+    }
+}
+
+test "codemode serializes UTF-8 summaries, notes, and non-ASCII objects without trapping" {
+    provide { writ.core.NoJobs, writ.core.NoJobRunner, TestSessionControl, std.sys.Clock = std.sys.Clock.Live, UnicodeCatalogTools, CodeModeTools(CodeModeConfig { enabled: true }) } {
+        let direct = writ.core.Tools.call(writ.core.ToolCall { id: "u0", name: "codemode", arguments: r#"{"code":"return { s: '中文 — … 😀' };"}"# })
+        assert !direct.is_error
+        assert direct.content.contains("中文 — … 😀")
+        let found: str = run_code("const r = await searchTools('firecrawl', { limit: 10 }); return r;")
+        assert found.contains("Script completed")
+        assert found.contains("mcp__firecrawl__firecrawl_search")
+        assert found.contains("…")
+        let desc: str = run_code("const d = await describeTool('firecrawl.firecrawl_search'); return d;")
+        assert desc.contains("Script completed")
+        assert desc.contains("搜索查询")
+        assert desc.contains("标准")
+    }
+}

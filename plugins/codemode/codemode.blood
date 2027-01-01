@@ -160,10 +160,10 @@ return __out.join('\n');
 })()
 "##
 
-pub const CODEMODE_DESC: str = "Run JavaScript in a crimsonjs sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. Only script output reaches the model."
-pub const CODEMODE_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"JavaScript async function body; use await tools.<name>(args), searchTools, describeTool, return/text/console."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."}},"required":["code"]}"#
+pub const CODEMODE_DESC: str = "Run JavaScript in a crimsonjs sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. `code` is a bare async function body (top-level await/return work); do not wrap it in `async () => { ... }` or an anonymous function expression. Only script output reaches the model."
+pub const CODEMODE_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"Bare JavaScript async function body, e.g. const r = await searchTools('x'); return r; (not a function definition or `async () => ...` wrapper)."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."}},"required":["code"]}"#
 
-pub const CODEMODE_PARAMS_BACKGROUND: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"JavaScript async function body; use await tools.<name>(args), searchTools, describeTool, return/text/console."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."},"run_in_background":{"type":"boolean","description":"Queue the script as a background job and return its id at once; collect it with job_output, stop it with job_kill."}},"required":["code"]}"#
+pub const CODEMODE_PARAMS_BACKGROUND: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"Bare JavaScript async function body, e.g. const r = await searchTools('x'); return r; (not a function definition or `async () => ...` wrapper)."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."},"run_in_background":{"type":"boolean","description":"Queue the script as a background job and return its id at once; collect it with job_output, stop it with job_kill."}},"required":["code"]}"#
 
 /// First non-empty line of the script as a one-line job label.
 pub fn code_label(code: str) -> str {
@@ -176,12 +176,13 @@ pub fn code_label(code: str) -> str {
     "${line[0u64..cut]}…"
 }
 
-priv fn compact_one_line(text: str, max_chars: u64) -> str {
+/// Collapse whitespace and cap output at `max_bytes` bytes without splitting a UTF-8 scalar.
+priv fn compact_one_line(text: str, max_bytes: u64) -> str {
     let s: str = text.replace("\r", " ").replace("\n", " ").replace("\t", " ").replace("**", "").replace("`", "")
     while s.contains("  ") { s = s.replace("  ", " ") }
     let t: str = s.trim().clone()
-    if t.len() <= max_chars { return t }
-    let cut: u64 = t.floor_char_boundary(max_chars)
+    if t.len() <= max_bytes { return t }
+    let cut: u64 = t.floor_char_boundary(max_bytes)
     "${t[0u64..cut]}…"
 }
 

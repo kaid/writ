@@ -32,6 +32,8 @@ test "engine json" {
     assert runjs("JSON.stringify({a:1,b:2}, null, 2)")? == "{\n  \"a\": 1,\n  \"b\": 2\n}"
     assert runjs("let u = JSON.parse('\"\\\\u0041\\\\u00e9\"'); u")? == "Aé"
     assert runjs("JSON.parse('\"\\\\ud83d\\\\ude00\"')")? == "😀"
+    assert runjs("JSON.stringify({s:'中文',e:'😀',d:'—…’',c:'\\n\"'})")? == "{\"s\":\"中文\",\"e\":\"😀\",\"d\":\"—…’\",\"c\":\"\\n\\\"\"}"
+    assert runjs("JSON.stringify(JSON.parse('{\"text\":\"中文 — Firecrawl…\"}'))")? == "{\"text\":\"中文 — Firecrawl…\"}"
     assert runjs("JSON.stringify({a:undefined,b:function(){},c:1})")? == "{\"c\":1}"
     assert runjs("JSON.stringify([undefined,function(){},1])")? == "[null,null,1]"
 }
@@ -73,6 +75,9 @@ test "engine proxy and symbols" {
     assert runjs("const p = new Proxy({a:1}, { get: (t, k) => k === 'b' ? 2 : t[k] }); p.a + p.b")? == "3"
     assert runjs("let s = 0; for (const x of [1,2,3]) s += x; s")? == "6"
     assert runjs("let s = ''; for (const c of 'abc') s += c; s")? == "abc"
+    assert runjs("let s = ''; for (const c of '中文😀') s += c + '|'; s")? == "中|文|😀|"
+    assert runjs("Array.from('中文😀').length")? == "3"
+    assert runjs("await Promise.all('中文😀').then(a => a.join('|'))")? == "中|文|😀"
 }
 
 test "engine destructuring and array holes" {

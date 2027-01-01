@@ -8,7 +8,7 @@ layer InnerToolsMcp: writ.core.Tools {
 }
 
 priv fn fake_script() -> str {
-    "while IFS= read -r line; do\n  id=$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}\\n' \"$$id\" ;;\n    *'\"name\":\"structured\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"structuredContent\":{\"ok\":true,\"n\":3}}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/call\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"mcp-ok\"}]}}\\n' \"$$id\" ;;\n  esac\ndone\n"
+    "while IFS= read -r line; do\n  id=$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"serverInfo\":{\"name\":\"fake\",\"version\":\"1\"}}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}]}}\\n' \"$$id\" ;;\n    *'\"name\":\"multi\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]}}\n' \"$$id\" ;;\n    *'\"name\":\"structured\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"structuredContent\":{\"ok\":true,\"n\":3}}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/call\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"mcp-ok\"}]}}\\n' \"$$id\" ;;\n  esac\ndone\n"
 }
 
 test "mcp plugin lists and calls tools from a stdio server" {
@@ -20,7 +20,7 @@ test "mcp plugin lists and calls tools from a stdio server" {
         ] }
         std.sys.Fs.write("/tmp/writ-mcp-test/mcp.json", std.bytes.of_str(std.json.encode<McpConfigFile>(cfg)))? 
         let mcfg = McpConfig { cwd: "/tmp", config_path: "/tmp/writ-mcp-test/mcp.json" }
-        provide { InnerToolsMcp, McpTools(mcfg) } {
+        provide { std.sys.Clock = std.sys.Clock.Live, std.sys.SystemStdio, InnerToolsMcp, McpTools(mcfg) } {
             let specs = writ.core.Tools.specs()
             assert specs.len() == 2u64
             assert specs[0].name == "inner"
@@ -40,6 +40,78 @@ test "mcp plugin lists and calls tools from a stdio server" {
             assert !structured.is_error
             assert structured.content.contains("\"ok\":true")
             assert structured.content.contains("\"n\":3")
+            let multi = writ.core.Tools.call(writ.core.ToolCall { id: "5", name: "mcp__fake__multi", arguments: "{}" })
+            assert !multi.is_error
+            assert multi.content == "one\ntwo"
+        }
+    }
+}
+
+priv fn slow_script() -> str {
+    "n=0\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*) sleep 4; printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"serverInfo\":{\"name\":\"slow\",\"version\":\"1\"}}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"both\",\"description\":\"中文 — Firecrawl… search tool with a long description that has no period early\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\",\"description\":\"查询 — 参数\"}}}}]}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/call\"'*) if [ -n \"$$WRIT_MCP_TEST_TOKEN\" ]; then tok=\"$$WRIT_MCP_TEST_TOKEN\"; else tok=\"missing\"; fi; printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"},{\"type\":\"text\",\"text\":\"ignored-duplicate\"}],\"structuredContent\":{\"token\":\"%s\",\"ok\":true}}}\\n' \"$$id\" \"$$tok\" \"$$tok\" ;;\n  esac\ndone\n"
+}
+
+test "mcp tolerates >3s initialize, merges env, and prefers structuredContent" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = "/tmp/writ-mcp-slow-test"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("${dir}/server.sh", std.bytes.of_str(slow_script()))?
+        let cfg: McpConfigFile = McpConfigFile { servers: [
+            McpServerSpec { name: "slow", command: "sh", args: ["${dir}/server.sh"], env: r#"{"WRIT_MCP_TEST_TOKEN":"tok-123"}"# },
+        ] }
+        std.sys.Fs.write("${dir}/mcp.json", std.bytes.of_str(std.json.encode<McpConfigFile>(cfg)))?
+        let mcfg = McpConfig { cwd: dir.clone(), config_path: "${dir}/mcp.json", init_timeout_ms: 10_000u64, call_timeout_ms: 5_000u64 }
+        provide { InnerToolsMcp, McpTools(mcfg) } {
+            let specs = writ.core.Tools.specs()
+            assert specs.len() == 2u64
+            assert specs[1].description.contains("中文 — Firecrawl…")
+            let called = writ.core.Tools.call(writ.core.ToolCall { id: "s1", name: "mcp__slow__both", arguments: "{}" })
+            assert !called.is_error
+            // structuredContent wins rather than concatenating two JSON/text documents.
+            let v: std.json.Value = std.json.Value.parse(called.content)?
+            assert v.get("token")?.as_str() == .Some("tok-123")
+            assert !called.content.contains("ignored-duplicate")
+        }
+    }
+}
+
+priv fn flaky_server_script() -> str {
+    "n=0\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  case \"$$line\" in\n    *'\"method\":\"initialize\"'*) if [ ! -f /tmp/writ-mcp-retry-test/enabled ] && [ ! -f /tmp/writ-mcp-retry-test/ever-started ]; then touch /tmp/writ-mcp-retry-test/ever-started; exit 0; fi; touch /tmp/writ-mcp-retry-test/enabled; printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2024-11-05\"}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$$id\" ;;\n    *'\"method\":\"tools/call\"'*) n=$((n+1)); if [ \"$$n\" = 2 ]; then exit 0; fi; printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong-%s\"}]}}\\n' \"$$id\" \"$$n\" ;;\n  esac\ndone\n"
+}
+
+test "mcp specs retries failed servers and reconnects dropped call connections" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = "/tmp/writ-mcp-retry-test"
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = try std.sys.Fs.remove("${dir}/enabled")
+        let _ = try std.sys.Fs.remove("${dir}/ever-started")
+        std.sys.Fs.write("${dir}/server.sh", std.bytes.of_str(flaky_server_script()))?
+        let cfg: McpConfigFile = McpConfigFile { servers: [
+            McpServerSpec { name: "flaky", command: "sh", args: ["${dir}/server.sh"] },
+        ] }
+        std.sys.Fs.write("${dir}/mcp.json", std.bytes.of_str(std.json.encode<McpConfigFile>(cfg)))?
+        let mcfg = McpConfig {
+            cwd: dir.clone(),
+            config_path: "${dir}/mcp.json",
+            init_timeout_ms: 2_000u64,
+            list_timeout_ms: 2_000u64,
+            retry_backoff_ms: 0u64,
+        }
+        provide { InnerToolsMcp, McpTools(mcfg) } {
+            // First start_conn fails (server exits before initialize); specs must not cache failure forever.
+            assert writ.core.Tools.specs().len() == 1u64
+            std.sys.Fs.write("${dir}/enabled", std.bytes.of_str("1"))?
+            let specs = writ.core.Tools.specs()
+            assert specs.len() == 2u64
+            assert specs[1].name == "mcp__flaky__ping"
+            // First call works (n=1), second exits mid-session (n=2), third reconnects a fresh process.
+            let c1 = writ.core.Tools.call(writ.core.ToolCall { id: "f1", name: "mcp__flaky__ping", arguments: "{}" })
+            assert !c1.is_error && c1.content == "pong-1"
+            let c2 = writ.core.Tools.call(writ.core.ToolCall { id: "f2", name: "mcp__flaky__ping", arguments: "{}" })
+            assert c2.is_error
+            let c3 = writ.core.Tools.call(writ.core.ToolCall { id: "f3", name: "mcp__flaky__ping", arguments: "{}" })
+            assert !c3.is_error
+            assert c3.content == "pong-1"
         }
     }
 }

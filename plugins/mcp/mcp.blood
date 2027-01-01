@@ -1,12 +1,24 @@
-/// Minimal stdio MCP client. Each specs()/call() spawns the configured server, performs the
-/// initialize handshake, then lists or calls tools; responses are newline-delimited JSON-RPC.
+/// Minimal stdio MCP client. Keeps persistent per-server stdio connections and performs
+/// newline-delimited JSON-RPC initialize / tools/list / tools/call with deadline-based timeouts.
 namespace writ.mcp
+
+const INIT_TIMEOUT_NS: u64 = 30_000_000_000u64
+const LIST_TIMEOUT_NS: u64 = 30_000_000_000u64
+const CALL_TIMEOUT_NS: u64 = 120_000_000_000u64
+/// Upper bound for a single blocking stdout read; timeouts below this budget are retried until
+/// the request deadline rather than treated as fatal errors.
+const READ_SLICE_NS: u64 = 3_000_000_000u64
 
 pub struct McpConfig {
     pub cwd: str = "",
     pub config_path: str = "",
     /// False keeps only the wrapped tools; MCP tools are opt-in via the profile.
     pub enabled: bool = true,
+    pub init_timeout_ms: u64 = 30_000u64,
+    pub list_timeout_ms: u64 = 30_000u64,
+    pub call_timeout_ms: u64 = 120_000u64,
+    /// Minimum delay before specs() retries servers that failed to connect or list tools.
+    pub retry_backoff_ms: u64 = 5_000u64,
 }
 
 @derive(std.Json)
@@ -14,6 +26,8 @@ pub struct McpServerSpec {
     pub name: str,
     pub command: str,
     pub args: Vec<str> = [],
+    /// Optional JSON object of KEY=value environment overrides merged into the child env.
+    @std.Json(raw: true, omit_empty: true) pub env: str = "",
 }
 
 @derive(std.Json)
@@ -54,12 +68,6 @@ struct RpcResponse {
     pub error: Option<RpcError> = .None,
 }
 
-@derive(std.Json)
-struct McpCallArgs {
-    pub name: str = "",
-    pub arguments: str = "{}",
-}
-
 /// One persistent stdio MCP session (initialize handshake done; ids increase per request).
 struct McpConn {
     pub server: str = "",
@@ -68,24 +76,86 @@ struct McpConn {
     pub next_id: u64 = 2u64,
 }
 
-priv fn load_config(path: str) -> Vec<McpServerSpec> needs { std.sys.Fs } {
+priv fn ms_to_ns(ms: u64, fallback_ns: u64) -> u64 {
+    if ms == 0u64 { return fallback_ns }
+    if ms > 9_000_000_000_000u64 { return fallback_ns }
+    ms * 1_000_000u64
+}
+
+priv fn backoff_ns(ms: u64) -> u64 {
+    if ms > 9_000_000_000_000u64 { return 5_000_000_000u64 }
+    ms * 1_000_000u64
+}
+
+priv fn warn(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("writ.mcp: warning: ${message}")
+}
+
+priv fn load_config(path: str) -> Vec<McpServerSpec> needs { std.sys.Fs, std.sys.Stdio } {
     if path.len() == 0u64 { return [] }
     let text: str = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { .. } => return [],
-        std.Malformed { .. } => return [],
+        std.sys.IoError { .. } => {
+            warn("cannot read MCP config at ${path}")
+            return []
+        },
+        std.Malformed { .. } => {
+            warn("MCP config is not valid UTF-8: ${path}")
+            return []
+        },
     }
     let file: McpConfigFile = try {
         std.json.decode<McpConfigFile>(text)?
     } catch {
-        std.json.Bad { .. } => return [],
+        std.json.Bad { .. } => {
+            warn("invalid MCP config JSON at ${path}")
+            return []
+        },
     }
     file.servers
 }
 
-priv fn spawn_server(spec: McpServerSpec, cwd: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command(spec.command)
+priv fn env_pairs(env_json: str) -> Vec<str> needs { std.sys.Stdio } {
+    let out: Vec<str> = []
+    if env_json.trim().len() == 0u64 { return out }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(env_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            warn("ignoring MCP server env: invalid JSON object")
+            return out
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        warn("ignoring MCP server env: expected a JSON object")
+        return out
+    }
+    let it = root.fields()
+    while it.next(root) is .Some(field) {
+        let key: str = std.text.from_utf8_lossy(field.key())
+        if field.value.as_str() is .Some(value) {
+            out.push("${key}=${value}")
+        } else {
+            warn("ignoring non-string MCP env value for ${key}")
+        }
+    }
+    out
+}
+
+priv fn spawn_server(spec: McpServerSpec, cwd: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
+    let env_args = env_pairs(spec.env)
+    let cmd: std.sys.Command = if env_args.len() > 0u64 {
+        // `env` overlays KEY=value entries onto the inherited environment; Command's env field
+        // is private to std.sys, and Command exposes no public env mutator.
+        let wrapped: std.sys.Command = std.sys.command("env")
+        for pair in env_args { std.sys.arg(mut wrapped, pair) }
+        std.sys.arg(mut wrapped, spec.command)
+        wrapped
+    } else {
+        std.sys.command(spec.command)
+    }
     for a in spec.args {
         std.sys.arg(mut cmd, a)
     }
@@ -95,164 +165,11 @@ priv fn spawn_server(spec: McpServerSpec, cwd: str) -> Option<std.sys.IoChild> n
     try {
         Option.Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
     } catch {
-        std.sys.IoError { .. } => Option.None,
+        std.sys.IoError { kind, .. } => {
+            warn("failed to spawn MCP server ${spec.name} (${spec.command}): ${std.sys.IoKind.message(kind)}")
+            Option.None
+        },
     }
-}
-
-priv fn send(mut child: std.sys.IoChild, text: str) -> bool {
-    try {
-        child.write_all(std.bytes.of_str(text))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn read_until_id(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, expect_id: u64) -> Option<str> {
-    let attempts = 0u64
-    while attempts < 40u64 {
-        attempts += 1u64
-        // Try a complete line already buffered.
-        let nl: u64 = std.bytes.find_byte(buf.view_of(), 0u64, buf.len(), 10u8)
-        if nl < buf.len() {
-            let line_opt: Option<str> = try {
-                Option.Some(std.text.from_utf8_slice(buf.view_of()[0u64..nl])?)
-            } catch {
-                std.Malformed { .. } => Option.None,
-            }
-            let total: u64 = buf.len()
-            let rest: Vec<u8> = buf.view_of()[nl + 1u64..total].to_vec()
-            buf.clear()
-            buf.push_bytes(rest)
-            let .Some(line) = line_opt else { continue }
-            let trimmed: str = line.trim().clone()
-            if trimmed.len() == 0u64 { continue }
-            let resp: RpcResponse = try {
-                std.json.decode<RpcResponse>(trimmed)?
-            } catch {
-                std.json.Bad { .. } => continue,
-            }
-            if resp.id == expect_id && (resp.result is .Some(_) || resp.error is .Some(_)) {
-                return Option.Some(trimmed)
-            }
-            continue
-        }
-        let got: u64 = try {
-            child.read_stdout_within(mut buf, 3_000_000_000u64)?
-        } catch {
-            std.sys.IoError { .. } => return Option.None,
-        }
-        if got == 0u64 && attempts > 6u64 { return Option.None }
-    }
-    Option.None
-}
-
-priv fn list_server_tools(spec: McpServerSpec, cwd: str) -> Vec<writ.core.ToolSpec> needs { std.sys.Process } {
-    let out: Vec<writ.core.ToolSpec> = []
-    let child_opt = spawn_server(spec, cwd)
-    let .Some(child) = child_opt else { return out }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
-    // initialize consumes buf by value? pass by reference impossible for Bytes? use helper returning (child,buf)? use linear? Simpler inline protocol here.
-    let init_req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"writ\",\"version\":\"0.1.0\"}}}\n"
-    if !send(mut child, init_req) {
-        std.sys.IoChild.abort(move child)
-        return out
-    }
-    if read_until_id(mut child, mut buf, 1u64) is .None {
-        std.sys.IoChild.abort(move child)
-        return out
-    }
-    let initialized: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
-    let _ = send(mut child, initialized)
-    let list_req: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
-    if !send(mut child, list_req) {
-        std.sys.IoChild.abort(move child)
-        return out
-    }
-    let line_opt = read_until_id(mut child, mut buf, 2u64)
-    std.sys.IoChild.abort(move child)
-    let .Some(line) = line_opt else { return out }
-    let resp: RpcResponse = try {
-        std.json.decode<RpcResponse>(line)?
-    } catch {
-        std.json.Bad { .. } => return out,
-    }
-    let .Some(result) = resp.result else { return out }
-    for tool in result.tools {
-        let params: str = if tool.input_schema.trim().len() == 0u64 { "{}" } else { tool.input_schema.clone() }
-        out.push(writ.core.ToolSpec {
-            name: "mcp__${spec.name}__${tool.name}",
-            description: tool.description.clone(),
-            parameters: params,
-        })
-    }
-    out
-}
-
-priv fn call_server_tool(spec: McpServerSpec, cwd: str, tool_name: str, arguments: str) -> Option<str> needs { std.sys.Process } {
-    let child_opt = spawn_server(spec, cwd)
-    let .Some(child) = child_opt else { return Option.None }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
-    let init_req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"writ\",\"version\":\"0.1.0\"}}}\n"
-    if !send(mut child, init_req) {
-        std.sys.IoChild.abort(move child)
-        return Option.None
-    }
-    if read_until_id(mut child, mut buf, 1u64) is .None {
-        std.sys.IoChild.abort(move child)
-        return Option.None
-    }
-    let initialized: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
-    let _ = send(mut child, initialized)
-    let call_req: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool_name}\",\"arguments\":${arguments}}}\n"
-    if !send(mut child, call_req) {
-        std.sys.IoChild.abort(move child)
-        return Option.None
-    }
-    let line_opt = read_until_id(mut child, mut buf, 2u64)
-    std.sys.IoChild.abort(move child)
-    let .Some(line) = line_opt else { return Option.None }
-    let resp: RpcResponse = try {
-        std.json.decode<RpcResponse>(line)?
-    } catch {
-        std.json.Bad { .. } => return Option.None,
-    }
-    if resp.error is .Some(err) {
-        return Option.Some("MCP error: ${err.message}")
-    }
-    let .Some(result) = resp.result else { return Option.None }
-    let out: str = ""
-    for block in result.content {
-        if block.kind == "text" {
-            out.push(block.text)
-        }
-    }
-    if result.structured_content.trim().len() > 0u64 {
-        if out.len() > 0u64 { out.push("\n") }
-        out.push(result.structured_content.trim())
-    }
-    Option.Some(out)
-}
-
-priv fn parse_mcp_name(full_name: str) -> Option<(str, str)> {
-    if !full_name.starts_with("mcp__") { return Option.None }
-    let rest: str = full_name[5u64..full_name.len()].clone()
-    let idx_opt: Option<u64> = find_double_underscore(rest)
-    let .Some(idx) = idx_opt else { return Option.None }
-    let server: str = rest[0..idx].clone()
-    let tool: str = rest[idx + 2u64..rest.len()].clone()
-    Option.Some((server, tool))
-}
-
-priv fn find_double_underscore(s: str) -> Option<u64> {
-    let n: u64 = s.len()
-    if n < 2u64 { return Option.None }
-    let i = 0u64
-    while i + 1u64 < n {
-        if s.byte(i) == '_' && s.byte(i + 1u64) == '_' { return Option.Some(i) }
-        i += 1u64
-    }
-    Option.None
 }
 
 priv fn sender(mut c: McpConn, text: str) -> bool {
@@ -264,10 +181,10 @@ priv fn sender(mut c: McpConn, text: str) -> bool {
     }
 }
 
-priv fn read_conn_until_id(mut c: McpConn, expect_id: u64) -> Option<str> {
-    let attempts = 0u64
-    while attempts < 40u64 {
-        attempts += 1u64
+priv fn read_conn_until_id(mut c: McpConn, expect_id: u64, timeout_ns: u64) -> Option<str> needs { std.sys.Clock } {
+    let started: u64 = std.sys.Clock.now()
+    while true {
+        // Consume a complete newline-delimited message already buffered.
         let nl: u64 = std.bytes.find_byte(c.buf.view_of(), 0u64, c.buf.len(), 10u8)
         if nl < c.buf.len() {
             let line_opt: Option<str> = try {
@@ -292,26 +209,31 @@ priv fn read_conn_until_id(mut c: McpConn, expect_id: u64) -> Option<str> {
             }
             continue
         }
+        let now: u64 = std.sys.Clock.now()
+        if now - started >= timeout_ns {
+            return Option.None
+        }
+        let remaining: u64 = timeout_ns - (now - started)
+        let slice: u64 = if remaining > READ_SLICE_NS { READ_SLICE_NS } else { remaining }
         let got: u64 = try {
-            c.child.read_stdout_within(mut c.buf, 3_000_000_000u64)?
+            c.child.read_stdout_within(mut c.buf, slice)?
         } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
             std.sys.IoError { .. } => return Option.None,
         }
-        if got == 0u64 && attempts > 6u64 { return Option.None }
+        // read_stdout_within returns 0 only at real EOF (TimedOut is caught above).
+        if got == 0u64 { return Option.None }
     }
     Option.None
 }
 
-priv fn start_conn(spec: McpServerSpec, cwd: str) -> Option<McpConn> needs { std.sys.Process } {
+priv fn start_conn(spec: McpServerSpec, cwd: str, init_timeout_ns: u64) -> Option<McpConn> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let child_opt = spawn_server(spec, cwd)
     let .Some(child) = child_opt else { return Option.None }
     let conn: McpConn = McpConn { server: spec.name.clone(), child, buf: std.bytes.Bytes.with_capacity(4096), next_id: 2u64 }
     let init_req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"writ\",\"version\":\"0.1.0\"}}}\n"
-    if !sender(mut conn, init_req) {
-        conn.child.abort()
-        return Option.None
-    }
-    if read_conn_until_id(mut conn, 1u64) is .None {
+    if !sender(mut conn, init_req) || read_conn_until_id(mut conn, 1u64, init_timeout_ns) is .None {
+        warn("MCP server ${spec.name} failed initialize handshake (timeout ${init_timeout_ns / 1_000_000u64}ms or closed stdout)")
         conn.child.abort()
         return Option.None
     }
@@ -320,20 +242,19 @@ priv fn start_conn(spec: McpServerSpec, cwd: str) -> Option<McpConn> needs { std
     Option.Some(conn)
 }
 
-priv fn conn_list_tools(mut conn: McpConn) -> Vec<writ.core.ToolSpec> {
+priv fn conn_list_tools(mut conn: McpConn, timeout_ns: u64) -> Option<Vec<writ.core.ToolSpec>> needs { std.sys.Clock } {
     let out: Vec<writ.core.ToolSpec> = []
     let id: u64 = conn.next_id
     conn.next_id += 1u64
     let req: str = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/list\",\"params\":{}}\n"
-    if !sender(mut conn, req) { return out }
-    let line_opt = read_conn_until_id(mut conn, id)
-    let .Some(line) = line_opt else { return out }
+    if !sender(mut conn, req) { return Option.None }
+    let .Some(line) = read_conn_until_id(mut conn, id, timeout_ns) else { return Option.None }
     let resp: RpcResponse = try {
         std.json.decode<RpcResponse>(line)?
     } catch {
-        std.json.Bad { .. } => return out,
+        std.json.Bad { .. } => return Option.None,
     }
-    let .Some(result) = resp.result else { return out }
+    let .Some(result) = resp.result else { return Option.None }
     for tool in result.tools {
         let params: str = if tool.input_schema.trim().len() == 0u64 { "{}" } else { tool.input_schema.clone() }
         out.push(writ.core.ToolSpec {
@@ -342,16 +263,33 @@ priv fn conn_list_tools(mut conn: McpConn) -> Vec<writ.core.ToolSpec> {
             parameters: params,
         })
     }
+    Option.Some(out)
+}
+
+/// Formats a tools/call result without concatenating two competing JSON documents. Prefer
+/// structuredContent when present; otherwise join text blocks with newlines.
+priv fn format_call_result(result: RpcResult) -> str {
+    let structured: str = result.structured_content.trim()
+    if structured.len() > 0u64 { return structured.clone() }
+    let out: str = ""
+    let count = 0u64
+    for block in result.content {
+        if block.kind == "text" {
+            if count > 0u64 { out.push("\n") }
+            out.push(block.text)
+            count += 1u64
+        }
+    }
     out
 }
 
-priv fn conn_call_tool(mut conn: McpConn, tool_name: str, arguments: str) -> Option<str> {
+priv fn conn_call_tool(mut conn: McpConn, tool_name: str, arguments: str, timeout_ns: u64) -> Option<str> needs { std.sys.Clock } {
     let id: u64 = conn.next_id
     conn.next_id += 1u64
-    let call_req: str = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${tool_name}\",\"arguments\":${arguments}}}\n"
+    let quoted_name: str = std.json.encode(tool_name)
+    let call_req: str = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${quoted_name},\"arguments\":${arguments}}}\n"
     if !sender(mut conn, call_req) { return Option.None }
-    let line_opt = read_conn_until_id(mut conn, id)
-    let .Some(line) = line_opt else { return Option.None }
+    let .Some(line) = read_conn_until_id(mut conn, id, timeout_ns) else { return Option.None }
     let resp: RpcResponse = try {
         std.json.decode<RpcResponse>(line)?
     } catch {
@@ -361,17 +299,25 @@ priv fn conn_call_tool(mut conn: McpConn, tool_name: str, arguments: str) -> Opt
         return Option.Some("MCP error: ${err.message}")
     }
     let .Some(result) = resp.result else { return Option.None }
-    let out: str = ""
-    for block in result.content {
-        if block.kind == "text" {
-            out.push(block.text)
-        }
+    Option.Some(format_call_result(result))
+}
+
+priv fn find_double_underscore(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n < 2u64 { return Option.None }
+    let i = 0u64
+    while i + 1u64 < n {
+        if s.byte(i) == '_' && s.byte(i + 1u64) == '_' { return Option.Some(i) }
+        i += 1u64
     }
-    if result.structured_content.trim().len() > 0u64 {
-        if out.len() > 0u64 { out.push("\n") }
-        out.push(result.structured_content.trim())
-    }
-    Option.Some(out)
+    Option.None
+}
+
+priv fn parse_mcp_name(full_name: str) -> Option<(str, str)> {
+    if !full_name.starts_with("mcp__") { return Option.None }
+    let rest: str = full_name[5u64..full_name.len()].clone()
+    let .Some(idx) = find_double_underscore(rest) else { return Option.None }
+    Option.Some((rest[0u64..idx].clone(), rest[idx + 2u64..rest.len()].clone()))
 }
 
 priv fn pool_find(conns: Vec<McpConn>, server: str) -> i64 {
@@ -381,18 +327,37 @@ priv fn pool_find(conns: Vec<McpConn>, server: str) -> i64 {
     -1i64
 }
 
+priv fn pool_remove_abort(mut pool: Vec<McpConn>, idx: u64) needs { std.sys.Process } {
+    if idx >= pool.len() { return }
+    match pool.try_remove(idx) {
+        .Some(dead) => { close_conn(move dead) },
+        .None => {},
+    }
+}
+
+priv fn close_conn(move c: McpConn) needs { std.sys.Process } {
+    c.child.abort()
+}
+
 priv fn shutdown_conns(move pool: std.sync.Shared<std.sync.Mutex<Vec<McpConn>>>) needs { std.sys.Process } {
     std.sync.Shared.release_mutex_with(move pool) { move conns =>
         for c in move conns { c.child.abort() }
     }
 }
 
-pub fn mcp_specs(config: McpConfig) -> Vec<writ.core.ToolSpec> needs { std.sys.Fs, std.sys.Process } {
+pub fn mcp_specs(config: McpConfig) -> Vec<writ.core.ToolSpec> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let out: Vec<writ.core.ToolSpec> = []
-    let servers = load_config(config.config_path)
-    for srv in servers {
-        let tools = list_server_tools(srv, config.cwd)
-        for t in move tools { out.push(t) }
+    for srv in load_config(config.config_path) {
+        match start_conn(srv, config.cwd, ms_to_ns(config.init_timeout_ms, INIT_TIMEOUT_NS)) {
+            .Some(conn) => {
+                match conn_list_tools(mut conn, ms_to_ns(config.list_timeout_ms, LIST_TIMEOUT_NS)) {
+                    .Some(tools) => { for t in move tools { out.push(t) } },
+                    .None => {},
+                }
+                close_conn(move conn)
+            },
+            .None => {},
+        }
     }
     out
 }
@@ -405,11 +370,13 @@ priv fn release_mcp_specs(move s: std.sync.Shared<std.sync.Mutex<Vec<writ.core.T
     std.sync.Shared.release_mutex(move s)
 }
 
-pub layer McpTools(move config: McpConfig): writ.core.Tools needs { writ.core.Tools, std.sys.Fs, std.sys.Process } {
+pub layer McpTools(move config: McpConfig): writ.core.Tools needs { writ.core.Tools, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let cache_ready: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let cache_retry_at: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     let cache_specs: std.sync.Shared<std.sync.Mutex<Vec<writ.core.ToolSpec>>> = std.sync.Shared.new_mutex<Vec<writ.core.ToolSpec>>([])
     let conns: std.sync.Shared<std.sync.Mutex<Vec<McpConn>>> = std.sync.Shared.new_mutex<Vec<McpConn>>([])
     defer release_mcp_u64(move cache_ready);
+    defer release_mcp_u64(move cache_retry_at);
     defer release_mcp_specs(move cache_specs);
     defer shutdown_conns(move conns);
 
@@ -417,30 +384,50 @@ pub layer McpTools(move config: McpConfig): writ.core.Tools needs { writ.core.To
         let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
         if !config.enabled { return out }
         let ready: u64 = std.sync.Shared.with_mutex(cache_ready, { v => v })
-        if ready == 0u64 {
-            let extra: Vec<writ.core.ToolSpec> = std.sync.Shared.with_mutex(conns, { mut pool =>
+        let now: u64 = std.sys.Clock.now()
+        let retry_at: u64 = std.sync.Shared.with_mutex(cache_retry_at, { v => v })
+        if ready == 0u64 && now >= retry_at {
+            let attempt: (Vec<writ.core.ToolSpec>, bool) = std.sync.Shared.with_mutex(conns, { mut pool =>
                 let listed: Vec<writ.core.ToolSpec> = []
+                let all_ok = true
                 for srv in load_config(config.config_path) {
                     let idx: i64 = pool_find(pool, srv.name)
                     if idx < 0i64 {
-                        if start_conn(srv, config.cwd) is .Some(c) {
-                            pool.push(move c)
-                            idx = (pool.len() - 1u64).to_i64()
+                        match start_conn(srv, config.cwd, ms_to_ns(config.init_timeout_ms, INIT_TIMEOUT_NS)) {
+                            .Some(c) => {
+                                pool.push(move c)
+                                idx = (pool.len() - 1u64).to_i64()
+                            },
+                            .None => {
+                                all_ok = false
+                                continue
+                            },
                         }
                     }
                     if idx >= 0i64 {
-                        let i = idx.to_u64()
-                        let tools: Vec<writ.core.ToolSpec> = conn_list_tools(mut pool[i])
-                        for t in move tools { listed.push(t.clone()) }
+                        match conn_list_tools(mut pool[idx.to_u64()], ms_to_ns(config.list_timeout_ms, LIST_TIMEOUT_NS)) {
+                            .Some(tools) => {
+                                for t in move tools { listed.push(t) }
+                            },
+                            .None => {
+                                warn("tools/list failed for MCP server ${srv.name}; will reconnect on retry")
+                                all_ok = false
+                                pool_remove_abort(mut pool, idx.to_u64())
+                            },
+                        }
                     }
                 }
-                listed
+                (listed, all_ok)
             })
+            let extra = attempt.0
+            let all_ok = attempt.1
             let _ = std.sync.Shared.with_mutex(cache_specs, { mut saved =>
                 saved.clear()
                 for s in extra { saved.push(s.clone()) }
             })
-            let _ = std.sync.Shared.with_mutex(cache_ready, { mut v => v = 1u64 })
+            let _ = std.sync.Shared.with_mutex(cache_ready, { mut v => v = if all_ok { 1u64 } else { 0u64 } })
+            let next_retry: u64 = if all_ok { 0u64 } else { std.sys.Clock.now() + backoff_ns(config.retry_backoff_ms) }
+            let _ = std.sync.Shared.with_mutex(cache_retry_at, { mut v => v = next_retry })
         }
         let cached: Vec<writ.core.ToolSpec> = std.sync.Shared.with_mutex(cache_specs, { saved => saved.clone() })
         for s in move cached { out.push(s) }
@@ -455,26 +442,33 @@ pub layer McpTools(move config: McpConfig): writ.core.Tools needs { writ.core.To
         let .Some((server_name, tool_name)) = parsed else {
             return writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "invalid MCP tool name", is_error: true }
         }
+        let servers = load_config(config.config_path)
+        let target: Option<McpServerSpec> = Option.None
+        for srv in move servers {
+            if srv.name == server_name { target = .Some(srv); break }
+        }
+        let .Some(spec) = target else {
+            return writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "MCP server not found: ${server_name}", is_error: true }
+        }
         let arguments: str = if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments.clone() }
         let outcome: Option<Option<str>> = std.sync.Shared.with_mutex(conns, { mut pool =>
             let idx: i64 = pool_find(pool, server_name)
             if idx < 0i64 {
-                let servers = load_config(config.config_path)
-                for srv in servers {
-                    if srv.name == server_name {
-                        if start_conn(srv, config.cwd) is .Some(c) {
-                            pool.push(move c)
-                            idx = (pool.len() - 1u64).to_i64()
-                        }
-                    }
+                if start_conn(spec, config.cwd, ms_to_ns(config.init_timeout_ms, INIT_TIMEOUT_NS)) is .Some(c) {
+                    pool.push(move c)
+                    idx = (pool.len() - 1u64).to_i64()
                 }
             }
             if idx < 0i64 { return Option.None }
-            let i = idx.to_u64()
-            Option.Some(conn_call_tool(mut pool[i], tool_name.clone(), arguments.clone()))
+            let result: Option<str> = conn_call_tool(mut pool[idx.to_u64()], tool_name.clone(), arguments.clone(), ms_to_ns(config.call_timeout_ms, CALL_TIMEOUT_NS))
+            if result is .None {
+                // Drop broken/expired sessions so the next call or specs() reconnects cleanly.
+                pool_remove_abort(mut pool, idx.to_u64())
+            }
+            Option.Some(result)
         })
         if outcome is .None {
-            return writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "MCP server not found: ${server_name}", is_error: true }
+            return writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "MCP server ${server_name} failed to connect", is_error: true }
         }
         let inner: Option<str> = match outcome {
             .Some(v) => v,
@@ -483,6 +477,8 @@ pub layer McpTools(move config: McpConfig): writ.core.Tools needs { writ.core.To
         if inner is .Some(text) {
             return writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: text, is_error: text.starts_with("MCP error:") }
         }
-        writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "MCP server ${server_name} returned no result", is_error: true }
+        let _ = std.sync.Shared.with_mutex(cache_ready, { mut v => v = 0u64 })
+        let _ = std.sync.Shared.with_mutex(cache_retry_at, { mut v => v = 0u64 })
+        writ.core.ToolResult { call_id: call.id.clone(), name: call.name.clone(), content: "MCP server ${server_name} returned no result (connection closed or timed out)", is_error: true }
     }
 }

@@ -1,9 +1,9 @@
-/// `writ.mcp`: minimal stdio MCP client plugin (tools/list + tools/call per call).
+/// `writ.mcp`: stdio MCP client plugin with persistent per-server connections and tool caching.
 Package {
     name: "writ.mcp"
     version: "0.1.0"
-    caps: [.Fs, .Process, .Clock]
-    test_caps: [.Fs, .Process, .Clock]
+    caps: [.Fs, .Process, .Clock, .Stdio]
+    test_caps: [.Fs, .Process, .Clock, .Stdio]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
     ]

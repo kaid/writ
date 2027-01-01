@@ -2334,10 +2334,10 @@ fn Engine.exec_step(mut e: Engine, mut task: Task, ins: Instr) -> StepResult fai
                 }
                 .Str(_) => {
                     let s: str = e.heap.str_of(id)
-                    if idx >= s.len() {
+                    if idx >= utf8_char_count(s) {
                         mut_done = true
                     } else {
-                        let one: str = s[idx..idx + 1u64].clone()
+                        let one: str = utf8_char_at(s, idx)
                         mut_next = e.heap.str_value(one)?
                     }
                 }
@@ -3014,10 +3014,12 @@ fn Engine.combi_start(mut e: Engine, kind: u32, src: Value) -> Value fails { Fau
                 let s: str = e.heap.str_of(id)
                 let i = 0u64
                 while i < s.len() {
-                    let ch: str = s[i..i + 1u64].clone()
+                    let w: u64 = utf8_char_len(s.byte(i))
+                    let end: u64 = if i + w > s.len() { s.len() } else { i + w }
+                    let ch: str = s[i..end].clone()
                     let sv: Value = e.str_val(ch)?
                     items.push(sv)
-                    i += 1u64
+                    i = end
                 }
             }
             _ => { valid = false }
@@ -3529,6 +3531,7 @@ fn json_quote(s: str) -> str {
     let i = 0u64
     while i < s.len() {
         let b: u8 = s.byte(i)
+        let w: u64 = utf8_char_len(b)
         if b == 34u8 { out.push("\\\"") }
         else if b == 92u8 { out.push("\\\\") }
         else if b == 8u8 { out.push("\\b") }
@@ -3543,9 +3546,10 @@ fn json_quote(s: str) -> str {
             out.push(hex[hi..hi + 1u64].clone())
             out.push(hex[lo..lo + 1u64].clone())
         } else {
-            out.push(s[i..i + 1u64].clone())
+            let end: u64 = if i + w > s.len() { s.len() } else { i + w }
+            out.push(s[i..end].clone())
         }
-        i += 1u64
+        i += w
     }
     out.push("\"")
     out
