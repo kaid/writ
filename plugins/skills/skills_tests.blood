@@ -103,3 +103,12 @@ test "skills turn context appends top summaries after memory overlay" {
         }
     }
 }
+
+test "skills turn context ignores generic prompt words to avoid irrelevant catalog pollution" {
+    provide { writ.core.NoTurnContext, FakeSkillList } {
+        provide { SkillsTurnContext(3u64) } {
+            let patch = writ.core.TurnContext.for_turn(writ.core.TurnContextRequest { cwd: "/proj", query: "skills context help" })
+            assert patch.messages.len() == 0u64
+        }
+    }
+}

@@ -518,16 +518,38 @@ pub layer LocalSkills(move cfg: SkillsConfig): writ.core.Skills needs { writ.cor
     fn usage_stats() -> Vec<writ.core.SkillStat> { writ.core.SkillStore.usage_stats() }
 }
 
+fn clip_skill_text(text: str, max_bytes: u64) -> str {
+    let s: str = text.trim()
+    if s.len() <= max_bytes { return s.clone() }
+    "${s[0u64..s.floor_char_boundary(max_bytes)].clone()}…"
+}
+
+fn auto_skill_query(query: str) -> str {
+    // Generic English words in a prompt should not pull unrelated skill summaries into every
+    // turn (e.g. asking "how do skills affect context?" must not auto-expose create-skill).
+    let keep: Vec<str> = []
+    for raw in query.split(" ") {
+        let w: str = raw.trim()
+        if w.len() == 0u64 { continue }
+        let l: str = std.text.ascii_lower_str(w)
+        let generic: bool = l == "a" || l == "an" || l == "the" || l == "and" || l == "or" || l == "to" || l == "of" || l == "in" || l == "on" || l == "is" || l == "it" || l == "for" || l == "from" || l == "with" || l == "about" || l == "into" || l == "can" || l == "should" || l == "not" || l == "are" || l == "you" || l == "your" || l == "do" || l == "does" || l == "please" || l == "use" || l == "using" || l == "when" || l == "how" || l == "what" || l == "help" || l == "context" || l == "skill" || l == "skills"
+        if !generic { keep.push(w.clone()) }
+    }
+    std.text.join(keep, " ")
+}
+
 pub layer SkillsTurnContext(move max_skills: u64): writ.core.TurnContext needs { writ.core.TurnContext, writ.core.Skills } {
     fn for_turn(req: writ.core.TurnContextRequest) -> writ.core.TurnContextPatch {
         let inner = writ.core.TurnContext.for_turn(writ.core.TurnContextRequest { cwd: req.cwd.clone(), query: req.query.clone() })
         let limit: u64 = if max_skills == 0u64 { 3u64 } else { max_skills }
-        let result = writ.core.Skills.search(writ.core.SkillQuery { query: req.query.clone(), cwd: req.cwd.clone(), actor: "model", session_id: "", limit, record_exposure: true })
+        let relevant_query: str = auto_skill_query(req.query)
+        if relevant_query.len() == 0u64 { return inner }
+        let result = writ.core.Skills.search(writ.core.SkillQuery { query: relevant_query.clone(), cwd: req.cwd.clone(), actor: "model", session_id: "", limit, record_exposure: true })
         if result.skills.len() == 0u64 { return inner }
         let body: str = "<available_skills note=\"Summaries only. Call skills.load({name}) in Code Mode before acting on a matching skill; do not infer instructions from summaries.\">\n"
         for sk in result.skills {
-            body.push("- `${sk.name}`: ${sk.description}")
-            if sk.when_to_use.len() > 0u64 { body.push(" (when: ${sk.when_to_use})") }
+            body.push("- `${sk.name}`: ${clip_skill_text(sk.description, 360u64)}")
+            if sk.when_to_use.len() > 0u64 { body.push(" (when: ${clip_skill_text(sk.when_to_use, 160u64)})") }
             body.push("\n")
         }
         body.push("</available_skills>")
