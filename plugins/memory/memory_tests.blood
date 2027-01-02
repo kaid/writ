@@ -141,3 +141,17 @@ test "conflicting memory is quarantined until trusted human accepts and TurnCont
         }
     }
 }
+
+test "auto context reserves slots for user preferences alongside project constraints" {
+    let items: Vec<writ.core.MemoryItem> = []
+    for i in 1..7u64 {
+        items.push(writ.core.MemoryItem { id: "p${i}", scope_kind: "project", cwd: "/work", kind: "constraint", content: "project rule ${i}", updated_at_ns: 1000u64 + i })
+    }
+    items.push(writ.core.MemoryItem { id: "u1", scope_kind: "user", kind: "preference", content: "always answer in Chinese", updated_at_ns: 10u64 })
+    items.push(writ.core.MemoryItem { id: "u2", scope_kind: "user", kind: "constraint", content: "ask before restarting user processes", updated_at_ns: 20u64 })
+    let got = auto_items(items, writ.core.MemoryAutoRequest { cwd: "/work", limit: 5u64 })
+    assert got.len() == 5u64
+    let user_count = 0u64
+    for it in got { if it.scope_kind == "user" { user_count += 1u64 } }
+    assert user_count == 2u64
+}

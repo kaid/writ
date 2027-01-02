@@ -27,7 +27,8 @@ timer while keeping manual commands and read-only retrieval active.
 ## How the model sees memory
 
 - **Automatic turn context**: each user turn queries `Memory.auto_context` once and injects at most
-  5 active project/user preferences or constraints (default cap 2400 bytes). `DefaultLoop` inserts
+  5 active project/user preferences or constraints (default cap 2400 bytes), reserving up to two slots
+for cross-project `user` rules so project constraints cannot crowd out language/safety preferences. `DefaultLoop` inserts
   them in a temporary copy of `ModelRequest.messages` immediately before the user's prompt. They
   are never appended to `SessionStore`, never shown as fake user bubbles and never fed into
   compaction/summarization. Quarantined and superseded items are excluded.

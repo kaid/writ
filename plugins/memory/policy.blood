@@ -285,38 +285,44 @@ pub fn search_items(items: Vec<writ.core.MemoryItem>, q: writ.core.MemoryQuery) 
     out
 }
 
+fn sort_items_recent(mut list: Vec<writ.core.MemoryItem>) {
+    let i = 1u64
+    while i < list.len() {
+        let cur: writ.core.MemoryItem = list[i].clone()
+        let j = i
+        while j > 0u64 && list[j - 1u64].updated_at_ns < cur.updated_at_ns {
+            list[j] = list[j - 1u64].clone()
+            j -= 1u64
+        }
+        list[j] = cur.clone()
+        i += 1u64
+    }
+}
+
 pub fn auto_items(items: Vec<writ.core.MemoryItem>, req: writ.core.MemoryAutoRequest) -> Vec<writ.core.MemoryItem> {
-    let pool: Vec<writ.core.MemoryItem> = []
+    let project_pool: Vec<writ.core.MemoryItem> = []
+    let user_pool: Vec<writ.core.MemoryItem> = []
     for item in items {
         if item.status != "active" { continue }
         if item.kind != "preference" && item.kind != "constraint" { continue }
-        let in_scope: bool = item.scope_kind == "user" || (item.scope_kind == "project" && item.cwd == req.cwd)
-        if in_scope { pool.push(item.clone()) }
+        if item.scope_kind == "user" { user_pool.push(item.clone()) }
+        else if item.scope_kind == "project" && item.cwd == req.cwd { project_pool.push(item.clone()) }
     }
-    // Prefer project-specific, user-evidence-backed and recently updated rules.
-    let sorted: Vec<writ.core.MemoryItem> = []
-    for p in pool { sorted.push(p.clone()) }
-    let i = 1u64
-    while i < sorted.len() {
-        let cur: writ.core.MemoryItem = sorted[i].clone()
-        let j = i
-        while j > 0u64 {
-            let prev: writ.core.MemoryItem = sorted[j - 1u64].clone()
-            let cur_proj: i64 = if cur.scope_kind == "project" { 1i64 } else { 0i64 }
-            let prev_proj: i64 = if prev.scope_kind == "project" { 1i64 } else { 0i64 }
-            if prev_proj > cur_proj { break }
-            if prev_proj == cur_proj && prev.updated_at_ns >= cur.updated_at_ns { break }
-            sorted[j] = prev.clone()
-            j -= 1u64
-        }
-        sorted[j] = cur.clone()
-        i += 1u64
-    }
+    sort_items_recent(mut project_pool)
+    sort_items_recent(mut user_pool)
+    let limit: u64 = if req.limit == 0u64 { 6u64 } else { req.limit }
+    // Reserve up to two slots for cross-project user rules so project constraints cannot crowd
+    // out durable preferences such as language/safety/memory-maintenance style.
+    let user_reserve: u64 = if user_pool.len() > 0u64 && limit > 2u64 { std.num.min<u64>(2u64, limit - 1u64) } else { 0u64 }
+    let project_cap: u64 = limit - user_reserve
+    let ordered: Vec<writ.core.MemoryItem> = []
+    for i in 0..std.num.min<u64>(project_pool.len(), project_cap) { ordered.push(project_pool[i].clone()) }
+    for u in user_pool { if ordered.len() < limit { ordered.push(u.clone()) } }
+    for i in project_cap..project_pool.len() { if ordered.len() < limit { ordered.push(project_pool[i].clone()) } }
     let out: Vec<writ.core.MemoryItem> = []
     let used_bytes = 0u64
     let max_bytes: u64 = if req.max_bytes == 0u64 { 2400u64 } else { req.max_bytes }
-    let limit: u64 = if req.limit == 0u64 { 6u64 } else { req.limit }
-    for item in sorted {
+    for item in ordered {
         if out.len() >= limit { break }
         if used_bytes + item.content.len() + item.condition.len() + 32u64 > max_bytes { continue }
         used_bytes += item.content.len() + item.condition.len() + 32u64
