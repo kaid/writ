@@ -157,9 +157,7 @@ before releasing channels and shared flags.
   list below the prompt; `↑↓` moves the selection, `Tab` completes it, and `Enter` applies and
   runs the highlighted match (the first match by default) when the command name is unfinished.
   Only whitelisted commands are dispatched (other `/...` input, such as an absolute path, is a
-  normal prompt). Admin helper `/hide-range <fromSeq> <toSeq>` appends a projection `shadow_event`
-  in-process (raw log preserved) to hide a noisy event range immediately; offline sessions can use
-  `writ hide-range <session-id|path> <from> <to>` only while that session is not open in another Writ.
+  normal prompt).
 - **Panels below the prompt**: `/model`, `/effort`, `/sessions` and `/jobs` open a panel directly
   under the input row (pi-style, not a floating overlay) with `↑↓`/`jk` selection (also
   `PgUp`/`PgDn` and mouse wheel), `Enter` to act, `Ctrl+N` for a new session in the searchable sessions panel,

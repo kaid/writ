@@ -2601,25 +2601,3 @@ test "promote_job_notice coalesces many pending job notices into one wakeup prom
         assert st.next_step[0].message.source == "steer"
     }
 }
-
-test "pending hide-range shadows messages from projection without deleting raw log" {
-    provide { writ.core.MemorySession, std.sys.Clock = std.sys.Clock.Live } {
-        for i in 1..5u64 {
-            writ.core.SessionStore.append(writ.core.Message { role: .User, content: "user-${i}" })
-        }
-        let jobs = std.sync.Channel.new<Job>(2)
-        let sink = jobs.sink()
-        let state = State { cwd: "/work", input: tui.TextInputState.multiline() }
-        state.input.set_text("/hide-range 2 3")
-        assert on_event(mut state, key(terminal.KEY_ENTER), b"", sink) is .Redraw
-        assert state.pending_hide_range == "2 3"
-        apply_pending_hide_range(mut state)
-        let active = writ.core.SessionStore.messages()
-        assert active.len() == 2u64
-        assert active[0].content == "user-1" && active[1].content == "user-4"
-        assert writ.core.SessionStore.events().len() == 5u64 + 1u64
-        assert state.entries.len() == 2u64
-        std.sync.Sink.release(move sink)
-        let _ = std.sync.Channel.into_vec<Job>(move jobs)
-    }
-}
