@@ -416,3 +416,13 @@ Idle job notices are promoted with `promote_job_notice`: all pending `source: "j
 combined cap 16 KiB). This preserves the "one wakeup prompt" intent—`Inbox.claim(.NextTurn)` also
 claims the `next_step` queue, so promoting only one item used to let the first wake sweep up to a
 dozen stale job notices into a burst of `role: user` history entries.
+
+### Control plane vs turn worker
+
+The TUI main worker is a lightweight dispatcher. Model/effort/provider/job-board commands are
+handled immediately there even while a turn is streaming; only agent-lifecycle jobs (Wake,
+Resume/NewSession/Compact/Rewind/SetApprovalMode) are forwarded to a separate sequential turn
+worker running `AgentLoop`. `/model` returns cached choices immediately and requests a catalog
+refresh through a non-blocking channel handled by its own worker, so a slow network refresh
+cannot stall `/model` selection or Ctrl-T effort cycling. All auxiliary workers block on
+channels/sleep and do not poll or spin while idle.

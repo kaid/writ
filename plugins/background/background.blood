@@ -716,8 +716,13 @@ priv fn history_slot_from_canonical(r: writ.core.JobRecord, ev: writ.core.JobEve
     (slot, record_of(info, r.pid, r.log_path, r.read_cursor))
 }
 
+fn persisted_job_seed() -> Vec<writ.core.JobRecord> needs { writ.core.JobMetadataStore } {
+    writ.core.JobMetadataStore.list("")
+}
+
 pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.JobMetadataStore, writ.core.SessionStore, writ.core.Inbox, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let state: std.sync.Shared<std.sync.Mutex<RegState>> = std.sync.Shared.new_mutex<RegState>(RegState {})
+    let persisted_seed: Vec<writ.core.JobRecord> = persisted_job_seed()
     defer release_state(move state);
 
     fn available() -> bool { config.enabled }
@@ -725,7 +730,6 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
     fn register(kind: str, label: str, owner: str, attached: bool, durability: str, log_path: str) -> Option<str> {
         if !config.enabled { return Option.None }
         let started: u64 = now_ms()
-        let persisted_jobs: Vec<writ.core.JobRecord> = writ.core.JobMetadataStore.list("")
         let id_opt: Option<str> = std.sync.Shared.with_mutex(state, { mut st =>
             let existing: Vec<JobSlot> = st.slots.clone()
             let max_ord: u64 = 0u64
@@ -744,7 +748,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                     }
                 }
             }
-            for r in persisted_jobs {
+            for r in persisted_seed {
                 if r.kind == kind {
                     let start: u64 = kind.len() + 1u64
                     if r.id.len() > start {

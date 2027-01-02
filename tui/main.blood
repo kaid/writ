@@ -4990,6 +4990,10 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     let initial_approval: u64 = approval_mode_to_num(profile.approval)
     let memory_jobs = std.sync.Channel.unbounded<Job>()
     let memory_job_sink = memory_jobs.sink()
+    let agent_jobs = std.sync.Channel.unbounded<Job>()
+    let agent_job_sink = agent_jobs.sink()
+    let model_refresh_ch = std.sync.Channel.unbounded<bool>()
+    let model_refresh_sink = model_refresh_ch.sink()
     let status = 0i32
     scope {
         if resume_picker {
@@ -4997,7 +5001,114 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         }
         // Adopt durable job records left by an earlier process (orphan listing / settle / prune).
         let _ = writ.core.Jobs.recover(writ.core.SessionControl.current_id())
+        // Control plane stays responsive while the turn worker is blocked in a model/tool call:
+        // model/effort/provider/job-board commands are handled here; only agent-lifecycle jobs
+        // are forwarded to the sequential turn worker.
         let worker = fork {
+            let lang: str = worker_lang.clone()
+            let going = true
+            while going {
+                let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                match job {
+                    .ListModels => {
+                        let cached = writ.core.ModelSwitch.choices()
+                        let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: cached })
+                        let _ = model_refresh_sink.send(true)
+                        let _ = waker.wake()
+                    },
+                    .ListProviders => {
+                        let providers = writ.core.ModelSwitch.providers()
+                        let _ = ui_sink.send(UiMsg.ProvidersLoaded { providers })
+                        let _ = waker.wake()
+                    },
+                    .SetProvider { provider } => {
+                        let ok: bool = writ.core.ModelSwitch.select_provider(provider)
+                        if ok {
+                            writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
+                            writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
+                            writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
+                            let label: str = writ.core.ModelSwitch.current()
+                            let _ = ui_sink.send(UiMsg.ModelChanged { model: label.clone(), message: tf1(lang, "notice.provider_set", label), context_window: writ.core.ModelSwitch.context_window() })
+                        } else {
+                            let _ = ui_sink.send(UiMsg.Notice { text: tf1(lang, "notice.provider_unknown", provider) })
+                        }
+                        let _ = waker.wake()
+                    },
+                    .ListEfforts => {
+                        let efforts = writ.core.ModelSwitch.efforts()
+                        let current: str = writ.core.ModelSwitch.current_effort()
+                        let _ = ui_sink.send(UiMsg.EffortsLoaded { efforts, current })
+                        let _ = waker.wake()
+                    },
+                    .SetEffort { effort } => {
+                        let ok: bool = writ.core.ModelSwitch.select_effort(effort)
+                        if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
+                        let label: str = writ.core.ModelSwitch.current()
+                        let actual: str = writ.core.ModelSwitch.current_effort()
+                        let message: str = if actual == effort {
+                            tf1(lang, "notice.effort_set", actual)
+                        } else {
+                            tf1(lang, "notice.effort_unknown", effort)
+                        }
+                        let _ = ui_sink.send(UiMsg.EffortChanged { effort: actual, label, message })
+                        let _ = waker.wake()
+                    },
+                    .CycleEffort => {
+                        let efforts = writ.core.ModelSwitch.efforts()
+                        if efforts.len() > 0u64 {
+                            let current: str = writ.core.ModelSwitch.current_effort()
+                            let idx = 0u64
+                            for i in 0..efforts.len() { if efforts[i] == current { idx = i } }
+                            let next: str = efforts[(idx + 1u64) % efforts.len()].clone()
+                            let _ = writ.core.ModelSwitch.select_effort(next)
+                            writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
+                        }
+                        let label: str = writ.core.ModelSwitch.current()
+                        let actual: str = writ.core.ModelSwitch.current_effort()
+                        let _ = ui_sink.send(UiMsg.EffortCycled { effort: actual, label })
+                        let _ = waker.wake()
+                    },
+                    .SetModel { spec } => {
+                        let ok: bool = writ.core.ModelSwitch.select(spec)
+                        if ok { writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort()) }
+                        writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
+                        writ.core.AgentLoop.set_output_reserve(writ.core.ModelSwitch.output_reserve())
+                        let label: str = writ.core.ModelSwitch.current()
+                        let msg: str = if ok {
+                            tf1(lang, "notice.model_set", label)
+                        } else {
+                            tf1(lang, "notice.model_unknown", spec)
+                        }
+                        let _ = ui_sink.send(UiMsg.ModelChanged { model: label, message: msg, context_window: writ.core.ModelSwitch.context_window() })
+                        let _ = waker.wake()
+                    },
+                    .ListJobs => {
+                        let owner: str = writ.core.SessionControl.current_id()
+                        let board = writ.core.Jobs.list(owner)
+                        let tails = job_tails(board)
+                        let _ = ui_sink.send(UiMsg.JobsLoaded { jobs: board, tails })
+                        let _ = waker.wake()
+                    },
+                    .KillJob { id } => {
+                        let ok: bool = match writ.core.Jobs.kill(id, "") {
+                            .Requested => true,
+                            .AlreadyFinished => false,
+                            .Unknown => false,
+                        }
+                        let text: str = if ok { tf1(lang, "notice.kill_requested", id) } else { tf1(lang, "notice.kill_failed", id) }
+                        let _ = ui_sink.send(UiMsg.Notice { text })
+                        let owner: str = writ.core.SessionControl.current_id()
+                        let board = writ.core.Jobs.list(owner)
+                        let _ = ui_sink.send(UiMsg.JobsLoaded { jobs: board })
+                        let _ = waker.wake()
+                    },
+                    other => {
+                        let _ = agent_job_sink.send(other)
+                    },
+                }
+            }
+        }
+        let turn_worker = fork {
             let lang: str = worker_lang.clone()
             let worker_flag = cancel_flag.share()
             let worker_busy = busy_flag.share()
@@ -5005,7 +5116,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
             defer std.sync.Shared.release_atomic(move worker_flag);
             defer std.sync.Shared.release_atomic(move worker_busy);
             loop {
-                let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                let job = try { agent_jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
                 match job {
                     .MemoryMaintain { .. } => (), .ListMemoryReports => (), .MemoryDecide { .. } => (),
                     .SetApprovalMode { mode } => {
@@ -5576,6 +5687,16 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 }
             }
         }
+        let model_refresher = fork {
+            let going = true
+            while going {
+                let requested: bool = try { model_refresh_ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+                if !requested { going = false; continue }
+                let refreshed = writ.core.ModelSwitch.refresh_choices()
+                let _ = ui_sink.send(UiMsg.ModelsLoaded { choices: refreshed })
+                let _ = waker.wake()
+            }
+        }
         status = tui.run(mut rt, mut state, config, wake, inbox,
             { mut s, mut v =>
                 if s.wake_budget_refill {
@@ -5661,11 +5782,15 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         // for the model to finish its answer.
         request_cancel(cancel_flag)
         std.sync.Channel.close(jobs)
+        std.sync.Channel.close(agent_jobs)
+        std.sync.Channel.close(model_refresh_ch)
         std.sync.Channel.close(approval_ch)
         std.sync.Channel.close(memory_jobs)
         std.tasks.Task.cancel(move memory_worker)
         std.tasks.Task.cancel(move memory_timer)
         std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move turn_worker)
+        std.tasks.Task.cancel(move model_refresher)
         std.tasks.Task.cancel(move poller)
         std.tasks.Task.cancel(move runner)
         // tui.run has already closed the terminal host (restoring screen/cursor). Clear the Rex
@@ -5673,6 +5798,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         clear_activity(activity_enabled)
     }
     std.sync.Sink.release(job_sink)
+    std.sync.Sink.release(agent_job_sink)
+    std.sync.Sink.release(model_refresh_sink)
     std.sync.Sink.release(ui_sink)
     std.sync.Sink.release(poll_sink)
     std.sync.Sink.release(approval_sink)
@@ -5685,6 +5812,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     terminal.WakeChannel.close(move wake)
     std.sync.Channel.release(inbox)
     std.sync.Channel.release(jobs)
+    std.sync.Channel.release(agent_jobs)
+    std.sync.Channel.release(model_refresh_ch)
     std.sync.Channel.release(approval_ch)
     std.sync.Channel.release(memory_jobs)
     if profile.session != "memory" {
