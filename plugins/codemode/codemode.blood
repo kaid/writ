@@ -170,6 +170,20 @@ const memory = {
     return r;
   },
 };
+const skills = {
+  search: async (q, opts) => {
+    const p = (typeof q === 'string') ? Object.assign({ query: q }, opts || {}) : (q || {});
+    const r = JSON.parse(await __host('skills_search', p));
+    if (r && r.error) throw new Error(r.error);
+    return r;
+  },
+  load: async (name, opts) => {
+    const p = (typeof name === 'string') ? Object.assign({ name }, opts || {}) : (name || {});
+    const r = JSON.parse(await __host('skills_load', p));
+    if (r && r.error) throw new Error(r.error);
+    return r;
+  },
+};
 let __ret;
 try { __ret = await (async () => {
 "##
@@ -185,7 +199,7 @@ return __out.join('\n');
 })()
 "##
 
-pub const CODEMODE_DESC: str = r#"Run JavaScript in a crimsonjs sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. Preloaded read-only history recall: use recall.search({query,limit,scope:"project"|"all"|"current",session_id,exclude_current,include_tools:false}) and recall.context({session_id,path,seq,before,after,max_chars}). Use recall when the user refers to prior discussions/decisions or after compaction; for fuzzy memories try several wording variants, then verify hits with context and treat them as historical evidence (cite session_id/seq), not current truth. Curated memory: await memory.search({query,scope,kind,limit}) (read-only). `code` is a bare async function body."#
+pub const CODEMODE_DESC: str = r#"Run JavaScript in a crimsonjs sandbox to call tools/MCP lazily: await tools.<name>(args), searchTools, describeTool, describeNamespace, api, text/console/return. Preloaded read-only history recall: use recall.search({query,limit,scope:"project"|"all"|"current",session_id,exclude_current,include_tools:false}) and recall.context({session_id,path,seq,before,after,max_chars}). Use recall when the user refers to prior discussions/decisions or after compaction; for fuzzy memories try several wording variants, then verify hits with context and treat them as historical evidence (cite session_id/seq), not current truth. Curated memory: await memory.search({query,scope,kind,limit}) (read-only). Skills: await skills.search({query,limit}) (top matches) and await skills.load({name}) before following a matching skill's instructions; summaries are not instructions. `code` is a bare async function body."#
 pub const CODEMODE_PARAMS: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"Bare JavaScript async function body, e.g. const r = await searchTools('x'); return r; (not a function definition or `async () => ...` wrapper)."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."}},"required":["code"]}"#
 
 pub const CODEMODE_PARAMS_BACKGROUND: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"Bare JavaScript async function body, e.g. const r = await searchTools('x'); return r; (not a function definition or `async () => ...` wrapper)."},"timeout_ms":{"type":"number","description":"Optional wall-clock limit in milliseconds (default 60000)."},"max_output_chars":{"type":"number","description":"Optional output character cap (max 32768)."},"run_in_background":{"type":"boolean","description":"Queue the script as a background job and return its id at once; collect it with job_output, stop it with job_kill."}},"required":["code"]}"#
@@ -766,6 +780,37 @@ fn handle_recall_host(op: str, payload: str, config: CodeModeConfig) -> Option<s
     }
 }
 
+fn handle_skills_host(op: str, payload: str, config: CodeModeConfig) -> Option<str> needs { writ.core.Skills, writ.core.SessionControl } {
+    if op != "skills_search" && op != "skills_load" { return Option.None }
+    if config.allowlist.trim().len() > 0u64 && !tool_allowed(config.allowlist, "skills") {
+        return Option.Some(r#"{"error":"skills are not allowed by WRIT_CODEMODE_ALLOW (include skills)"}"#)
+    }
+    let sid: str = writ.core.SessionControl.current_id()
+    if op == "skills_search" {
+        let parsed: Result<writ.core.SkillQuery, std.json.Bad> = try { Result.Ok(std.json.decode<writ.core.SkillQuery>(payload)?) } catch { e => Result.Err(e) }
+        match parsed {
+            .Err(_) => Option.Some(r#"{"error":"invalid skills.search query object"}"#),
+            .Ok(q0) => {
+                let q = q0
+                q.cwd = config.cwd.clone(); q.actor = "model"; q.session_id = sid; q.record_exposure = true
+                Option.Some(std.json.encode<writ.core.SkillSearchResult>(writ.core.Skills.search(q)))
+            },
+        }
+    } else {
+        let parsed: Result<writ.core.SkillLoadRequest, std.json.Bad> = try { Result.Ok(std.json.decode<writ.core.SkillLoadRequest>(payload)?) } catch { e => Result.Err(e) }
+        match parsed {
+            .Err(_) => Option.Some(r#"{"error":"invalid skills.load request object"}"#),
+            .Ok(r0) => {
+                let req = r0
+                req.cwd = config.cwd.clone(); req.actor = "model"; req.session_id = sid
+                let res = writ.core.Skills.load(req)
+                if res.ok { Option.Some(std.json.encode<writ.core.SkillLoadResult>(res)) }
+                else { Option.Some(std.json.encode<writ.core.SkillLoadResult>(res)) }
+            },
+        }
+    }
+}
+
 fn handle_memory_host(op: str, payload: str, config: CodeModeConfig) -> Option<str> needs { writ.core.Memory } {
     if op != "memory_search" { return Option.None }
     // Curated memory read is separate from maintenance: model can search, never decide reports.
@@ -781,7 +826,7 @@ fn handle_memory_host(op: str, payload: str, config: CodeModeConfig) -> Option<s
     }
 }
 
-pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Recall, writ.core.Memory, writ.core.Jobs, writ.core.JobRunner, writ.core.SessionControl, std.sys.Clock } {
+pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Recall, writ.core.Memory, writ.core.Skills, writ.core.Jobs, writ.core.JobRunner, writ.core.SessionControl, std.sys.Clock } {
     let store_state: std.sync.Shared<std.sync.Mutex<Vec<StoreKv>>> = std.sync.Shared.new_mutex<Vec<StoreKv>>([])
     defer release_codemode_store(move store_state);
 
@@ -875,6 +920,8 @@ pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { wr
             }
         } else { "" }
         let out: str = clip_chars(run_script_cancellable(args.code, mem_limit, timeout_ms, { (op: str, payload: str) -> str => {
+                let skills_host: Option<str> = handle_skills_host(op, payload, config)
+                if skills_host is .Some(_) { return match skills_host { .Some(v) => v, .None => "{}" } }
                 let memory_host: Option<str> = handle_memory_host(op, payload, config)
                 if memory_host is .Some(_) {
                     return match memory_host { .Some(v) => v, .None => "{}" }

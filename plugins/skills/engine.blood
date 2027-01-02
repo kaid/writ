@@ -1,0 +1,487 @@
+namespace writ.skills
+
+pub struct SkillsConfig {
+    pub enabled: bool = true,
+    pub project_root: str = "",
+    pub user_writ: str = "",
+    pub user_agents: str = "",
+    pub provider: str = "filesystem",
+    pub max_catalog: u64 = 5u64,
+}
+
+struct RootSpec {
+    pub rank: u64 = 500u64,
+    pub source: str = "",
+    pub path: str = "",
+}
+
+struct RawSkill {
+    pub summary: writ.core.SkillSummary,
+    pub body: str = "",
+    pub rank: u64 = 500u64,
+}
+
+struct ScanOut {
+    pub skills: Vec<RawSkill> = [],
+    pub warnings: Vec<str> = [],
+    pub duplicates: Vec<str> = [],
+    pub complete: bool = true,
+}
+
+fn fnv_hex(text: str) -> str {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let hash = fnv_loop(text, 0u64, h)
+    let digits: str = "0123456789abcdef"
+    let bytes: Vec<u8> = []
+    for shift in 0..16u64 { bytes.push(digits.byte((hash >> ((15u64 - shift) * 4u64)) & 15u64)) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn fnv_loop(text: str, at: u64, acc: u64) -> u64 {
+    if at >= text.len() { return acc }
+    fnv_loop(text, at + 1u64, (acc ^ text.byte(at).to_u64()).wrapping_mul(0x100_0000_01B3u64))
+}
+
+fn is_kebab_name(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 { return false }
+    if s.byte(0u64) == '-' || s.byte(s.len() - 1u64) == '-' { return false }
+    let prev_dash = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+        if b == '-' && prev_dash { return false }
+        prev_dash = (b == '-')
+    }
+    true
+}
+
+fn parse_bool_strict(raw: str) -> Option<bool> {
+    let s: str = std.text.ascii_lower_str(raw.trim())
+    if s == "true" || s == "yes" || s == "on" || s == "1" { return Option.Some(true) }
+    if s == "false" || s == "no" || s == "off" || s == "0" { return Option.Some(false) }
+    Option.None
+}
+
+fn unquote(raw: str) -> str {
+    let s: str = raw.trim()
+    if s.len() >= 2u64 && ((s.byte(0u64) == '"' && s.byte(s.len() - 1u64) == '"') || (s.byte(0u64) == '\'' && s.byte(s.len() - 1u64) == '\'')) {
+        return s[1u64..s.len() - 1u64].trim().clone()
+    }
+    s.clone()
+}
+
+fn parse_list(raw: str) -> Vec<str> {
+    let s: str = raw.trim()
+    if !s.starts_with("[") || !s.ends_with("]") { return [] }
+    let inner: str = s[1u64..s.len() - 1u64].trim()
+    if inner.len() == 0u64 { return [] }
+    let out: Vec<str> = []
+    for part in inner.split(",") {
+        let v: str = unquote(part)
+        if v.len() > 0u64 && out.len() < 32u64 { out.push(v) }
+    }
+    out
+}
+
+fn find_punct(s: str, needle: u8) -> Option<u64> {
+    for i in 0..s.len() { if s.byte(i) == needle { return Option.Some(i) } }
+    Option.None
+}
+
+fn parse_skill_text(text0: str, path: str, source: str, rank: u64, provider: str) -> Option<RawSkill> {
+    let text: str = text0.replace("\r", "")
+    if !text.starts_with("---\n") { return Option.None }
+    let lines: Vec<str> = text.split("\n")
+    let close_line: i64 = -1i64
+    for i in 1u64..lines.len() {
+        if lines[i].trim() == "---" { close_line = i.to_i64(); break }
+    }
+    if close_line < 0i64 { return Option.None }
+    let name = ""
+    let desc = ""
+    let when = ""
+    let version = ""
+    let model_inv = true
+    let user_inv = true
+    let allowed: Vec<str> = []
+    let denied: Vec<str> = []
+    let requires_approval = false
+    let has_name = false
+    let has_desc = false
+    for i in 1u64..close_line.to_u64() {
+        let line: str = lines[i]
+        let t: str = line.trim()
+        if t.len() == 0u64 || t.starts_with("#") { continue }
+        let colon_opt = find_punct(t, ':')
+        if colon_opt is .None { continue }
+        let colon: u64 = match colon_opt { .Some(v) => v, .None => continue }
+        let key: str = t[0u64..colon].trim().clone()
+        let val: str = t[colon + 1u64..].trim().clone()
+        if key == "name" { name = unquote(val); has_name = true }
+        else if key == "description" { desc = unquote(val); has_desc = true }
+        else if key == "whenToUse" || key == "when_to_use" { when = unquote(val) }
+        else if key == "version" { version = unquote(val) }
+        else if key == "disable-model-invocation" {
+            let b = parse_bool_strict(val)
+            if b is .None { return Option.None }
+            model_inv = !(match b { .Some(v) => v, .None => false })
+        } else if key == "user-invocable" {
+            let b = parse_bool_strict(val)
+            if b is .None { return Option.None }
+            user_inv = match b { .Some(v) => v, .None => true }
+        } else if key == "allowed-tools" || key == "allowed_tools" { allowed = parse_list(val) }
+        else if key == "deny-tools" || key == "deny_tools" { denied = parse_list(val) }
+        else if key == "requires-approval" || key == "requires_approval" {
+            let b = parse_bool_strict(val)
+            if b is .None { return Option.None }
+            requires_approval = match b { .Some(v) => v, .None => false }
+        }
+    }
+    if !has_name || !has_desc || !is_kebab_name(name) || desc.len() == 0u64 || desc.len() > 1024u64 { return Option.None }
+    let body: str = ""
+    for i in (close_line.to_u64() + 1u64)..lines.len() {
+        body.push(lines[i].clone())
+        body.push("\n")
+    }
+    let norm_desc: str = std.text.join(desc.split(" "), " ")
+    let s = writ.core.SkillSummary {
+        name: name.clone(), description: norm_desc.clone(), when_to_use: when.clone(), source: source.clone(),
+        provider: provider.clone(), path: path.clone(), version, content_hash: fnv_hex(text0),
+        model_invocable: model_inv, user_invocable: user_inv, allowed_tools: allowed,
+        deny_tools: denied, requires_approval,
+    }
+    Option.Some(RawSkill { summary: s, body: body.trim().clone(), rank })
+}
+
+fn find_git_root(cwd0: str) -> str needs { std.sys.Fs } {
+    let cur: str = cwd0.clone()
+    while cur.len() > 1u64 && cur.ends_with("/") { cur = cur[0u64..cur.len() - 1u64].clone() }
+    while cur.len() > 1u64 {
+        let exists: bool = try { std.sys.Fs.exists("${cur}/.git")? } catch { std.sys.IoError { .. } => false }
+        if exists { return cur }
+        let idx: Option<u64> = rfind_slash(cur)
+        if idx is .None { break }
+        cur = cur[0u64..match idx { .Some(v) => v, .None => 0u64 }].clone()
+        if cur.len() == 0u64 { cur = "/" }
+    }
+    cwd0.clone()
+}
+
+fn rfind_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 1u64 {
+        i -= 1u64
+        if s.byte(i) == '/' { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn skills_config(cwd: str, enabled: bool) -> SkillsConfig needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.Env.var("HOME") ?? "."
+    SkillsConfig {
+        enabled, project_root: find_git_root(cwd),
+        user_writ: std.path.join(home, ".writ/skills"),
+        user_agents: std.path.join(home, ".agents/skills"),
+    }
+}
+
+fn root_specs(cfg: SkillsConfig) -> Vec<RootSpec> {
+    let out: Vec<RootSpec> = []
+    if cfg.project_root.len() > 0u64 {
+        out.push(RootSpec { rank: 100u64, source: "project-writ", path: std.path.join(cfg.project_root, ".writ/skills") })
+        out.push(RootSpec { rank: 200u64, source: "project-agents", path: std.path.join(cfg.project_root, ".agents/skills") })
+    }
+    if cfg.user_writ.len() > 0u64 { out.push(RootSpec { rank: 400u64, source: "user-writ", path: cfg.user_writ.clone() }) }
+    if cfg.user_agents.len() > 0u64 { out.push(RootSpec { rank: 500u64, source: "user-agents", path: cfg.user_agents.clone() }) }
+    out
+}
+
+fn read_skill_file(path: str, source: str, rank: u64, provider: str, mut warnings: Vec<str>, mut incomplete: bool) -> Option<RawSkill> needs { std.sys.Fs } {
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    if text is .None {
+        warnings.push("unreadable skill: ${path}")
+        incomplete = true
+        return Option.None
+    }
+    let parsed = parse_skill_text(match text { .Some(v) => v, .None => "" }, path, source, rank, provider)
+    if parsed is .None { warnings.push("invalid SKILL.md (frontmatter/name/description): ${path}") }
+    parsed
+}
+
+fn scan_skills(cfg: SkillsConfig) -> ScanOut needs { std.sys.Fs } {
+    let out = ScanOut {}
+    if !cfg.enabled { out.complete = false; return out }
+    for root in root_specs(cfg) {
+        let exists: bool = try { std.sys.Fs.exists(root.path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(root.path)?) } catch { std.sys.IoError { .. } => Option.None }
+        if entries is .None {
+            out.warnings.push("unreadable skill root: ${root.path}")
+            out.complete = false
+            continue
+        }
+        for e in match entries { .Some(v) => v, .None => [] } {
+            if e.name.starts_with(".") { continue }
+            if e.kind is .Dir {
+                let p: str = std.path.join(std.path.join(root.path, e.name), "SKILL.md")
+                let ex: bool = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+                if ex {
+                    if read_skill_file(p, root.source, root.rank, cfg.provider, mut out.warnings, mut out.complete) is .Some(sk) { out.skills.push(sk) }
+                }
+            } else if e.kind is .File && e.name.ends_with(".md") && e.name != "SKILL.md" {
+                let p: str = std.path.join(root.path, e.name)
+                if read_skill_file(p, root.source, root.rank, cfg.provider, mut out.warnings, mut out.complete) is .Some(sk) { out.skills.push(sk) }
+            }
+        }
+    }
+    // Deterministic priority: lower rank wins; same rank keeps lexical path order.
+    let i = 1u64
+    while i < out.skills.len() {
+        let cur: RawSkill = out.skills[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev: RawSkill = out.skills[j - 1u64].clone()
+            if prev.rank < cur.rank { break }
+            if prev.rank == cur.rank && prev.summary.path <= cur.summary.path { break }
+            out.skills[j] = prev.clone()
+            j -= 1u64
+        }
+        out.skills[j] = cur.clone()
+        i += 1u64
+    }
+    let winners: Vec<RawSkill> = []
+    let seen: Vec<str> = []
+    for sk in out.skills {
+        let dup: bool = for v in seen { if v == sk.summary.name { break true } } else { false }
+        if dup {
+            if !out.duplicates.contains(sk.summary.name) { out.duplicates.push(sk.summary.name.clone()) }
+        } else {
+            seen.push(sk.summary.name.clone())
+            winners.push(sk.clone())
+        }
+    }
+    out.skills = winners
+    out
+}
+
+fn split_terms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower: str = std.text.ascii_lower_str(text)
+    let chars: Vec<u32> = []
+    let offs: Vec<u64> = []
+    let pos = 0u64
+    for ch in lower.chars() {
+        let cp: u32 = ch
+        chars.push(cp); offs.push(pos)
+        if cp < 128u32 { pos += 1u64 } else if cp < 2048u32 { pos += 2u64 } else if cp < 65536u32 { pos += 3u64 } else { pos += 4u64 }
+    }
+    offs.push(lower.len())
+    let i = 0u64
+    while i < chars.len() {
+        let cp: u32 = chars[i]
+        if (cp >= 48u32 && cp <= 57u32) || (cp >= 97u32 && cp <= 122u32) {
+            let s = i
+            while i < chars.len() {
+                let c: u32 = chars[i]
+                if (c >= 48u32 && c <= 57u32) || (c >= 97u32 && c <= 122u32) { i += 1u64 } else { break }
+            }
+            let w: str = lower[offs[s]..offs[i]].clone()
+            if w.len() >= 2u64 && out.len() < 64u64 { push_term(mut out, w) }
+        } else if cp >= 0x3400u32 {
+            let s = i
+            while i < chars.len() && chars[i] >= 0x3400u32 { i += 1u64 }
+            let run = i - s
+            if run == 1u64 { push_term(mut out, lower[offs[s]..offs[s + 1u64]].clone()) }
+            else {
+                for k in s..(i - 1u64) { if out.len() < 64u64 { push_term(mut out, lower[offs[k]..offs[k + 2u64]].clone()) } }
+            }
+        } else { i += 1u64 }
+    }
+    out
+}
+
+fn push_term(mut out: Vec<str>, term: str) {
+    for old in out { if old == term { return } }
+    out.push(term.clone())
+}
+
+fn tokens_of(text: str) -> str {
+    std.text.join(split_terms(text), " ")
+}
+
+fn build_index_rows(skills: Vec<RawSkill>) -> Vec<writ.core.SkillIndexRow> {
+    let rows: Vec<writ.core.SkillIndexRow> = []
+    for sk in skills {
+        rows.push(writ.core.SkillIndexRow {
+            name: sk.summary.name.clone(), path: sk.summary.path.clone(), source: sk.summary.source.clone(), rank: sk.rank,
+            model_invocable: sk.summary.model_invocable, user_invocable: sk.summary.user_invocable,
+            summary_json: std.json.encode<writ.core.SkillSummary>(sk.summary.clone()),
+            name_tokens: tokens_of(sk.summary.name),
+            meta_tokens: tokens_of("${sk.summary.description} ${sk.summary.when_to_use}"),
+            body_tokens: tokens_of(sk.body), content_hash: sk.summary.content_hash.clone(),
+        })
+    }
+    rows
+}
+
+fn surface_allowed(s: writ.core.SkillSummary, actor: str) -> bool {
+    if actor == "model" { s.model_invocable }
+    else if actor == "user" { s.user_invocable }
+    else { true }
+}
+
+fn find_winner(skills: Vec<RawSkill>, name: str) -> Option<RawSkill> {
+    for sk in skills { if sk.summary.name == name { return Option.Some(sk.clone()) } }
+    Option.None
+}
+
+fn record_event(ev: writ.core.SkillUsageEvent) -> bool needs { writ.core.SkillStore } {
+    writ.core.SkillStore.record_usage(ev)
+}
+
+pub layer LocalSkills(move cfg: SkillsConfig): writ.core.Skills needs { writ.core.SkillStore, std.sys.Fs, std.sys.Clock } {
+    fn search(query: writ.core.SkillQuery) -> writ.core.SkillSearchResult {
+        if !cfg.enabled { return writ.core.SkillSearchResult { complete: false } }
+        let scan: ScanOut = scan_skills(cfg)
+        let rows: Vec<writ.core.SkillIndexRow> = build_index_rows(scan.skills)
+        let _ = writ.core.SkillStore.replace_index(rows)
+        let limit: u64 = if query.limit == 0u64 { 5u64 } else { std.num.min<u64>(query.limit, 20u64) }
+        let terms: Vec<str> = split_terms(query.query)
+        let picked: Vec<writ.core.SkillSummary> = []
+        if terms.len() == 0u64 {
+            let named: Vec<writ.core.SkillSummary> = []
+            for sk in scan.skills.clone() { if surface_allowed(sk.summary, query.actor) { named.push(sk.summary.clone()) } }
+            // Stable name order for empty browse queries.
+            let i = 1u64
+            while i < named.len() {
+                let cur: writ.core.SkillSummary = named[i].clone()
+                let j = i
+                while j > 0u64 && named[j - 1u64].name > cur.name { named[j] = named[j - 1u64].clone(); j -= 1u64 }
+                named[j] = cur.clone(); i += 1u64
+            }
+            for s in named { if picked.len() < limit { picked.push(s.clone()) } }
+        } else {
+            let scores: Vec<(str, u64, f64)> = []
+            for term in terms {
+                let hits: Vec<writ.core.SkillHit> = writ.core.SkillStore.search_token(term, limit * 4u64)
+                for h in hits {
+                    let idx: i64 = for i in 0..scores.len() { if scores[i].0 == h.name { break i.to_i64() } } else { -1i64 }
+                    if idx >= 0i64 {
+                        let cur = scores[idx.to_u64()].clone()
+                        scores[idx.to_u64()] = (cur.0, cur.1 + 1u64, cur.2 + (0.0 - h.score))
+                    } else { scores.push((h.name.clone(), 1u64, 0.0 - h.score)) }
+                }
+            }
+            let ranked: Vec<(str, u64, f64)> = scores.clone()
+            let i = 1u64
+            while i < ranked.len() {
+                let cur = ranked[i].clone()
+                let j = i
+                while j > 0u64 {
+                    let prev = ranked[j - 1u64].clone()
+                    if prev.1 > cur.1 || (prev.1 == cur.1 && prev.2 >= cur.2) { break }
+                    ranked[j] = prev.clone(); j -= 1u64
+                }
+                ranked[j] = cur.clone(); i += 1u64
+            }
+            for item in ranked {
+                if picked.len() >= limit { break }
+                match find_winner(scan.skills, item.0) {
+                    .Some(sk) => { if surface_allowed(sk.summary, query.actor) { picked.push(sk.summary.clone()) } },
+                    .None => (),
+                }
+            }
+        }
+        if query.record_exposure {
+            for sk in picked.clone() {
+                let _ = record_event(writ.core.SkillUsageEvent {
+                    time_ns: std.sys.Clock.now(), session_id: query.session_id.clone(), name: sk.name.clone(),
+                    event: "exposed", actor: query.actor.clone(), query: query.query.clone(), source: sk.source.clone(),
+                    chars: sk.description.len() + sk.when_to_use.len(), ok: true, detail: "search",
+                })
+            }
+            if picked.len() == 0u64 && query.query.trim().len() > 0u64 {
+                let _ = record_event(writ.core.SkillUsageEvent { time_ns: std.sys.Clock.now(), session_id: query.session_id.clone(), event: "search_miss", actor: query.actor.clone(), query: query.query.clone(), ok: true })
+            }
+        }
+        writ.core.SkillSearchResult { skills: picked, complete: scan.complete, warnings: scan.warnings, duplicate_names: scan.duplicates }
+    }
+
+    fn load(req: writ.core.SkillLoadRequest) -> writ.core.SkillLoadResult {
+        if !cfg.enabled { return writ.core.SkillLoadResult { ok: false, error: "skills disabled" } }
+        if !is_kebab_name(req.name) { return writ.core.SkillLoadResult { ok: false, error: "invalid skill name" } }
+        let scan: ScanOut = scan_skills(cfg)
+        let found = find_winner(scan.skills, req.name)
+        if found is .None {
+            let _ = record_event(writ.core.SkillUsageEvent { time_ns: std.sys.Clock.now(), session_id: req.session_id.clone(), name: req.name.clone(), event: "load_failed", actor: req.actor.clone(), ok: false, detail: "not found" })
+            return writ.core.SkillLoadResult { ok: false, error: "skill not found: ${req.name}" }
+        }
+        let sk: RawSkill = match found { .Some(v) => v, .None => return writ.core.SkillLoadResult { ok: false, error: "not found" } }
+        if req.actor == "model" && !sk.summary.model_invocable {
+            let _ = record_event(writ.core.SkillUsageEvent { time_ns: std.sys.Clock.now(), session_id: req.session_id.clone(), name: req.name.clone(), event: "load_failed", actor: req.actor.clone(), ok: false, detail: "not model-invocable" })
+            return writ.core.SkillLoadResult { ok: false, error: "skill is not available for model invocation: ${req.name}" }
+        }
+        if req.actor == "user" && !sk.summary.user_invocable {
+            let _ = record_event(writ.core.SkillUsageEvent { time_ns: std.sys.Clock.now(), session_id: req.session_id.clone(), name: req.name.clone(), event: "load_failed", actor: req.actor.clone(), ok: false, detail: "not user-invocable" })
+            return writ.core.SkillLoadResult { ok: false, error: "skill is not available for user invocation: ${req.name}" }
+        }
+        // Re-read body at load time; never trust stale indexed content.
+        let fresh: Option<str> = try { Option.Some(std.sys.Fs.read_text(sk.summary.path)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+        if fresh is .None {
+            let _ = record_event(writ.core.SkillUsageEvent { time_ns: std.sys.Clock.now(), session_id: req.session_id.clone(), name: req.name.clone(), event: "load_failed", actor: req.actor.clone(), ok: false, detail: "read failed" })
+            return writ.core.SkillLoadResult { ok: false, error: "failed to read skill: ${req.name}" }
+        }
+        let reparsed = parse_skill_text(match fresh { .Some(v) => v, .None => "" }, sk.summary.path, sk.summary.source, sk.rank, sk.summary.provider)
+        if reparsed is .None { return writ.core.SkillLoadResult { ok: false, error: "invalid skill definition after reload" } }
+        let now = match reparsed { .Some(v) => v, .None => return writ.core.SkillLoadResult { ok: false, error: "invalid" } }
+        if now.summary.name != req.name { return writ.core.SkillLoadResult { ok: false, error: "skill name changed while loading" } }
+        let def = writ.core.SkillDefinition {
+            name: now.summary.name.clone(), description: now.summary.description.clone(), when_to_use: now.summary.when_to_use.clone(),
+            source: now.summary.source.clone(), provider: now.summary.provider.clone(), path: now.summary.path.clone(),
+            resource_base: now.summary.path.clone(), version: now.summary.version.clone(), content_hash: now.summary.content_hash.clone(),
+            model_invocable: now.summary.model_invocable, user_invocable: now.summary.user_invocable,
+            allowed_tools: now.summary.allowed_tools.clone(), deny_tools: now.summary.deny_tools.clone(),
+            requires_approval: now.summary.requires_approval, content: now.body.clone(),
+        }
+        let _ = record_event(writ.core.SkillUsageEvent {
+            time_ns: std.sys.Clock.now(), session_id: req.session_id.clone(), name: def.name.clone(), event: "load", actor: req.actor.clone(), source: def.source.clone(), chars: def.content.len(), ok: true, detail: "ok",
+        })
+        writ.core.SkillLoadResult { ok: true, skill: def }
+    }
+
+    fn list(cwd: str, actor: str) -> writ.core.SkillSearchResult {
+        let _ = cwd
+        let scan: ScanOut = scan_skills(cfg)
+        let out: Vec<writ.core.SkillSummary> = []
+        for sk in scan.skills.clone() { if surface_allowed(sk.summary, actor) { out.push(sk.summary.clone()) } }
+        let i = 1u64
+        while i < out.len() {
+            let cur: writ.core.SkillSummary = out[i].clone(); let j = i
+            while j > 0u64 && out[j - 1u64].name > cur.name { out[j] = out[j - 1u64].clone(); j -= 1u64 }
+            out[j] = cur.clone(); i += 1u64
+        }
+        writ.core.SkillSearchResult { skills: out, complete: scan.complete, warnings: scan.warnings, duplicate_names: scan.duplicates }
+    }
+
+    fn usage_stats() -> Vec<writ.core.SkillStat> { writ.core.SkillStore.usage_stats() }
+}
+
+pub layer SkillsTurnContext(move max_skills: u64): writ.core.TurnContext needs { writ.core.TurnContext, writ.core.Skills } {
+    fn for_turn(req: writ.core.TurnContextRequest) -> writ.core.TurnContextPatch {
+        let inner = writ.core.TurnContext.for_turn(writ.core.TurnContextRequest { cwd: req.cwd.clone(), query: req.query.clone() })
+        let limit: u64 = if max_skills == 0u64 { 3u64 } else { max_skills }
+        let result = writ.core.Skills.search(writ.core.SkillQuery { query: req.query.clone(), cwd: req.cwd.clone(), actor: "model", session_id: "", limit, record_exposure: true })
+        if result.skills.len() == 0u64 { return inner }
+        let body: str = "<available_skills note=\"Summaries only. Call skills.load({name}) in Code Mode before acting on a matching skill; do not infer instructions from summaries.\">\n"
+        for sk in result.skills {
+            body.push("- `${sk.name}`: ${sk.description}")
+            if sk.when_to_use.len() > 0u64 { body.push(" (when: ${sk.when_to_use})") }
+            body.push("\n")
+        }
+        body.push("</available_skills>")
+        let msgs: Vec<writ.core.Message> = inner.messages.clone()
+        msgs.push(writ.core.Message { role: .User, content: body, source: "context-overlay" })
+        writ.core.TurnContextPatch { messages: msgs }
+    }
+}

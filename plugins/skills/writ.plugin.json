@@ -1,0 +1,12 @@
+{
+  "id": "writ.skills",
+  "name": "Versioned local skills registry",
+  "version": "0.1.0",
+  "kind": "skills",
+  "entry": "",
+  "description": "Standard SKILL.md discovery, local index search, progressive loading, and usage observability.",
+  "provides": ["skills"],
+  "requires": ["writ.core"],
+  "capabilities": [],
+  "trusted": true
+}

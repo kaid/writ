@@ -1,0 +1,97 @@
+namespace writ.skills
+
+fn parent_dir(path: str) -> str {
+    let at: u64 = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i } }
+    path[0u64..at].clone()
+}
+
+fn write_skill(path: str, name: str, desc: str, body: str, extra: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_dir(path))?
+    let text: str = "---\nname: ${name}\ndescription: ${desc}\nwhenToUse: when testing skill discovery\nversion: 1.2.0\n${extra}---\n${body}\n"
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "skills discover by priority, index search, load fresh body and record usage" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-skills")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root: str = std.r#test.TempDir.path(tmp)
+        let project: str = std.path.join(root, "proj")
+        let user_writ: str = std.path.join(root, "user-writ")
+        let user_agents: str = std.path.join(root, "user-agents")
+        std.sys.Fs.make_dir_all(std.path.join(project, ".git"))?
+        write_skill(std.path.join(project, ".writ/skills/release-check/SKILL.md"), "release-check", "Run release checks with evidence", "STEP ONE project", "")?
+        write_skill(std.path.join(project, ".agents/skills/release-check/SKILL.md"), "release-check", "lower duplicate", "SHOULD NOT WIN", "")?
+        write_skill(std.path.join(user_writ, "release-check/SKILL.md"), "release-check", "user lower duplicate", "USER LOWER", "")?
+        write_skill(std.path.join(user_agents, "user-only/SKILL.md"), "user-only", "Only humans may invoke this workflow", "SECRET USER WORKFLOW", "disable-model-invocation: true\n")?
+        write_skill(std.path.join(user_agents, "chinese-helper/SKILL.md"), "chinese-helper", "数据库索引优化助手", "索引导航内容", "user-invocable: false\n")?
+        std.sys.Fs.make_dir_all(std.path.join(user_agents, "broken"))?
+        std.sys.Fs.write(std.path.join(user_agents, "broken/SKILL.md"), std.bytes.of_str("---\nname: broken\ndescription: x\nuser-invocable: maybe\n---\nbody\n"))?
+        let db: str = std.path.join(root, "skills.db")
+        let cfg = SkillsConfig { enabled: true, project_root: project.clone(), user_writ: user_writ.clone(), user_agents: user_agents.clone(), provider: "filesystem" }
+        provide { writ.store.SqliteSkillStore(db) } {
+            provide { LocalSkills(cfg) } {
+                let listed = writ.core.Skills.list(project.clone(), "model")
+                assert listed.complete
+                assert listed.skills.len() == 2u64
+                assert listed.warnings.len() == 1u64
+                // Project .writ wins over .agents and user roots.
+                let found = writ.core.Skills.search(writ.core.SkillQuery { query: "release checks", cwd: project.clone(), actor: "model", session_id: "sess-t", limit: 5u64 })
+                assert found.skills.len() == 1u64
+                assert found.skills[0].name == "release-check"
+                assert found.skills[0].source == "project-writ"
+                assert found.duplicate_names.len() >= 1u64
+                // Chinese description is indexed with bigrams.
+                let zh = writ.core.Skills.search(writ.core.SkillQuery { query: "数据库索引", cwd: project.clone(), actor: "model", session_id: "sess-t", limit: 5u64 })
+                assert zh.skills.len() == 1u64
+                assert zh.skills[0].name == "chinese-helper"
+                // Model cannot load a user-only / model-disabled skill; trusted and user surfaces can.
+                let denied = writ.core.Skills.load(writ.core.SkillLoadRequest { name: "user-only", cwd: project.clone(), actor: "model", session_id: "sess-t" })
+                assert !denied.ok
+                let as_user = writ.core.Skills.load(writ.core.SkillLoadRequest { name: "user-only", cwd: project.clone(), actor: "user", session_id: "sess-t" })
+                assert as_user.ok && as_user.skill.content.contains("SECRET USER WORKFLOW")
+                // Model can load release-check; editing the file is reflected at load time without re-indexing.
+                let p: str = as_user.skill.path
+                let release_path: str = std.path.join(project, ".writ/skills/release-check/SKILL.md")
+                std.sys.Fs.write(release_path, std.bytes.of_str(std.sys.Fs.read_text(release_path)?.replace("STEP ONE project", "UPDATED BODY")))?
+                let loaded = writ.core.Skills.load(writ.core.SkillLoadRequest { name: "release-check", cwd: project.clone(), actor: "model", session_id: "sess-t" })
+                assert loaded.ok && loaded.skill.content.contains("UPDATED BODY")
+                assert loaded.skill.version == "1.2.0"
+                assert loaded.skill.resource_base == release_path
+                let stats = writ.core.Skills.usage_stats()
+                let release_loads: u64 = 0u64
+                let fail_count: u64 = 0u64
+                for st in stats {
+                    if st.name == "release-check" { release_loads = st.loads }
+                    if st.name == "user-only" { fail_count = st.failures }
+                }
+                assert release_loads >= 1u64
+                assert fail_count >= 1u64
+                let _ = p
+            }
+        }
+    }
+}
+
+layer FakeSkillList: writ.core.Skills {
+    fn search(q: writ.core.SkillQuery) -> writ.core.SkillSearchResult {
+        writ.core.SkillSearchResult { skills: [writ.core.SkillSummary { name: "demo-skill", description: "demo:${q.query}", model_invocable: true }] }
+    }
+    fn load(req: writ.core.SkillLoadRequest) -> writ.core.SkillLoadResult { let _ = req; writ.core.SkillLoadResult {} }
+    fn list(cwd: str, actor: str) -> writ.core.SkillSearchResult { let _ = cwd; let _ = actor; writ.core.SkillSearchResult {} }
+    fn usage_stats() -> Vec<writ.core.SkillStat> { [] }
+}
+
+test "skills turn context appends top summaries after memory overlay" {
+    provide { writ.core.NoTurnContext, FakeSkillList } {
+        provide { SkillsTurnContext(3u64) } {
+            let patch = writ.core.TurnContext.for_turn(writ.core.TurnContextRequest { cwd: "/proj", query: "demo task" })
+            assert patch.messages.len() == 1u64
+            assert patch.messages[0].source == "context-overlay"
+            assert patch.messages[0].content.contains("available_skills")
+            assert patch.messages[0].content.contains("demo-skill")
+            assert patch.messages[0].content.contains("skills.load")
+        }
+    }
+}

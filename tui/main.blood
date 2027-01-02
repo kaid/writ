@@ -4735,6 +4735,7 @@ pub struct Startup {
     pub memory_action_args: Vec<str> = [],
     pub memory_auto: bool = false,
     pub memory_session_dir: str = "",
+    pub skills_cfg: writ.skills.SkillsConfig = writ.skills.SkillsConfig {},
     /// Host line for the prompt layer (`HostPromptFrom`), read once from the environment.
     pub host_line: Option<str> = .None,
 }
@@ -4787,6 +4788,26 @@ fn flush_pending_memory_action(mut s: State, sink: std.sync.Sink<Job>) {
     } else if action == "accept" || action == "reject" || action == "snooze" {
         let _ = sink.send(Job.MemoryDecide { id, decision: action })
     }
+}
+
+fn run_skills_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, writ.core.Skills } {
+    let cmd: str = if args.len() > 0u64 { args[0].clone() } else { "list" }
+    let json: str = if cmd == "list" {
+        std.json.encode<writ.core.SkillSearchResult>(writ.core.Skills.list("", "user"))
+    } else if cmd == "search" {
+        let parts: Vec<str> = if args.len() > 1u64 { args[1u64..args.len()].to_vec() } else { [] }
+        let q: str = std.text.join(parts, " ").trim().clone()
+        std.json.encode<writ.core.SkillSearchResult>(writ.core.Skills.search(writ.core.SkillQuery { query: q, actor: "user", limit: 10u64, record_exposure: true }))
+    } else if cmd == "load" && args.len() > 1u64 {
+        std.json.encode<writ.core.SkillLoadResult>(writ.core.Skills.load(writ.core.SkillLoadRequest { name: args[1].clone(), actor: "user" }))
+    } else if cmd == "stats" {
+        std.json.encode<Vec<writ.core.SkillStat>>(writ.core.Skills.usage_stats())
+    } else {
+        r#"{"error":"usage: writ skills list|search <query>|load <name>|stats"}"#
+    }
+    let line: str = "${json}\n"
+    let ok: bool = try { std.sys.Stdio.write_out(line)?; true } catch { std.sys.IoError { .. } => false }
+    if ok { 0 } else { 1 }
 }
 
 fn run_memory_cli_action(args: Vec<str>) -> u8 needs { std.sys.Stdio, writ.core.Memory } {
@@ -4873,6 +4894,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         host.register(writ.mcp.manifest(), "mcp")?
         host.register(writ.codemode.manifest(), "codemode")?
         host.register(writ.memory.manifest(), "memory")?
+        host.register(writ.skills.manifest(), "skills")?
         host.register(manifest(), "tui")?
         profile.validate(host)?
         true
@@ -6030,6 +6052,7 @@ pub fn main() -> u8 {
                 host.register(writ.mcp.manifest(), "mcp")?
                 host.register(writ.codemode.manifest(), "codemode")?
         host.register(writ.memory.manifest(), "memory")?
+        host.register(writ.skills.manifest(), "skills")?
                 host.register(manifest(), "tui")?
                 true
             } catch {
@@ -6057,6 +6080,13 @@ pub fn main() -> u8 {
         }
         if cli == "skill" {
             return cli_skill(cli_args)
+        }
+        if cli == "skills" {
+            let sargs: Vec<str> = if cli_args.len() > 1u64 { cli_args[1u64..cli_args.len()].to_vec() } else { [] }
+            let scwd: str = std.sys.Env.var("PWD") ?? "."
+            let scfg = writ.skills.skills_config(scwd, true)
+            let spath: str = writ.store.default_db_path()
+            return provide { writ.store.SqliteSkillStore(spath.clone()), writ.skills.LocalSkills(scfg) } { run_skills_cli(sargs) }
         }
         if cli == "mcp" {
             let recall_rt = writ.recall.prepare_recall_runtime(writ.recall.RecallConfig {})
@@ -6097,7 +6127,7 @@ pub fn main() -> u8 {
             }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ recall <query>          search full session history (JSON)\n         writ memory <cmd>            run/review/decide/rollback/status curated memory\n         writ mcp serve               serve read-only session recall over stdio MCP\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  pick a session to resume (or resume id directly)\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_MCUT_MODEL (path to mcut .mcut), WRIT_RECALL=0 (disable Code Mode recall),\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ recall <query>          search full session history (JSON)\n         writ memory <cmd>            run/review/decide/rollback/status curated memory\n         writ skills <cmd>            list/search/load/stats indexed local skills\n         writ mcp serve               serve read-only session recall over stdio MCP\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  pick a session to resume (or resume id directly)\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_MCUT_MODEL (path to mcut .mcut), WRIT_RECALL=0 (disable Code Mode recall),\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true
@@ -6170,7 +6200,8 @@ pub fn main() -> u8 {
         let memory_args: Vec<str> = if cli == "memory" && cli_args.len() > 1u64 { cli_args[1u64..cli_args.len()].to_vec() } else { [] }
         let memory_auto: bool = profile.has_plugin("writ.memory") && (std.sys.Env.var("WRIT_MEMORY_AUTO") ?? "1") != "0"
         let memory_session_dir: str = writ.session.session_dir_from_env()
-        Startup { memory_action_args: memory_args, memory_auto, memory_session_dir, recall_runtime: recall_rt, config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve, resume_picker, recall_enabled: (std.sys.Env.var("WRIT_RECALL") ?? "1") != "0", host_line }
+        let skills_cfg = writ.skills.skills_config(cwd, profile.has_plugin("writ.skills"))
+        Startup { skills_cfg, memory_action_args: memory_args, memory_auto, memory_session_dir, recall_runtime: recall_rt, config: cfg, vercel_config: vercel_cfg, cwd, session, profile, compact_limit, jobs_dir, mcp_path, codemode_allow: std.sys.Env.var("WRIT_CODEMODE_ALLOW") ?? "", attachments_root: writ.attachment.default_root(), store_path: writ.store.default_db_path(), run: run_opts, describe, serve, resume_picker, recall_enabled: (std.sys.Env.var("WRIT_RECALL") ?? "1") != "0", host_line }
     }
     let profile = startup.profile
     let cwd = startup.cwd
@@ -6200,6 +6231,7 @@ pub fn main() -> u8 {
     let recall_rt = startup.recall_runtime
     let enable_memory: bool = profile.has_plugin("writ.memory")
     let memory_session_dir: str = startup.memory_session_dir.clone()
+    let skills_cfg: writ.skills.SkillsConfig = startup.skills_cfg.clone()
     let attachments_root: str = startup.attachments_root.clone()
     let host_line: Option<str> = startup.host_line.clone()
 
@@ -6232,10 +6264,12 @@ pub fn main() -> u8 {
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
+            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.skills.SkillsTurnContext(3u64), writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteRecallStore(store_path.clone()),
             writ.store.SqliteMemoryStore(store_path.clone()),
+            writ.store.SqliteSkillStore(store_path.clone()),
+            writ.skills.LocalSkills(skills_cfg.clone()),
             writ.memory.LocalMemory(writ.memory.MemoryConfig { enabled: enable_memory, session_dir: memory_session_dir.clone(), default_cwd: cwd.clone() }),
             writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
@@ -6274,10 +6308,12 @@ pub fn main() -> u8 {
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
+            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.skills.SkillsTurnContext(3u64), writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteRecallStore(store_path.clone()),
             writ.store.SqliteMemoryStore(store_path.clone()),
+            writ.store.SqliteSkillStore(store_path.clone()),
+            writ.skills.LocalSkills(skills_cfg.clone()),
             writ.memory.LocalMemory(writ.memory.MemoryConfig { enabled: enable_memory, session_dir: memory_session_dir.clone(), default_cwd: cwd.clone() }),
             writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
@@ -6317,10 +6353,12 @@ pub fn main() -> u8 {
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
+            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.skills.SkillsTurnContext(3u64), writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteRecallStore(store_path.clone()),
             writ.store.SqliteMemoryStore(store_path.clone()),
+            writ.store.SqliteSkillStore(store_path.clone()),
+            writ.skills.LocalSkills(skills_cfg.clone()),
             writ.memory.LocalMemory(writ.memory.MemoryConfig { enabled: enable_memory, session_dir: memory_session_dir.clone(), default_cwd: cwd.clone() }),
             writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),
@@ -6354,10 +6392,12 @@ pub fn main() -> u8 {
             HostPromptFrom(host_line.clone()),
             writ.core.PiCompactionStrategy,
             writ.core.PiSummarizer,
-            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
+            writ.core.DefaultLoop, writ.memory.MemoryTurnContext(writ.memory.MemoryContextConfig { enabled: enable_memory, max_items: 5, max_bytes: 2400 }), writ.skills.SkillsTurnContext(3u64), writ.core.DefaultInbox, writ.core.AllowAllInput, writ.core.NoTurnStopping, writ.core.RecentToolPruner,
             writ.core.DefaultSessionHistory,
             writ.store.SqliteRecallStore(store_path.clone()),
             writ.store.SqliteMemoryStore(store_path.clone()),
+            writ.store.SqliteSkillStore(store_path.clone()),
+            writ.skills.LocalSkills(skills_cfg.clone()),
             writ.memory.LocalMemory(writ.memory.MemoryConfig { enabled: enable_memory, session_dir: memory_session_dir.clone(), default_cwd: cwd.clone() }),
             writ.recall.LocalRecall(move recall_rt, 16u64),
             writ.store.SqliteMetadataStore(store_path.clone()),

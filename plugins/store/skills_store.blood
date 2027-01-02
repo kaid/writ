@@ -1,0 +1,90 @@
+namespace writ.store
+
+const SKILLS_SCHEMA: str = "CREATE TABLE IF NOT EXISTS skills_index(name TEXT PRIMARY KEY, path TEXT NOT NULL, source TEXT NOT NULL, rank INTEGER NOT NULL, model_invocable INTEGER NOT NULL, user_invocable INTEGER NOT NULL, summary_json TEXT NOT NULL, name_tokens TEXT NOT NULL, meta_tokens TEXT NOT NULL, body_tokens TEXT NOT NULL, content_hash TEXT NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(name_tokens, meta_tokens, body_tokens, content='skills_index', content_rowid='rowid', tokenize='unicode61'); CREATE TRIGGER IF NOT EXISTS skills_index_ai AFTER INSERT ON skills_index BEGIN INSERT INTO skills_fts(rowid, name_tokens, meta_tokens, body_tokens) VALUES(new.rowid, new.name_tokens, new.meta_tokens, new.body_tokens); END; CREATE TRIGGER IF NOT EXISTS skills_index_ad AFTER DELETE ON skills_index BEGIN INSERT INTO skills_fts(skills_fts, rowid, name_tokens, meta_tokens, body_tokens) VALUES('delete', old.rowid, old.name_tokens, old.meta_tokens, old.body_tokens); END; CREATE TABLE IF NOT EXISTS skills_usage(id INTEGER PRIMARY KEY AUTOINCREMENT, time_ns INTEGER NOT NULL, session_id TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL, actor TEXT NOT NULL, query TEXT NOT NULL, source TEXT NOT NULL, chars INTEGER NOT NULL, ok INTEGER NOT NULL, detail TEXT NOT NULL); CREATE INDEX IF NOT EXISTS skills_usage_name ON skills_usage(name);"
+
+priv fn sk_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Text(std.bytes.of_str(s)) }
+priv fn sk_str(rows: bsqlite.RowSet, i: u64, c: u64) -> str { match rows.cell(i, c) { .Some(v) => v.as_str() ?? "", .None => "" } }
+
+pub layer SqliteSkillStore(move db_path: str): writ.core.SkillStore needs { std.sys.Fs } {
+    fn replace_index(rows: Vec<writ.core.SkillIndexRow>) -> bool {
+        let r: Result<(), bsqlite.Error> = try {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(SKILLS_SCHEMA)?
+            let _ = db.exec("BEGIN")?
+            let _ = db.exec("DELETE FROM skills_index")?
+            for row in rows {
+                let _ = db.exec_params(
+                    "INSERT INTO skills_index(name, path, source, rank, model_invocable, user_invocable, summary_json, name_tokens, meta_tokens, body_tokens, content_hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [sk_text(row.name), sk_text(row.path), sk_text(row.source), .Int(row.rank.to_i64()),
+                     .Int(if row.model_invocable { 1i64 } else { 0i64 }), .Int(if row.user_invocable { 1i64 } else { 0i64 }),
+                     sk_text(row.summary_json), sk_text(row.name_tokens), sk_text(row.meta_tokens), sk_text(row.body_tokens), sk_text(row.content_hash)],
+                )?
+            }
+            let _ = db.exec("COMMIT")?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        r.is_ok()
+    }
+
+    fn search_token(token: str, limit: u64) -> Vec<writ.core.SkillHit> {
+        let cap: u64 = if limit == 0u64 { 20u64 } else if limit > 100u64 { 100u64 } else { limit }
+        let clean: str = token.replace("\"", "").trim().clone()
+        if clean.len() == 0u64 { return [] }
+        let q: str = "\"${clean}\""
+        let r: Result<Vec<writ.core.SkillHit>, bsqlite.Error> = try {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(SKILLS_SCHEMA)?
+            let rows = db.query_params(
+                "SELECT d.name, bm25(skills_fts, 5.0, 2.0, 1.0) AS score FROM skills_fts JOIN skills_index d ON d.rowid = skills_fts.rowid WHERE skills_fts MATCH ? ORDER BY score LIMIT ?",
+                [sk_text(q), .Int(cap.to_i64())],
+            )?
+            let out: Vec<writ.core.SkillHit> = []
+            for i in 0..rows.len() {
+                out.push(writ.core.SkillHit { name: sk_str(rows, i, 0u64), score: match rows.cell(i, 1u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 } })
+            }
+            Result.Ok(out)
+        } catch { e => Result.Err(e) }
+        match r { .Ok(v) => v, .Err(_) => [] }
+    }
+
+    fn record_usage(ev: writ.core.SkillUsageEvent) -> bool {
+        let r: Result<(), bsqlite.Error> = try {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(SKILLS_SCHEMA)?
+            let _ = db.exec_params(
+                "INSERT INTO skills_usage(time_ns, session_id, name, event, actor, query, source, chars, ok, detail) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [.Int(ev.time_ns.to_i64()), sk_text(ev.session_id), sk_text(ev.name), sk_text(ev.event), sk_text(ev.actor), sk_text(ev.query), sk_text(ev.source), .Int(ev.chars.to_i64()), .Int(if ev.ok { 1i64 } else { 0i64 }), sk_text(ev.detail)],
+            )?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        r.is_ok()
+    }
+
+    fn usage_stats() -> Vec<writ.core.SkillStat> {
+        let r: Result<Vec<writ.core.SkillStat>, bsqlite.Error> = try {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec(SKILLS_SCHEMA)?
+            let rows = db.query("SELECT name, event, COUNT(*), MAX(time_ns) FROM skills_usage GROUP BY name, event")?
+            let out: Vec<writ.core.SkillStat> = []
+            for i in 0..rows.len() {
+                let name: str = sk_str(rows, i, 0u64)
+                let ev: str = sk_str(rows, i, 1u64)
+                let count: u64 = (match rows.cell(i, 2u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }).to_u64()
+                let latest: u64 = (match rows.cell(i, 3u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }).to_u64()
+                let idx: i64 = for j in 0..out.len() { if out[j].name == name { break j.to_i64() } } else { -1i64 }
+                let stat: writ.core.SkillStat = if idx >= 0i64 { out[idx.to_u64()].clone() } else { writ.core.SkillStat { name } }
+                let item = stat
+                if ev == "exposed" { item.exposures += count }
+                else if ev == "load" { item.loads += count; if latest > item.last_load_ns { item.last_load_ns = latest } }
+                else if ev == "load_failed" { item.failures += count }
+                if idx >= 0i64 { out[idx.to_u64()] = item } else { out.push(item.clone()) }
+            }
+            Result.Ok(out)
+        } catch { e => Result.Err(e) }
+        match r { .Ok(v) => v, .Err(_) => [] }
+    }
+}

@@ -1,0 +1,10 @@
+namespace writ.skills
+
+pub const MANIFEST_JSON: str = r#"{"id":"writ.skills","name":"Versioned local skills registry","version":"0.1.0","kind":"skills","entry":"","description":"Standard SKILL.md discovery, local index search, progressive loading, and usage observability.","provides":["skills"],"requires":["writ.core"],"capabilities":[],"trusted":true}"#
+
+pub fn manifest() -> writ.core.Manifest {
+    try { writ.core.Manifest.parse(MANIFEST_JSON)? } catch {
+        std.json.Bad { .. } => writ.core.Manifest { id: "writ.skills", name: "Versioned local skills registry", version: "0.1.0", kind: "skills", trusted: true },
+        writ.core.ManifestError { .. } => writ.core.Manifest { id: "writ.skills", name: "Versioned local skills registry", version: "0.1.0", kind: "skills", trusted: true },
+    }
+}

@@ -9,6 +9,7 @@
     "writ.background",
     "writ.codemode",
     "writ.memory",
+    "writ.skills",
     "writ.tui"
   ],
   "model": "auto",

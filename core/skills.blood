@@ -1,0 +1,141 @@
+namespace writ.core
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct SkillSummary {
+    pub name: str = "",
+    pub description: str = "",
+    pub when_to_use: str = "",
+    pub source: str = "",
+    pub provider: str = "filesystem",
+    pub path: str = "",
+    pub version: str = "",
+    pub content_hash: str = "",
+    pub model_invocable: bool = true,
+    pub user_invocable: bool = true,
+    pub allowed_tools: Vec<str> = [],
+    pub deny_tools: Vec<str> = [],
+    pub requires_approval: bool = false,
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct SkillDefinition {
+    pub name: str = "",
+    pub description: str = "",
+    pub when_to_use: str = "",
+    pub source: str = "",
+    pub provider: str = "filesystem",
+    pub path: str = "",
+    pub resource_base: str = "",
+    pub version: str = "",
+    pub content_hash: str = "",
+    pub model_invocable: bool = true,
+    pub user_invocable: bool = true,
+    pub allowed_tools: Vec<str> = [],
+    pub deny_tools: Vec<str> = [],
+    pub requires_approval: bool = false,
+    pub content: str = "",
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct SkillSearchResult {
+    pub skills: Vec<SkillSummary> = [],
+    pub complete: bool = true,
+    pub warnings: Vec<str> = [],
+    pub duplicate_names: Vec<str> = [],
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct SkillLoadResult {
+    pub ok: bool = false,
+    pub error: str = "",
+    pub skill: SkillDefinition = SkillDefinition {},
+}
+
+@derive(std.Json)
+pub struct SkillQuery {
+    pub query: str = "",
+    pub cwd: str = "",
+    pub actor: str = "model", // model | user | trusted
+    pub session_id: str = "",
+    pub limit: u64 = 5u64,
+    pub record_exposure: bool = true,
+}
+
+@derive(std.Json)
+pub struct SkillLoadRequest {
+    pub name: str = "",
+    pub cwd: str = "",
+    pub actor: str = "model",
+    pub session_id: str = "",
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct SkillUsageEvent {
+    pub time_ns: u64 = 0u64,
+    pub session_id: str = "",
+    pub name: str = "",
+    pub event: str = "", // exposed | load | load_failed | search_miss
+    pub actor: str = "",
+    pub query: str = "",
+    pub source: str = "",
+    pub chars: u64 = 0u64,
+    pub ok: bool = true,
+    pub detail: str = "",
+}
+
+@derive(std.Json, std.Show, std.Eq)
+pub struct SkillStat {
+    pub name: str = "",
+    pub exposures: u64 = 0u64,
+    pub loads: u64 = 0u64,
+    pub failures: u64 = 0u64,
+    pub last_load_ns: u64 = 0u64,
+}
+
+pub struct SkillIndexRow {
+    pub name: str = "",
+    pub path: str = "",
+    pub source: str = "",
+    pub rank: u64 = 500u64,
+    pub model_invocable: bool = true,
+    pub user_invocable: bool = true,
+    pub summary_json: str = "",
+    pub name_tokens: str = "",
+    pub meta_tokens: str = "",
+    pub body_tokens: str = "",
+    pub content_hash: str = "",
+}
+
+@derive(std.Eq)
+pub struct SkillHit {
+    pub name: str = "",
+    pub score: f64 = 0.0,
+}
+
+pub service Skills {
+    fn search(query: SkillQuery) -> SkillSearchResult
+    fn load(req: SkillLoadRequest) -> SkillLoadResult
+    fn list(cwd: str, actor: str) -> SkillSearchResult
+    fn usage_stats() -> Vec<SkillStat>
+}
+
+pub layer NoSkills: Skills {
+    fn search(query: SkillQuery) -> SkillSearchResult { let _ = query; SkillSearchResult {} }
+    fn load(req: SkillLoadRequest) -> SkillLoadResult { let _ = req; SkillLoadResult { ok: false, error: "skills disabled" } }
+    fn list(cwd: str, actor: str) -> SkillSearchResult { let _ = cwd; let _ = actor; SkillSearchResult {} }
+    fn usage_stats() -> Vec<SkillStat> { [] }
+}
+
+pub service SkillStore {
+    fn replace_index(rows: Vec<SkillIndexRow>) -> bool
+    fn search_token(token: str, limit: u64) -> Vec<SkillHit>
+    fn record_usage(ev: SkillUsageEvent) -> bool
+    fn usage_stats() -> Vec<SkillStat>
+}
+
+pub layer NoSkillStore: SkillStore {
+    fn replace_index(rows: Vec<SkillIndexRow>) -> bool { let _ = rows; false }
+    fn search_token(token: str, limit: u64) -> Vec<SkillHit> { let _ = token; let _ = limit; [] }
+    fn record_usage(ev: SkillUsageEvent) -> bool { let _ = ev; false }
+    fn usage_stats() -> Vec<SkillStat> { [] }
+}
