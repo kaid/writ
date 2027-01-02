@@ -3779,7 +3779,7 @@ pub fn on_event_with_inbox(mut s: State, ev: terminal.Event, rx: [u8], sink: std
                     s.queue_cursor = std.num.min<u64>(s.queue_cursor + 1u64, n - 1u64)
                     return .Redraw
                 }
-                if alt_only && rl_key_is_letter(code, 'e') && s.input.is_empty() {
+                if (alt_only && (rl_key_is_letter(code, 'e') || code == terminal.KEY_ENTER)) && s.input.is_empty() {
                     if begin_queue_edit(mut s) { return .Redraw }
                 }
                 if alt_only && rl_key_is_letter(code, 'x') && s.input.is_empty() {
@@ -3792,7 +3792,13 @@ pub fn on_event_with_inbox(mut s: State, ev: terminal.Event, rx: [u8], sink: std
                     let idx: u64 = std.num.min<u64>(s.queue_cursor, n - 1u64)
                     let row = s.pending_rows[idx]
                     if row.target == "next-turn" {
-                        let _reply = inbox(InboxRequest.SteerItem { id: row.id.clone(), text: row.text.clone(), source: row.source.clone() })
+                        let reply = inbox(InboxRequest.SteerItem { id: row.id.clone(), text: row.text.clone(), source: row.source.clone() })
+                        if reply.ok {
+                            s.status = tr(s.lang, "status.steering")
+                            s.follow_tail = true
+                        }
+                    } else {
+                        s.status = tr(s.lang, "status.already_steering")
                     }
                     return .Redraw
                 }
@@ -5738,7 +5744,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             let ctrl_c = (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3)
                             if ctrl_c {
                                 let _ = approval_sink.send(false)
-                                request_cancel(cancel_flag)
+                                cancel_active_turn(cancel_flag)
                                 s.approval_id = ""
                                 s.status = tr(s.lang, "status.cancelling")
                                 return .Redraw
@@ -5769,7 +5775,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     }
                 }
                 if should_cancel_turn(s, ev) {
-                    request_cancel(cancel_flag)
+                    cancel_active_turn(cancel_flag)
                     s.status = tr(s.lang, "status.cancelling")
                     return .Redraw
                 }
@@ -5780,7 +5786,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         // cancellation for the running turn, close the queues (waking any blocked recv/send) and
         // cancel the two tasks so sleep and in-flight HTTP/pipe waits abort. Exiting never waits
         // for the model to finish its answer.
-        request_cancel(cancel_flag)
+        cancel_active_turn(cancel_flag)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(agent_jobs)
         std.sync.Channel.close(model_refresh_ch)
@@ -5853,8 +5859,10 @@ fn frame_pace_record(mut s: State, elapsed_ns: u64) -> u64 {
     for c in s.frame_costs { sorted.push(c) }
     std.Vec.sort(mut sorted)
     let med: u64 = sorted[sorted.len() / 2u64]
-    let doubled: u64 = if med >= 50_000_000u64 { 100_000_000u64 } else { med * 2u64 }
-    let interval: u64 = std.num.max<u64>(16_000_000u64, std.num.min<u64>(100_000_000u64, doubled))
+    // Target ~1/3 duty cycle on expensive frames (large transcripts): cheap frames still pace
+    // at >=60fps, while a 60ms draw backs off to ~180ms instead of saturating a core at 100ms.
+    let doubled: u64 = if med >= 250_000_000u64 { 500_000_000u64 } else { med * 2u64 }
+    let interval: u64 = std.num.max<u64>(16_000_000u64, std.num.min<u64>(500_000_000u64, doubled))
     s.frame_interval_ns = interval
     interval
 }
@@ -5878,6 +5886,11 @@ priv fn busy_set(flag: std.sync.Shared<std.sync.Atomic<u64>>, on: bool) {
 /// Lock-free cooperative cancel flag helpers (shared between the UI thread and the worker task).
 priv fn cancel_requested(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
     std.sync.Shared.with(flag, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) != 0u64 })
+}
+
+fn cancel_active_turn(flag: std.sync.Shared<std.sync.Atomic<u64>>) needs { writ.core.Jobs, writ.core.SessionControl } {
+    request_cancel(flag)
+    let _ = writ.core.Jobs.cancel_attached(writ.core.SessionControl.current_id())
 }
 
 priv fn request_cancel(flag: std.sync.Shared<std.sync.Atomic<u64>>) {

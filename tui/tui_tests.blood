@@ -2410,13 +2410,15 @@ test "queue dock keys select, edit, steer, remove and dequeue pending inbox rows
     }
 }
 
-test "adaptive frame pacing uses twice the median frame cost clamped to 16..100 ms" {
+test "adaptive frame pacing uses twice the median frame cost clamped to 16..500 ms" {
     let fast = State { cwd: "/work", input: tui.TextInputState.multiline() }
     assert frame_pace_record(mut fast, 2_000_000u64) == 16_000_000u64
     let mid = State { cwd: "/work", input: tui.TextInputState.multiline() }
     assert frame_pace_record(mut mid, 30_000_000u64) == 60_000_000u64
     let slow = State { cwd: "/work", input: tui.TextInputState.multiline() }
-    assert frame_pace_record(mut slow, 80_000_000u64) == 100_000_000u64
+    assert frame_pace_record(mut slow, 80_000_000u64) == 160_000_000u64
+    let huge = State { cwd: "/work", input: tui.TextInputState.multiline() }
+    assert frame_pace_record(mut huge, 300_000_000u64) == 500_000_000u64
     // Five-sample median: sorted [10, 10, 20, 40, 100] ms -> 20 ms * 2 = 40 ms.
     let win = State { cwd: "/work", input: tui.TextInputState.multiline() }
     let _ = frame_pace_record(mut win, 10_000_000u64)

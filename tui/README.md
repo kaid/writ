@@ -426,3 +426,13 @@ worker running `AgentLoop`. `/model` returns cached choices immediately and requ
 refresh through a non-blocking channel handled by its own worker, so a slow network refresh
 cannot stall `/model` selection or Ctrl-T effort cycling. All auxiliary workers block on
 channels/sleep and do not poll or spin while idle.
+
+### Cancellation
+
+Ctrl-C/Esc cancels the turn and immediately calls `Jobs.cancel_attached(owner)`, which marks every
+running foreground job for cancellation. Bash foreground children poll their registry cancel flag
+every ~100ms and terminate the process group (SIGTERM, then SIGKILL after 2s). Foreground CodeMode
+registers an attached job, slices its crimsonjs engine (`Engine.set_job_budget`, default 4000
+instructions per `run_step`) so cancellation is observed even in synchronous `while(true)` loops,
+and is settled as Killed. Foreground Subagent delegates to cancellable `Model.stream()` and settles
+Killed on cancellation. Background/detached jobs are never touched by turn cancellation.

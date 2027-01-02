@@ -34,10 +34,11 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "status.ready" { return pick(zh, "ready", "就绪") }
     if key == "status.thinking" { return pick(zh, "thinking...", "思考中...") }
     if key == "status.steering" { return pick(zh, "message queued for the next step...", "消息已排队，将在下一步处理...") }
+    if key == "status.already_steering" { return pick(zh, "already steering at next model step", "已排队：将在下一步模型调用时插话") }
     if key == "queue.steering" { return pick(zh, "steer", "插话") }
     if key == "queue.followup" { return pick(zh, "queued", "排队") }
     if key == "queue.job" { return pick(zh, "job", "任务") }
-    if key == "queue.hint" { return pick(zh, "Alt+↑↓ select · Enter edit · Alt+S steer · Alt+X remove · Alt+Q to editor", "Alt+↑↓ 选择 · Enter 编辑 · Alt+S 插话 · Alt+X 删除 · Alt+Q 放回输入框") }
+    if key == "queue.hint" { return pick(zh, "Alt+↑↓ select · Enter/Alt+E edit · Alt+S steer · Alt+X remove · Alt+Q all to editor", "Alt+↑↓ 选择 · Enter/Alt+E 编辑 · Alt+S 转插话 · Alt+X 删除 · Alt+Q 全部放回输入框") }
     if key == "queue.editing" { return pick(zh, "editing queued message — Enter save · Esc cancel", "正在编辑排队消息 — Enter 保存 · Esc 取消") }
     if key == "queue.more" { return pick(zh, "+{1} more queued", "还有 {1} 条") }
     if key == "status.responding" { return pick(zh, "responding...", "回答中...") }

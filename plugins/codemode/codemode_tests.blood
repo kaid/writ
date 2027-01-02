@@ -273,3 +273,10 @@ test "Code Mode preloaded memory is read-only search and absent from provider to
         assert out.contains("memory-ok")
     }
 }
+
+test "codemode bounded engine slices preserve synchronous loop results" {
+    provide { std.sys.Clock = std.sys.Clock.Live } {
+        let result: str = run_script("let s = 0; for (let i = 0; i < 50000; i++) s += i; return s;", 16u64 * 1024u64 * 1024u64, 10000u64, { (op: str, payload: str) -> str => let _ = op; let _ = payload; "{}" })
+        assert result.contains("1249975000")
+    }
+}

@@ -130,6 +130,8 @@ pub service Jobs {
     fn detach(id: str) -> bool
     /// Producer polls this inside its wait loop; kill() sets it.
     fn cancel_requested(id: str) -> bool
+    /// Mark every running foreground/attached job owned by `owner` as cancel-requested.
+    fn cancel_attached(owner: str) -> u64
     /// The visible jobs of one owner (its own plus unowned ones; attached jobs are hidden).
     fn list(owner: str) -> Vec<JobInfo>
     fn get(id: str) -> Option<JobInfo>
@@ -178,6 +180,7 @@ pub layer NoJobs: Jobs {
     }
     fn detach(id: str) -> bool { let _ = id; false }
     fn cancel_requested(id: str) -> bool { let _ = id; false }
+    fn cancel_attached(owner: str) -> u64 { let _ = owner; 0u64 }
     fn list(owner: str) -> Vec<JobInfo> { let _ = owner; [] }
     fn get(id: str) -> Option<JobInfo> { let _ = id; Option.None }
     fn read(id: str) -> JobRead { let _ = id; JobRead {} }

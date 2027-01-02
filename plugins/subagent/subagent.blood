@@ -92,16 +92,37 @@ pub layer SubagentTools(move config: SubagentConfig): writ.core.Tools needs { wr
                 .None => return err_result(call, "subagent: job registry unavailable"),
             }
         }
-        let reply = try {
-            writ.core.Model.complete(writ.core.ModelRequest {
-                system: "You are a focused subagent working in a fresh context. Answer the task using only the information provided and your own reasoning. Be concise, factual, and say what is uncertain.",
-                messages: [writ.core.Message { role: .User, content: clipped }],
-                tools: [],
-            })?
-        } catch {
-            writ.core.ModelError { message, .. } => return err_result(call, "subagent model failed: ${message}"),
+        let fg_job: str = if writ.core.Jobs.available() {
+            match writ.core.Jobs.register("subagent", subagent_label(clipped), writ.core.SessionControl.current_id(), true, "process", "") {
+                .Some(id) => id,
+                .None => "",
+            }
+        } else { "" }
+        let model_req = writ.core.ModelRequest {
+            system: "You are a focused subagent working in a fresh context. Answer the task using only the information provided and your own reasoning. Be concise, factual, and say what is uncertain.",
+            messages: [writ.core.Message { role: .User, content: clipped }],
+            tools: [],
         }
-        ok_result(call, reply.text)
+        let result: Result<writ.core.ModelReply, writ.core.ModelError> = try {
+            Result.Ok(writ.core.Model.stream(model_req, { _ev => () }, { => if fg_job.len() > 0u64 { writ.core.Jobs.cancel_requested(fg_job) } else { false } })?)
+        } catch {
+            writ.core.ModelError { message, kind, retryable, retry_after_ms } => Result.Err(writ.core.ModelError { message, kind, retryable, retry_after_ms }),
+        }
+        match result {
+            .Ok(reply) => {
+                if fg_job.len() > 0u64 {
+                    writ.core.Jobs.settle(fg_job, writ.core.JobOutcome { status: .Completed, detail: "completed", exit_code: Option.Some(0i64), result: Option.None })
+                }
+                ok_result(call, reply.text)
+            },
+            .Err(err) => {
+                if fg_job.len() > 0u64 {
+                    let was_cancelled: bool = writ.core.Jobs.cancel_requested(fg_job)
+                    writ.core.Jobs.settle(fg_job, writ.core.JobOutcome { status: if was_cancelled { .Killed } else { .Failed }, detail: if was_cancelled { "cancelled" } else { "model failed" }, exit_code: Option.None, result: Option.None })
+                }
+                err_result(call, "subagent model failed: ${err.message}")
+            },
+        }
     }
 }
 

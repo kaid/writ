@@ -304,6 +304,9 @@ pub struct Engine {
     pub obj_proto: u32 = 0u32,
     pub steps: u64 = 0u64,
     pub max_steps: u64 = 0u64,
+    /// Optional per-`run_step` job budget (0 = legacy 10M guard). Hosts use this to interleave cancellation checks.
+    pub job_budget: u64 = 0u64,
+    pub slice_resume: Vec<u32> = Vec.new<u32>(),
     pub started: bool = false,
     pub root_pid: u32 = 0u32,
     pub host_reqs: Vec<HostReq> = Vec.new<HostReq>(),
@@ -1365,15 +1368,27 @@ fn Engine.start_root(mut e: Engine) -> () fails { Fault } {
 
 /// Advance execution until the microtask queue drains. Returns 0 while the root promise is
 /// still pending (possibly waiting on host requests), 1 when fulfilled, 2 when rejected.
+pub fn Engine.set_job_budget(mut e: Engine, budget: u64) {
+    e.job_budget = budget
+}
+
 pub fn Engine.run_step(mut e: Engine) -> u32 fails { Fault } {
     e.start_root()?
+    if e.slice_resume.len() > 0u64 {
+        let tid: u32 = try { e.slice_resume.pop()? } catch { std.NotFound { .. } => 0u32 }
+        if e.take_suspended(tid) is .Some(task) {
+            let _ = e.exec_task(move task)?
+        }
+    }
     let guard = 0u64
     while e.job_head < e.jobs.len() {
         let j: Job = e.jobs[e.job_head]
         e.job_head += 1u64
         e.process_job(j)?
         guard += 1u64
-        if guard > 10_000_000u64 {
+        if e.job_budget > 0u64 {
+            if guard >= e.job_budget { break }
+        } else if guard > 10_000_000u64 {
             break
         }
     }
@@ -1392,6 +1407,10 @@ pub fn Engine.root_result(e: Engine) -> Value {
         return Value.Undefined
     }
     e.heap.promise_result(e.root_pid)
+}
+
+pub fn Engine.has_runnable_work(e: Engine) -> bool {
+    e.slice_resume.len() > 0u64
 }
 
 pub fn Engine.host_has_pending(e: Engine) -> bool {
@@ -1429,6 +1448,11 @@ fn Engine.exec_task(mut e: Engine, move task: Task) -> TaskOutcome fails { Fault
     if stop.kind == 1u32 {
         let out = e.suspend_task(move task, stop.value)?
         return out
+    }
+    if stop.kind == 3u32 {
+        let tid: u32 = e.store_suspended(move task)
+        e.slice_resume.push(tid)
+        return TaskOutcome.Suspended
     }
     if stop.kind == 2u32 {
         if task.result_promise != 0u32 {
@@ -1541,7 +1565,12 @@ fn Engine.process_job(mut e: Engine, job: Job) -> () fails { Fault } {
 // ----- frame execution loop -----
 
 fn Engine.run_frames(mut e: Engine, mut task: Task) -> RunStop fails { Fault } {
+    let slice = 0u64
     while task.frames.len() > 0u64 {
+        if e.job_budget > 0u64 && slice >= e.job_budget {
+            return RunStop { kind: 3u32, value: Value.Undefined }
+        }
+        slice += 1u64
         if e.max_steps > 0u64 {
             e.steps += 1u64
             if e.steps > e.max_steps {

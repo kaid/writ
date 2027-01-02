@@ -578,6 +578,10 @@ fn cap_script_result(head: str, body: str, elapsed_ms: u64, ok: bool) -> str {
 }
 
 pub fn run_script(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, str| -> str) -> str needs { std.sys.Clock } {
+    run_script_cancellable(code, mem_limit, timeout_ms, dispatch, { => false })
+}
+
+pub fn run_script_cancellable(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, str| -> str, cancelled: || -> bool) -> str needs { std.sys.Clock } {
     let started: u64 = std.sys.Clock.now()
     let src: str = "${CRIMSON_PRELUDE}${code}${CRIMSON_TAIL}"
     let pr = try {
@@ -597,11 +601,18 @@ pub fn run_script(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, st
     } catch {
         crimsonjs.Fault.Oom => return script_fail("out of memory", script_elapsed(started)),
     }
+    crimsonjs.Engine.set_job_budget(mut engine, 4000u64)
     let status = 0u32
     let oom = false
     let timed = false
+    let cancel_hit = false
     let running = true
     while running {
+        if cancelled() {
+            cancel_hit = true
+            running = false
+            break
+        }
         let step_status = try {
             crimsonjs.Engine.run_step(mut engine)?
         } catch {
@@ -632,6 +643,8 @@ pub fn run_script(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, st
                 if !running { break }
                 continue
             }
+            // A bounded engine slice may have yielded synchronous JS work for cancellation.
+            if crimsonjs.Engine.has_runnable_work(engine) { continue }
             // No host work and the root promise still has not settled.
             timed = true
             running = false
@@ -640,6 +653,7 @@ pub fn run_script(code: str, mem_limit: u64, timeout_ms: u64, dispatch: |str, st
         status = step_status
         running = false
     }
+    if cancel_hit { return script_fail("cancelled", script_elapsed(started)) }
     if oom { return script_fail("out of memory", script_elapsed(started)) }
     if timed { return script_fail("timed out", script_elapsed(started)) }
     let result_val = crimsonjs.Engine.root_result(engine)
@@ -854,7 +868,13 @@ pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { wr
             }
         }
         let mem_limit: u64 = 64u64 * 1024u64 * 1024u64
-        let out: str = clip_chars(run_script(args.code, mem_limit, timeout_ms, { (op: str, payload: str) -> str => {
+        let fg_job: str = if writ.core.Jobs.available() {
+            match writ.core.Jobs.register("codemode", code_label(args.code), writ.core.SessionControl.current_id(), true, "process", "") {
+                .Some(id) => id,
+                .None => "",
+            }
+        } else { "" }
+        let out: str = clip_chars(run_script_cancellable(args.code, mem_limit, timeout_ms, { (op: str, payload: str) -> str => {
                 let memory_host: Option<str> = handle_memory_host(op, payload, config)
                 if memory_host is .Some(_) {
                     return match memory_host { .Some(v) => v, .None => "{}" }
@@ -1043,8 +1063,18 @@ pub layer CodeModeTools(move config: CodeModeConfig): writ.core.Tools needs { wr
                     return "usage: api(), api(namespace), api(tool), api({query, namespace?, limit?})"
                 }
                 encode_error("unknown host op: ${op}")
-        } }), args.max_output_chars)
+        } }, { => if fg_job.len() > 0u64 { writ.core.Jobs.cancel_requested(fg_job) } else { false } }), args.max_output_chars)
         let failed: bool = out.starts_with("Script failed")
+        if fg_job.len() > 0u64 {
+            let outcome: writ.core.JobOutcome = if writ.core.Jobs.cancel_requested(fg_job) {
+                writ.core.JobOutcome { status: .Killed, detail: "cancelled", exit_code: Option.None, result: Option.None }
+            } else if failed {
+                writ.core.JobOutcome { status: .Failed, detail: "script failed", exit_code: Option.None, result: Option.Some(clip_chars(out.clone(), 1024u64)) }
+            } else {
+                writ.core.JobOutcome { status: .Completed, detail: "completed", exit_code: Option.Some(0i64), result: Option.Some(clip_chars(out.clone(), 1024u64)) }
+            }
+            writ.core.Jobs.settle(fg_job, outcome)
+        }
         writ.core.ToolResult {
             call_id: call.id.clone(),
             name: call.name.clone(),

@@ -1082,6 +1082,25 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
         })
     }
 
+    fn cancel_attached(owner: str) -> u64 {
+        if !config.enabled { return 0u64 }
+        std.sync.Shared.with_mutex(state, { mut st =>
+            let out: Vec<JobSlot> = st.slots.clone()
+            let count = 0u64
+            for i in 0..out.len() {
+                let s: JobSlot = out[i].clone()
+                if s.info.attached && s.info.status is .Running && (owner.len() == 0u64 || s.info.owner == owner) {
+                    let updated: JobSlot = s.clone()
+                    updated.cancel = true
+                    out[i] = updated
+                    count += 1u64
+                }
+            }
+            st.slots = out
+            count
+        })
+    }
+
     fn list(owner: str) -> Vec<writ.core.JobInfo> {
         if !config.enabled { return [] }
         std.sync.Shared.with_mutex(state, { st =>
