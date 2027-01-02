@@ -1313,7 +1313,10 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
         let now: u64 = now_ms()
         // Canonical session log outranks derived SQLite job metadata. A stale `running` metadata
         // row for a job that already has `EVENT_JOB settled` must never be re-settled or re-notified.
-        let canonical_events: Vec<writ.core.SessionEvent> = writ.core.SessionStore.events()
+        let has_unsettled_rows: bool = for r in records {
+            if r.finished_at == 0u64 && !is_terminal(status_from_text(r.status)) { break true }
+        } else { false }
+        let canonical_events: Vec<writ.core.SessionEvent> = if has_unsettled_rows { writ.core.SessionStore.events() } else { [] }
         let heals: Vec<writ.core.JobRecord> = []
         let adopted: u64 = std.sync.Shared.with_mutex(state, { mut st =>
             let existing: Vec<JobSlot> = st.slots.clone()
@@ -1339,48 +1342,33 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                     spill_path: r.log_path.clone(),
                 }
                 let base: JobSlot = JobSlot { info: info.clone(), pid: r.pid }
-                let canonical_done = canonical_settled_for(canonical_events, r.id)
-                if canonical_done is .Some(ev_done) {
-                    let pair = history_slot_from_canonical(r, ev_done)
-                    out.push(pair.0)
-                    heals.push(pair.1)
-                    count += 1u64
-                    continue
-                }
                 if r.finished_at > 0u64 || is_terminal(info.status) {
-                    // Durable history: listable, never polled again, and never re-delivered as a
-                    // fresh completion notice on a later turn.
-                    out.push(JobSlot {
-                        info: info.clone(),
-                        pid: r.pid,
-                        notice_taken: true,
-                        result_delivered: true,
-                    })
-                    count += 1u64
-                } else if r.pid > 0u64 && alive(r.pid) {
-                    // live orphan: the pump pulls its log and settles it when the process ends
-                    out.push(base)
+                    out.push(JobSlot { info: info.clone(), pid: r.pid, notice_taken: true, result_delivered: true })
                     count += 1u64
                 } else {
-                    // Dead while nobody watched. A process-durable job (codemode/subagent) cannot
-                    // have survived the writ exit; a durable process job settles from its exit
-                    // sidecar (exit unknown if absent).
-                    let pulled: JobSlot = pull_slot(base)
-                    let outcome: writ.core.JobOutcome = if r.durability == "process" && r.pid == 0u64 {
-                        writ.core.JobOutcome { status: .Failed, detail: "lost when writ exited", exit_code: Option.None, result: Option.None }
-                    } else {
-                        outcome_from_exit(pulled)
+                    let canonical_done = canonical_settled_for(canonical_events, r.id)
+                    if canonical_done is .Some(ev_done) {
+                        let pair = history_slot_from_canonical(r, ev_done)
+                        out.push(pair.0)
+                        heals.push(pair.1)
+                        count += 1u64
+                        continue
                     }
-                    let recovered_fin: u64 = if r.started_at > 0u64 { r.started_at } else { now }
-                    let settled: JobSlot = settle_slot(pulled, outcome, recovered_fin)
-                    let log_path: str = if r.log_path.len() > 0u64 {
-                        r.log_path.clone()
+                    if r.pid > 0u64 && alive(r.pid) {
+                        out.push(base)
+                        count += 1u64
                     } else {
-                        std.path.join(config.dir, "${r.id}.log")
+                        let pulled: JobSlot = pull_slot(base)
+                        let outcome: writ.core.JobOutcome = if r.durability == "process" && r.pid == 0u64 {
+                            writ.core.JobOutcome { status: .Failed, detail: "lost when writ exited", exit_code: Option.None, result: Option.None }
+                        } else { outcome_from_exit(pulled) }
+                        let recovered_fin: u64 = if r.started_at > 0u64 { r.started_at } else { now }
+                        let settled: JobSlot = settle_slot(pulled, outcome, recovered_fin)
+                        let log_path: str = if r.log_path.len() > 0u64 { r.log_path.clone() } else { std.path.join(config.dir, "${r.id}.log") }
+                        writ.core.JobMetadataStore.save(record_of(settled.info, settled.pid, log_path, settled.cursor))
+                        out.push(settled)
+                        count += 1u64
                     }
-                    writ.core.JobMetadataStore.save(record_of(settled.info, settled.pid, log_path, settled.cursor))
-                    out.push(settled)
-                    count += 1u64
                 }
             }
             let noted: Vec<JobSlot> = []

@@ -225,26 +225,16 @@ priv fn file_mtime_ns(path: str) -> u64 needs { std.sys.Fs } {
     if ns > 0i64 { ns.to_u64() } else { 0u64 }
 }
 
-priv fn prepare_file_config(config: SessionConfig) -> SessionConfig needs { std.sys.Fs, writ.core.SessionMetadata } {
+priv fn prepare_file_config(config: SessionConfig) -> SessionConfig needs { writ.core.SessionMetadata } {
+    // Read-only cwd lookup on startup: never decode the whole JSONL or write SQLite here.
+    // `initial_file` already loads the log once; cwd metadata is persisted by normal
+    // index_session hooks on resume/append (and refreshed in worker-side list/index paths).
     let prepared = config.clone()
-    let rows: Vec<writ.core.SessionIndexEntry> = writ.core.SessionMetadata.list()
-    for row in rows {
-        if row.path == config.path {
-            if row.cwd.len() > 0u64 { prepared.cwd = row.cwd.clone() }
+    for row in writ.core.SessionMetadata.list() {
+        if row.path == config.path && row.cwd.len() > 0u64 {
+            prepared.cwd = row.cwd.clone()
+            break
         }
-    }
-    // Backfill legacy metadata rows as soon as this session is opened on disk. If row cwd is
-    // known it always wins over the directory from which Writ was invoked this time.
-    let exists: bool = if prepared.path.len() > 0u64 { try { std.sys.Fs.exists(prepared.path)? } catch { std.sys.IoError { .. } => false } } else { false }
-    if exists {
-        let events: Vec<writ.core.SessionEvent> = load_events(prepared.path)
-        let msgs = writ.core.project_messages(events)
-        let mtime: u64 = file_mtime_ns(prepared.path)
-        writ.core.SessionMetadata.upsert(writ.core.SessionIndexEntry {
-            id: prepared.id.clone(), path: prepared.path.clone(), messages: msgs.len(),
-            tokens: writ.core.estimate_messages_tokens(msgs),
-            updated_at_ns: if mtime > 0u64 { mtime } else { std.perf.now_ns() }, cwd: prepared.cwd.clone(),
-        })
     }
     prepared
 }
@@ -382,9 +372,6 @@ priv fn init_events(init: FileInit) -> std.sync.Shared<std.sync.Mutex<Vec<writ.c
     std.sync.Shared.new_mutex<Vec<writ.core.SessionEvent>>(init.events.clone())
 }
 
-priv fn init_written(init: FileInit) -> std.sync.Shared<std.sync.Mutex<bool>> {
-    std.sync.Shared.new_mutex<bool>(init.materialized)
-}
 
 priv fn is_conversation_role(role: writ.core.Role) -> bool {
     if role is .User { return true }
@@ -652,4 +639,8 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         let saved: bool = writ.core.SessionMetadata.save_prefs(cfg.id, prefs)
         let _ = saved
     }
+}
+
+priv fn init_written(init: FileInit) -> std.sync.Shared<std.sync.Mutex<bool>> {
+    std.sync.Shared.new_mutex<bool>(init.materialized)
 }

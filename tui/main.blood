@@ -5007,10 +5007,11 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         image_display,
         attachments_root,
     }
-    state.entries = entries_from_messages(writ.core.SessionStore.messages())
+    let boot_messages: Vec<writ.core.Message> = writ.core.SessionStore.messages()
+    state.entries = entries_from_messages(boot_messages)
     state.pending_rows = inbox_ui_rows()
     state.tokens = writ.core.AgentLoop.usage_tokens()
-    state.messages = writ.core.SessionStore.len()
+    state.messages = boot_messages.len()
     state.context_window = writ.core.ModelSwitch.context_window()
     state.current_effort = writ.core.ModelSwitch.current_effort()
     if resume_picker {

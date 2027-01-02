@@ -119,7 +119,7 @@ histories, run `writ recall --sync` once or allow subsequent queries to continue
 an explicit `PRAGMA table_info(sessions)` + `ALTER TABLE` migration on legacy databases, and an
 empty incoming cwd never overwrites a known one. Reopening a known session preserves its saved
 project cwd rather than adopting a different shell cwd; legacy sessions get their first observed
-cwd persisted when opened or resumed in `FileSession`.
+cwd recorded by `FileSession` on resume/append (startup lookup itself stays read-only so opening a large session does not re-decode or rewrite metadata synchronously).
 
 Code Mode passes the host `cwd` into `CodeModeConfig.cwd`, so
 `recall.search({ query, scope: "project" })` automatically scopes to the current workspace. CLI

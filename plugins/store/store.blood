@@ -394,6 +394,7 @@ pub fn prune_jobs(path: str, now_ms: u64, max_age_ms: u64, max_count: u64) -> u6
     let _ = db.exec(SCHEMA)?
     let _ = db.exec(JOB_SCHEMA)?
     let _ = db.exec(SCHEMA_VERSION_SQL)?
+    let _ = db.exec("BEGIN")?
     let removed: u64 = 0u64
     if max_age_ms > 0u64 {
         let cutoff: i64 = if now_ms > max_age_ms { (now_ms - max_age_ms).to_i64() } else { 0i64 }
@@ -412,6 +413,7 @@ pub fn prune_jobs(path: str, now_ms: u64, max_age_ms: u64, max_count: u64) -> u6
             i += 1u64
         }
     }
+    let _ = db.exec("COMMIT")?
     removed
 }
 
