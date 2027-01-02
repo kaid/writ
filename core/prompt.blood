@@ -60,7 +60,7 @@ pub fn minimal_prompt_text(input: PromptInput) -> str {
                 }
             }
             if has_jobs {
-                section.push("\n- Background jobs: track every job id you start. You are notified in-session when a job finishes — do not busy-poll or sleep on one; keep working on independent steps and do not duplicate a running job's work. Before giving a final answer, collect every still-relevant job with job_output (set wait: true only when you are genuinely blocked on it), and job_kill jobs that stopped mattering.")
+                section.push("\n- Background jobs: track every job id you start. You are notified in-session when a job finishes — do not busy-poll or sleep on one; keep working on independent steps and do not duplicate a running job's work. Use a non-blocking job_output only to peek at mid-run output while you work on something else. When nothing else is left to do, end your turn instead of blocking: the completion notice wakes you for the next step, and a blocking job_output wait (wait: true, only when you are genuinely blocked on it) also returns early when the user steers or the turn is cancelled. Before giving a final answer, collect every still-relevant job with job_output and job_kill jobs that stopped mattering.")
             }
             parts.push(section)
         }

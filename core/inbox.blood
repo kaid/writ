@@ -535,3 +535,31 @@ priv fn clear_lists(st: InboxState) needs { SessionStore } {
         }))
     }
 }
+
+/// Promote pending job completion notices (`next-step`, `source: "job"`) into a single wakeup
+/// turn (`next-turn`, `source: "job"`) when no prompt is queued. Shared by every frontend's idle
+/// wake loop (TUI poller, `writ run`, `writ serve`) so a finished background job wakes an idle
+/// session the same way everywhere. `max_wakes == 0` means unlimited consecutive wakes.
+pub fn promote_job_notice(max_wakes: u64, wakes: u64) -> bool needs { Inbox } {
+    if max_wakes > 0u64 && wakes >= max_wakes { return false }
+    let st: InboxState = Inbox.state()
+    let ids: Vec<str> = []
+    let parts: Vec<str> = []
+    let total_bytes: u64 = 0u64
+    for p in st.next_step {
+        if p.message.source != SOURCE_JOB { continue }
+        let piece: str = if p.message.content.len() > 3_000u64 {
+            let end: u64 = p.message.content.floor_char_boundary(3_000u64)
+            "${p.message.content[0u64..end]}…"
+        } else { p.message.content.clone() }
+        if total_bytes + piece.len() > 16_000u64 { continue }
+        total_bytes += piece.len()
+        ids.push(p.id.clone())
+        parts.push(piece)
+    }
+    if ids.len() == 0u64 { return false }
+    for id in ids { let _ = Inbox.remove(id) }
+    let body: str = if parts.len() == 1u64 { parts[0].clone() } else { std.text.join(parts, "\n\n") }
+    let _ = Inbox.deliver(.NextTurn, Message { role: .User, content: body, source: SOURCE_JOB })
+    true
+}

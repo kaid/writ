@@ -329,13 +329,14 @@ Three tools, registered by the tool layer in this plugin, independent of produce
 - `job_output` also drops any pending completion notice for that job from the inbox (§7.3), so a
   collected job is never reported twice.
 
-writ note: the TUI turns typed input into `Job.Ask` submissions for the *next* turn (there is no
-mid-turn steer today), so "a user message queued for the current step" in dsh becomes "a user
-submission is pending in the TUI". The wait needs a `steer_pending: || -> bool` predicate supplied
-by the caller (a `Shared<Mutex<bool>>`/atomic the TUI sets on submit and the worker clears when it
-starts the turn) and a `cancelled: || -> bool` — both checked between sleep slices, the same
-pattern `bash` already uses for its timeout wait. If a steer arrives, the turn can then end and
-the user's message is served; the job keeps running and its completion is still notified.
+writ note: implemented with `writ.core.Jobs.wait(id, timeout_ms, owner, interrupted)` in
+`LocalJobs`. Settlement and owner turn cancellation (`cancel_attached(owner)` bumps the owner's
+cancel epoch) wake waiters through the registry's wake channel; the tool's `interrupted`
+closure checks the inbox's `next-step` lane for a human-authored message (`is_user_authored`),
+so completion notices and other injected context never end a wait. The wait is capped at
+`WAIT_SLICE_NS` slices only to observe that inbox signal; it never polls `Jobs.get` on a sleep
+loop and never touches the read cursor. A steer returns `user steered`, turn cancellation
+returns `cancelled`, both leave the job running with its completion notice still pending.
 
 ### 7.2 `job_list` and `job_kill`
 

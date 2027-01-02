@@ -900,3 +900,124 @@ test "recover trusts canonical settled job events over stale running metadata an
         assert writ.core.Jobs.recover("sess-1") == 0u64; assert pending_notices().len() == 0u64
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Event-driven wait + interruptible job_output
+// ---------------------------------------------------------------------------------------------
+
+priv fn wait_code(outcome: writ.core.JobWait) -> i64 {
+    match outcome {
+        .Settled => 1i64,
+        .TimedOut => 2i64,
+        .Interrupted => 3i64,
+        .Cancelled => 4i64,
+        .Unknown => 5i64,
+    }
+}
+
+test "Jobs.wait wakes on settlement without polling and times out cleanly" {
+    provide { std.tasks.PoolTasks } {
+        provide {
+            writ.core.MemorySession,
+            writ.core.NoJobMetadata,
+            writ.core.DefaultInbox,
+            TestSessionControl,
+            std.sys.MemFs,
+            std.sys.SystemProcess,
+            std.sys.Clock = std.sys.Clock.Live,
+            LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }),
+        } {
+            let id: str = match writ.core.Jobs.register("bash", "sleep 5", "sess-1", false, "durable", "") {
+                .Some(v) => v,
+                .None => "missing",
+            }
+            // Unknown job fails closed instead of blocking.
+            assert wait_code(writ.core.Jobs.wait("bash-nope", 50u64, "sess-1", { => false })) == 5i64
+            // Timeout leaves the job running and returns promptly at the deadline.
+            let t0: u64 = std.sys.Clock.now()
+            let timed = writ.core.Jobs.wait(id, 120u64, "sess-1", { => false })
+            let timeout_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+            assert wait_code(timed) == 2i64
+            assert timeout_ms >= 60u64
+            assert writ.core.Jobs.get(id) is .Some(info) && info.status is .Running
+
+            // A concurrent settle wakes the waiter well before its own deadline.
+            let result: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(0i64)
+            scope {
+                let waiter = fork {
+                    let out = writ.core.Jobs.wait(id, 5_000u64, "sess-1", { => false })
+                    std.sync.Shared.with_mutex(result, { mut v => v = wait_code(out) })
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 80_000_000i64 })
+                let t1: u64 = std.sys.Clock.now()
+                writ.core.Jobs.settle(id, writ.core.JobOutcome { status: .Completed, detail: "exit code: 0", exit_code: Option.Some(0i64) })
+                std.tasks.Task.join_ok(move waiter)
+                let wake_ms: u64 = (std.sys.Clock.now() - t1) / 1_000_000u64
+                assert wake_ms < 1_000u64
+            }
+            std.sync.Shared.release_mutex(result)
+        }
+    }
+}
+
+test "job_output wait returns early when the user steers or the turn is cancelled" {
+    provide { std.tasks.PoolTasks } {
+        provide {
+            writ.core.MemorySession,
+            writ.core.NoJobMetadata,
+            writ.core.DefaultInbox,
+            TestSessionControl,
+            std.sys.MemFs,
+            std.sys.SystemProcess,
+            std.sys.Clock = std.sys.Clock.Live,
+            InnerTools,
+            LocalJobs(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }),
+            BackgroundTools(JobsConfig { cwd: "/tmp", dir: "/tmp/writ-bg-test" }),
+        } {
+            let id: str = match writ.core.Jobs.register("bash", "build", "sess-1", false, "durable", "") {
+                .Some(v) => v,
+                .None => "missing",
+            }
+            // An injected job notice in the inbox must not release the wait.
+            let _ = writ.core.Inbox.deliver(.NextStep, writ.core.Message { role: .User, content: "background job bash-9 finished", source: writ.core.SOURCE_JOB })
+            let notice_read = writ.core.Tools.call(writ.core.ToolCall { id: "o0", name: "job_output", arguments: "{\"job_id\":\"${id}\",\"wait\":true,\"timeout_ms\":150}" })
+            assert !notice_read.is_error
+            assert notice_read.content.contains("[status: running")
+            assert !notice_read.content.contains("user steered")
+            let _ = writ.core.Inbox.clear()
+
+            // A human steer releases the wait immediately and leaves the job running.
+            let _ = writ.core.Inbox.deliver(.NextStep, writ.core.Message { role: .User, content: "change of plan", source: writ.core.SOURCE_STEER })
+            let t0: u64 = std.sys.Clock.now()
+            let steered = writ.core.Tools.call(writ.core.ToolCall { id: "o1", name: "job_output", arguments: "{\"job_id\":\"${id}\",\"wait\":true,\"timeout_ms\":5000}" })
+            let steer_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+            assert !steered.is_error
+            assert steered.content.contains("user steered")
+            assert steered.content.contains("[status: running")
+            assert steer_ms < 1_500u64
+            assert writ.core.Jobs.get(id) is .Some(info) && info.status is .Running
+            let _ = writ.core.Inbox.clear()
+
+            // Turn cancellation (owner epoch bump) releases a blocked wait without killing the job.
+            let result: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+            let t1: u64 = std.sys.Clock.now()
+            scope {
+                let waiter = fork {
+                    let r = writ.core.Tools.call(writ.core.ToolCall { id: "o2", name: "job_output", arguments: "{\"job_id\":\"${id}\",\"wait\":true,\"timeout_ms\":5000}" })
+                    std.sync.Shared.with_mutex(result, { mut v => v = r.content.clone() })
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 80_000_000i64 })
+                let _ = writ.core.Jobs.cancel_attached("sess-1")
+                std.tasks.Task.join_ok(move waiter)
+            }
+            let cancel_ms: u64 = (std.sys.Clock.now() - t1) / 1_000_000u64
+            assert cancel_ms < 1_500u64
+            std.sync.Shared.with_mutex(result, { v =>
+                assert v.contains("cancelled")
+                assert v.contains("[status: running")
+            })
+            assert writ.core.Jobs.get(id) is .Some(info) && info.status is .Running
+            std.sync.Shared.release_mutex(result)
+        }
+    }
+}

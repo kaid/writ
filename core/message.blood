@@ -59,8 +59,21 @@ pub struct Message {
     @std.Json(omit_empty: true) pub images: Vec<ImageRef> = [],
     /// Producer of a user-role message: empty for a human prompt, `job` for a background-job
     /// completion notice injected by the loop. Consumers use it to tell injected context from
-    /// human-authored turns (the TUI must not render them as user bubbles or offer undo).
+    /// human-authored turns (the TUI must not render them as user bubbles or offer undo, and a
+    /// blocking tool wait must not treat a completion notice as user steering).
     @std.Json(omit_empty: true) pub source: str = "",
+}
+
+/// `Message.source` of a background-job completion notice (injected context, not a human turn).
+pub const SOURCE_JOB: str = "job"
+/// `Message.source` of a mid-turn user steer delivered on the inbox next-step lane.
+pub const SOURCE_STEER: str = "steer"
+
+/// True when a user-role message's `source` names a human-authored input (the empty default, a
+/// UI steer, or an explicit `user` producer) rather than loop-injected context such as a job
+/// completion notice or a context overlay.
+pub fn is_user_authored(source: str) -> bool {
+    source == "" || source == SOURCE_STEER || source == "user"
 }
 
 /// One context file (AGENTS.md and friends) included by the prompt builder.

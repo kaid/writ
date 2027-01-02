@@ -4,7 +4,7 @@ Package {
     name: "writ.background"
     version: "0.1.0"
     caps: [.Fs, .Process, .Clock]
-    test_caps: [.Fs, .Process, .Clock, .Env]
+    test_caps: [.Fs, .Process, .Clock, .Env, .Scheduler]
     deps: [
         Dep { name: "writ.core", caps: [.Clock] }
     ]

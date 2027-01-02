@@ -20,7 +20,11 @@ Two layers compose the feature:
     read (consuming cursor), stdout first then one `[stderr]` section, `log` narration never
     reaches the model; the producer `result` is delivered once after settlement. Every response
     ends with `[status: <word> · <detail> · <elapsed>s]`. `wait: true` blocks until the job
-    settles or the timeout elapses (default 30 s, clamped to 600 s) and leaves the job running.
+    settles, the timeout elapses (default 30 s, clamped to 600 s), the user steers, or the turn
+    is cancelled, and leaves the job running. Settlement and cancellation wake the waiter
+    through `Jobs.wait`'s registry channel (no sleep loop); a human-authored next-step steer
+    releases it too and the result's detail reads `user steered` (or `cancelled` after a turn
+    cancel). Completion notices (`source: "job"`) never release a wait.
   - `job_list` — `<id> [<kind>] <status> — <label>` for the caller's session, or
     `(no background jobs)`.
   - `job_kill {job_id, reason?}` — request cancellation. `kill` itself never signals: it marks
@@ -73,8 +77,10 @@ recovered settlements are history and emit no stale notice); `LocalJobs` remembe
 
 - **while a turn is running**, the loop claims it at the next step boundary and appends it as a
   user-role message — nothing else appends to the log mid-step;
-- **while idle**, the TUI poller wakes a `next-turn` turn for a job-origin pending row (subject
-  to `WRIT_MAX_WAKES`/`WRIT_JOBS_WAKE`); the loop then claims it as the turn's opening message.
+- **while idle**, the frontends wake a `next-turn` turn for a job-origin pending row (subject
+  to `WRIT_MAX_WAKES`/`WRIT_JOBS_WAKE`) through the core helper
+  `writ.core.promote_job_notice` — the TUI poller, `writ run` and `writ serve` all share it;
+  the loop then claims it as the turn's opening message.
 
 A terminal `job_output` read withdraws the pending inbox notice by id; if the notice had not
 been claimed yet it hands back the held inline output/result, otherwise the read stays spent.

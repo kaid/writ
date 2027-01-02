@@ -410,17 +410,17 @@ test "job notices are promoted into wakeup turns only while the wake budget allo
     provide { writ.core.MemorySession, writ.core.DefaultInbox } {
         let _ = writ.core.Inbox.deliver(.NextStep, writ.core.Message { role: .User, content: "background job bash-1 finished", source: "job" })
         // Budget 1 with 1 already spent: the notice stays pending in the next-step lane.
-        assert !promote_job_notice(1u64, 1u64)
+        assert !writ.core.promote_job_notice(1u64, 1u64)
         assert writ.core.Inbox.state().next_step.len() == 1u64
         assert writ.core.Inbox.state().next_turn.len() == 0u64
         // Budget left: the notice becomes a queued prompt (source preserved) the loop can claim.
-        assert promote_job_notice(1u64, 0u64)
+        assert writ.core.promote_job_notice(1u64, 0u64)
         let st = writ.core.Inbox.state()
         assert st.next_step.len() == 0u64
         assert st.next_turn.len() == 1u64
         assert st.next_turn[0u64].message.source == "job"
         // Nothing left to promote on the next pass.
-        assert !promote_job_notice(0u64, 1u64)
+        assert !writ.core.promote_job_notice(0u64, 1u64)
     }
 }
 

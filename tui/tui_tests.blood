@@ -2545,13 +2545,13 @@ test "promote_job_notice moves an idle next-step job notice to a wakeup next-tur
             content: "background job bash-9 finished",
             source: "job",
         })
-        assert promote_job_notice(0u64, 0u64)
+        assert writ.core.promote_job_notice(0u64, 0u64)
         let st = writ.core.Inbox.state()
         assert st.next_step.len() == 0u64
         assert st.next_turn.len() == 1u64
         assert st.next_turn[0u64].message.source == "job"
         assert st.next_turn[0u64].message.content == "background job bash-9 finished"
-        assert !promote_job_notice(0u64, 0u64)
+        assert !writ.core.promote_job_notice(0u64, 0u64)
     }
 }
 
@@ -2593,7 +2593,7 @@ test "promote_job_notice coalesces many pending job notices into one wakeup prom
             let _ = writ.core.Inbox.deliver(.NextStep, writ.core.Message { role: .User, content: "background job bash-${i} finished", source: "job" })
         }
         let _ = writ.core.Inbox.deliver(.NextStep, writ.core.Message { role: .User, content: "user steering note", source: "steer" })
-        assert promote_job_notice(0u64, 0u64)
+        assert writ.core.promote_job_notice(0u64, 0u64)
         let st = writ.core.Inbox.state()
         assert st.next_turn.len() == 1u64
         assert st.next_turn[0].message.source == "job"

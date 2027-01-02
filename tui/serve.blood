@@ -458,7 +458,7 @@ pub fn serve_stdio(profile: writ.core.Profile, session_path: str) -> u8 needs {
                 }
                 // An idle owner with a pending job notice gets a wakeup turn (source: "job"),
                 // exactly like the TUI poller / `writ run`'s promote_job_notice.
-                if !serve_busy(busy) && promote_job_notice(0u64, 0u64) {
+                if !serve_busy(busy) && writ.core.promote_job_notice(0u64, 0u64) {
                     let _ = worker.send(.Wake)
                 }
                 let slept: bool = try {

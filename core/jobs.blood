@@ -73,6 +73,13 @@ pub struct JobOutcome {
 @derive(Copy, std.Show, std.Eq)
 pub enum KillOutcome { Requested, AlreadyFinished, Unknown }
 
+/// Why a blocking `Jobs.wait` returned. `Settled` means the job is terminal and its output is
+/// ready to read; `TimedOut`, `Interrupted` (waiter-specific input such as a user steer) and
+/// `Cancelled` (the owner's turn was cancelled) all leave the job running and its read cursor
+/// untouched.
+@derive(Copy, std.Show, std.Eq)
+pub enum JobWait { Settled, TimedOut, Interrupted, Cancelled, Unknown }
+
 /// Registry commit events, drained by `poll(owner)`.
 @derive(std.Show, std.Eq)
 pub enum JobEvent {
@@ -141,6 +148,13 @@ pub service Jobs {
     fn read_at(id: str, from: u64) -> JobRead
     /// Request cancellation; the producer's wait loop performs the kill and settles the job.
     fn kill(id: str, reason: str) -> KillOutcome
+    /// Block until job `id` settles or `timeout_ms` elapses. Event-driven: the registry wakes the
+    /// caller when the job settles or the owner's turn is cancelled — never a fixed sleep loop.
+    /// `interrupted` is consulted on each wake so a caller can release the wait on its own signal
+    /// (a user steer waiting in the inbox); return `Interrupted` without touching the job.
+    /// Cancellation is epoch-scoped: it releases only waits already in flight when the owner's
+    /// turn was cancelled, so later waits are unaffected.
+    fn wait(id: str, timeout_ms: u64, owner: str, interrupted: || -> bool) -> JobWait
     /// Commit events for `owner` since the previous poll (its own plus unowned ones).
     fn poll(owner: str) -> Vec<JobEvent>
     /// Adopt durable `JobMetadataStore` records of `owner` that this process has not seen yet:
@@ -193,6 +207,13 @@ pub layer NoJobs: Jobs {
         let _ = id
         let _ = reason
         KillOutcome.Unknown
+    }
+    fn wait(id: str, timeout_ms: u64, owner: str, interrupted: || -> bool) -> JobWait {
+        let _ = id
+        let _ = timeout_ms
+        let _ = owner
+        if interrupted() { return JobWait.Interrupted }
+        JobWait.Unknown
     }
     fn poll(owner: str) -> Vec<JobEvent> { let _ = owner; [] }
     fn recover(owner: str) -> u64 { let _ = owner; 0u64 }

@@ -12,6 +12,9 @@ pub const SETTLED_RETAIN_BYTES: u64 = 16_384u64
 pub const INLINE_OUTPUT_BYTES: u64 = 2_048u64
 pub const DEFAULT_WAIT_MS: u64 = 30_000u64
 pub const MAX_WAIT_MS: u64 = 600_000u64
+/// Longest a blocking `Jobs.wait` sleeps before re-checking caller-side interrupts (a user
+/// steer in the inbox). Job settlement and turn cancellation wake it immediately.
+pub const WAIT_SLICE_NS: u64 = 100_000_000u64
 
 pub struct JobsConfig {
     pub cwd: str = "",
@@ -109,6 +112,21 @@ struct JobSlot {
 struct RegState {
     pub slots: Vec<JobSlot> = [],
     pub events: Vec<writ.core.JobEvent> = [],
+    /// Per-owner turn-cancel epochs: `cancel_attached(owner)` bumps the epoch so in-flight
+    /// `wait` calls for that owner return `Cancelled` without touching the jobs they wait on.
+    pub cancel_epochs: Vec<OwnerCancel> = [],
+}
+
+struct OwnerCancel {
+    pub owner: str,
+    pub epoch: u64 = 0u64,
+}
+
+priv fn cancel_epoch_of(st: RegState, owner: str) -> u64 {
+    for c in st.cancel_epochs {
+        if c.owner == owner { return c.epoch }
+    }
+    0u64
 }
 
 priv fn retain_cap(status: writ.core.JobStatus) -> u64 {
@@ -382,7 +400,7 @@ priv fn deliver_notice(s: JobSlot, now: u64) -> JobSlot needs { writ.core.Inbox 
             let id: str = writ.core.Inbox.deliver(.NextStep, writ.core.Message {
                 role: .User,
                 content: text.clone(),
-                source: "job",
+                source: writ.core.SOURCE_JOB,
             })
             JobSlot {
                 info: built.info.clone(),
@@ -648,6 +666,7 @@ priv fn cancel_step(s: JobSlot, now: u64) -> JobSlot needs { std.sys.Process } {
 priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, writ.core.JobMetadataStore } {
     let out: Vec<JobSlot> = Vec.with_capacity<JobSlot>(st.slots.len())
     let events: Vec<writ.core.JobEvent> = st.events.clone()
+    let cancel_epochs: Vec<OwnerCancel> = st.cancel_epochs.clone()
     for s in st.slots {
         // Terminal history and pid-less registrations are inert: pull_slot/cancel_step would both
         // return a copy, so skip the double clone (durable job history can be 100+ slots).
@@ -677,7 +696,7 @@ priv fn pump_state(st: RegState, dir: str) -> RegState needs { std.sys.Fs, std.s
             out.push(next)
         }
     }
-    RegState { slots: out, events }
+    RegState { slots: out, events, cancel_epochs }
 }
 
 priv fn release_state(move s: std.sync.Shared<std.sync.Mutex<RegState>>) {
@@ -720,10 +739,39 @@ fn persisted_job_seed() -> Vec<writ.core.JobRecord> needs { writ.core.JobMetadat
     writ.core.JobMetadataStore.list("")
 }
 
+priv fn waiter_inc(w: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(w, { a => { let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel) } })
+}
+
+priv fn waiter_dec(w: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(w, { a => { let _ = std.sync.Atomic.fetch_sub(a, 1u64, std.sync.Ordering.AcqRel) } })
+}
+
+priv fn release_waiters(move w: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic(move w)
+}
+
+/// Send one wakeup byte per registered waiter: a blocked `Jobs.wait` wakes on job settlement or
+/// owner cancellation without polling the registry.
+priv fn wake_all(wake_ch: std.sync.Channel<u8>, waiters: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let n: u64 = std.sync.Shared.with(waiters, { a => std.sync.Atomic.load(a, std.sync.Ordering.Acquire) })
+    let i = 0u64
+    while i < n {
+        let _ = std.sync.Channel.try_send(wake_ch, 1u8)
+        i += 1u64
+    }
+}
+
 pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.JobMetadataStore, writ.core.SessionStore, writ.core.Inbox, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let state: std.sync.Shared<std.sync.Mutex<RegState>> = std.sync.Shared.new_mutex<RegState>(RegState {})
     let persisted_seed: Vec<writ.core.JobRecord> = persisted_job_seed()
+    // Broadcast wakeup for blocking `wait` callers: a state commit sends one byte per registered
+    // waiter (unbounded channel, so it never blocks the committer).
+    let wake_ch: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
+    let waiters: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     defer release_state(move state);
+    defer release_wake(move wake_ch);
+    defer release_waiters(move waiters);
 
     fn available() -> bool { config.enabled }
 
@@ -1025,11 +1073,12 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             }
             .None => (),
         }
+        wake_all(wake_ch, waiters)
     }
 
     fn detach(id: str) -> bool {
         if !config.enabled { return false }
-        std.sync.Shared.with_mutex(state, { mut st =>
+        let detached_ok: bool = std.sync.Shared.with_mutex(state, { mut st =>
             let existing: Vec<JobSlot> = st.slots.clone()
             let out: Vec<JobSlot> = []
             let detached: bool = false
@@ -1069,6 +1118,8 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             st.events = evs
             detached
         })
+        wake_all(wake_ch, waiters)
+        detached_ok
     }
 
     fn cancel_requested(id: str) -> bool {
@@ -1084,7 +1135,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
 
     fn cancel_attached(owner: str) -> u64 {
         if !config.enabled { return 0u64 }
-        std.sync.Shared.with_mutex(state, { mut st =>
+        let count: u64 = std.sync.Shared.with_mutex(state, { mut st =>
             let out: Vec<JobSlot> = st.slots.clone()
             let count = 0u64
             for i in 0..out.len() {
@@ -1097,8 +1148,25 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                 }
             }
             st.slots = out
+            // Bump the owner's cancel epoch so a blocking `job_output` wait releases promptly
+            // (its job keeps running untouched — turn cancellation never kills detached jobs).
+            let epochs: Vec<OwnerCancel> = st.cancel_epochs.clone()
+            let bumped: Vec<OwnerCancel> = []
+            let seen: bool = false
+            for e in epochs {
+                if e.owner == owner {
+                    bumped.push(OwnerCancel { owner: e.owner.clone(), epoch: e.epoch + 1u64 })
+                    seen = true
+                } else {
+                    bumped.push(e.clone())
+                }
+            }
+            if !seen { bumped.push(OwnerCancel { owner: owner.clone(), epoch: 1u64 }) }
+            st.cancel_epochs = bumped
             count
         })
+        wake_all(wake_ch, waiters)
+        count
     }
 
     fn list(owner: str) -> Vec<writ.core.JobInfo> {
@@ -1127,8 +1195,8 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
 
     fn read(id: str) -> writ.core.JobRead {
         if !config.enabled { return writ.core.JobRead {} }
-        std.sync.Shared.with_mutex(state, { mut st =>
-            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
+        let read_back: writ.core.JobRead = std.sync.Shared.with_mutex(state, { mut st =>
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone(), cancel_epochs: st.cancel_epochs.clone() }, config.dir)
             st.events = pumped.events.clone()
             let existing: Vec<JobSlot> = pumped.slots.clone()
             let out: Vec<JobSlot> = []
@@ -1189,6 +1257,8 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             st.slots = out
             result
         })
+        wake_all(wake_ch, waiters)
+        read_back
     }
 
     /// Pure observer read: never pumps, settles, delivers notices or writes the log. Pumping
@@ -1215,7 +1285,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
 
     fn kill(id: str, reason: str) -> writ.core.KillOutcome {
         if !config.enabled { return .Unknown }
-        std.sync.Shared.with_mutex(state, { mut st =>
+        let outcome: writ.core.KillOutcome = std.sync.Shared.with_mutex(state, { mut st =>
             let existing: Vec<JobSlot> = st.slots.clone()
             let out: Vec<JobSlot> = []
             let outcome: writ.core.KillOutcome = .Unknown
@@ -1278,6 +1348,48 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             }
             outcome
         })
+        wake_all(wake_ch, waiters)
+        outcome
+    }
+
+    /// Block until job `id` settles, `timeout_ms` elapses, the owner's turn is cancelled, or the
+    /// caller's `interrupted` closure fires (a user steer pending in the inbox). Settlement and
+    /// cancellation wake the waiter through the registry's wake channel; `interrupted` is checked
+    /// on wake and at most once per `WAIT_SLICE_NS`. Never touches the job's read cursor.
+    fn wait(id: str, timeout_ms: u64, owner: str, interrupted: || -> bool) -> writ.core.JobWait {
+        if !config.enabled { return .Unknown }
+        let start_epoch: u64 = std.sync.Shared.with_mutex(state, { st => cancel_epoch_of(st, owner) })
+        // Register before reading the job state: every state commit wakes one byte per registered
+        // waiter, so a settle racing this check cannot miss the wakeup.
+        waiter_inc(waiters)
+        defer waiter_dec(waiters);
+        let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+        loop {
+            let status: Option<writ.core.JobStatus> = std.sync.Shared.with_mutex(state, { st =>
+                match slot_of(st, id) {
+                    .Some(s) => Option.Some(s.info.status),
+                    .None => Option.None,
+                }
+            })
+            match status {
+                .Some(st) => if is_terminal(st) { return .Settled },
+                .None => return .Unknown,
+            }
+            if interrupted() { return .Interrupted }
+            let epoch_now: u64 = std.sync.Shared.with_mutex(state, { st => cancel_epoch_of(st, owner) })
+            if epoch_now != start_epoch { return .Cancelled }
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline_ns { return .TimedOut }
+            let remain: u64 = deadline_ns - now
+            let slice: u64 = if remain < WAIT_SLICE_NS { remain } else { WAIT_SLICE_NS }
+            match std.sync.Channel.recv_timeout(wake_ch, slice) {
+                .Ok(_) => (),
+                .Err(err) => match err {
+                    .Timeout => (),
+                    .Closed => return .Cancelled,
+                },
+            }
+        }
     }
 
     /// Drain the events for `owner`. This is the only place a settlement's effects are emitted:
@@ -1288,7 +1400,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
     fn poll(owner: str) -> Vec<writ.core.JobEvent> {
         if !config.enabled { return [] }
         let drained: Vec<writ.core.JobEvent> = std.sync.Shared.with_mutex(state, { mut st =>
-            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone() }, config.dir)
+            let pumped: RegState = pump_state(RegState { slots: st.slots.clone(), events: st.events.clone(), cancel_epochs: st.cancel_epochs.clone() }, config.dir)
             st.slots = pumped.slots
             let pending: Vec<writ.core.JobEvent> = pumped.events
             let out: Vec<writ.core.JobEvent> = []
@@ -1300,6 +1412,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             st.events = rest
             out
         })
+        wake_all(wake_ch, waiters)
         for ev in drained {
             match ev {
                 .Settled { job, awaited, .. } => {
@@ -1419,6 +1532,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
         })
         for h in heals { writ.core.JobMetadataStore.save(h) }
         let _ = writ.core.JobMetadataStore.prune(now, 7u64 * 86_400_000u64, 200u64)
+        wake_all(wake_ch, waiters)
         adopted
     }
 }
@@ -1588,7 +1702,7 @@ pub fn job_tool_specs() -> Vec<writ.core.ToolSpec> {
     [
         writ.core.ToolSpec {
             name: "job_output",
-            description: "Read a background job's new output and status (since the previous read). Set wait: true to block until the job settles or timeout_ms elapses (default 30000, max 600000). Every result ends with [status: ...].",
+            description: "Read a background job's new output and status (since the previous read). Set wait: true to block until the job settles, timeout_ms elapses (default 30000, max 600000), you steer, or the turn is cancelled. Every result ends with [status: ...].",
             parameters: r#"{"type":"object","properties":{"job_id":{"type":"string","description":"Job id"},"wait":{"type":"boolean","description":"Block until the job settles or the timeout elapses"},"timeout_ms":{"type":"number","description":"Max wait in milliseconds (default 30000, max 600000)"}},"required":["job_id"]}"#,
         },
         writ.core.ToolSpec {
@@ -1638,7 +1752,7 @@ pub fn render_read(read: writ.core.JobRead, info: writ.core.JobInfo, now: u64) -
     "${body}${note}${res}\n${status_line(info, now)}"
 }
 
-priv fn run_output(call: writ.core.ToolCall) -> writ.core.ToolResult needs { writ.core.Jobs, std.sys.Clock } {
+priv fn run_output(call: writ.core.ToolCall) -> writ.core.ToolResult needs { writ.core.Jobs, writ.core.SessionControl, writ.core.Inbox, std.sys.Clock } {
     let args: JobOutputArgs = try {
         std.json.decode<JobOutputArgs>(if call.arguments.trim().len() == 0u64 { "{}" } else { call.arguments })?
     } catch {
@@ -1649,26 +1763,66 @@ priv fn run_output(call: writ.core.ToolCall) -> writ.core.ToolResult needs { wri
         .None => return err_result(call, "job_output: missing required argument \"job_id\""),
     }
     let wait: bool = args.wait ?? false
-    if wait {
-        let requested: u64 = args.timeout_ms ?? (args.wait_ms ?? DEFAULT_WAIT_MS)
-        let timeout_ms: u64 = if requested == 0u64 { DEFAULT_WAIT_MS } else if requested > MAX_WAIT_MS { MAX_WAIT_MS } else { requested }
-        let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-        let waiting: bool = true
-        while waiting {
-            let terminal: bool = match writ.core.Jobs.get(id) {
-                .Some(info) => is_terminal(info.status),
-                .None => true,
-            }
-            if terminal { break }
-            if std.sys.Clock.now() >= deadline { break }
-            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
-        }
-    }
+    let outcome: writ.core.JobWait = if wait { wait_for_job(id, args) } else { .TimedOut }
     let read: writ.core.JobRead = writ.core.Jobs.read(id)
     let job_opt: Option<writ.core.JobInfo> = read.job.clone()
     match job_opt {
-        .Some(info) => ok_result(call, render_read(read, info, now_ms())),
+        .Some(info) => {
+            let note: str = if is_terminal(info.status) {
+                ""
+            } else {
+                match outcome {
+                    .Interrupted => "user steered",
+                    .Cancelled => "cancelled",
+                    _ => "",
+                }
+            }
+            let shown: writ.core.JobInfo = if note.len() > 0u64 { with_detail(info.clone(), note) } else { info.clone() }
+            ok_result(call, render_read(read, shown, now_ms()))
+        },
         .None => err_result(call, "job_output: unknown job ${id}"),
+    }
+}
+
+/// Clamped blocking wait for `job_output`. The registry wakes on settlement; `interrupted`
+/// releases the wait as soon as a human-authored steer waits in the inbox (`source` "job"
+/// notices and other injected context do not release it).
+priv fn wait_for_job(id: str, args: JobOutputArgs) -> writ.core.JobWait needs { writ.core.Jobs, writ.core.SessionControl, writ.core.Inbox } {
+    let requested: u64 = args.timeout_ms ?? (args.wait_ms ?? DEFAULT_WAIT_MS)
+    let timeout_ms: u64 = if requested == 0u64 { DEFAULT_WAIT_MS } else if requested > MAX_WAIT_MS { MAX_WAIT_MS } else { requested }
+    writ.core.Jobs.wait(id, timeout_ms, current_owner(), { => user_steered_pending() })
+}
+
+/// True when a human-authored message is waiting on the inbox next-step lane (a user steer).
+/// Loop-injected context such as a job completion notice never interrupts a wait.
+priv fn user_steered_pending() -> bool needs { writ.core.Inbox } {
+    let st: writ.core.InboxState = writ.core.Inbox.state()
+    for p in st.next_step {
+        if writ.core.is_user_authored(p.message.source) { return true }
+    }
+    false
+}
+
+/// Copy of `info` with `extra` appended to its `detail` (the model sees why a wait came back
+/// early beside the unchanged job state; stored job state is never mutated).
+priv fn with_detail(info: writ.core.JobInfo, extra: str) -> writ.core.JobInfo {
+    let detail: str = if info.detail.len() == 0u64 { extra.clone() } else { "${info.detail}; ${extra}" }
+    writ.core.JobInfo {
+        id: info.id.clone(),
+        kind: info.kind.clone(),
+        label: info.label.clone(),
+        owner: info.owner.clone(),
+        status: info.status,
+        detail,
+        exit_code: info.exit_code,
+        progress: info.progress.clone(),
+        started_at: info.started_at,
+        finished_at: info.finished_at,
+        durability: info.durability.clone(),
+        attached: info.attached,
+        output_total: info.output_total,
+        output_earliest: info.output_earliest,
+        spill_path: info.spill_path.clone(),
     }
 }
 
@@ -1710,7 +1864,7 @@ priv fn run_kill(call: writ.core.ToolCall) -> writ.core.ToolResult needs { writ.
 /// Wraps another `writ.core.Tools` layer and appends the job controls. `job_output` consumes the
 /// model's output cursor and the once-only result; `job_list` reads the caller's snapshot;
 /// `job_kill` requests cancellation (never signals by itself).
-pub layer BackgroundTools(move config: JobsConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Jobs, writ.core.SessionControl, std.sys.Clock } {
+pub layer BackgroundTools(move config: JobsConfig): writ.core.Tools needs { writ.core.Tools, writ.core.Jobs, writ.core.SessionControl, writ.core.Inbox, std.sys.Clock } {
     fn specs() -> Vec<writ.core.ToolSpec> {
         let out: Vec<writ.core.ToolSpec> = writ.core.Tools.specs()
         if !config.enabled { return out }

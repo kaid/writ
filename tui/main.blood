@@ -132,12 +132,12 @@ fn inbox_ui_rows() -> Vec<PendingRow> needs { writ.core.Inbox } {
 fn drop_stale_job_notices() needs { writ.core.Inbox } {
     let st = writ.core.Inbox.state()
     for p in st.next_step {
-        if p.message.source == "job" {
+        if p.message.source == writ.core.SOURCE_JOB {
             let _ = writ.core.Inbox.remove(p.id.clone())
         }
     }
     for p in st.next_turn {
-        if p.message.source == "job" {
+        if p.message.source == writ.core.SOURCE_JOB {
             let _ = writ.core.Inbox.remove(p.id.clone())
         }
     }
@@ -148,7 +148,7 @@ fn drop_stale_job_notices() needs { writ.core.Inbox } {
 /// promote them into a wakeup turn instead of leaving them parked in the queue dock.
 fn has_job_turn(rows: Vec<PendingRow>) -> bool {
     for r in rows {
-        if r.source == "job" { return true }
+        if r.source == writ.core.SOURCE_JOB { return true }
     }
     false
 }
@@ -5489,7 +5489,7 @@ fn run_ui(cwd: str, model: str, session_id: str, session_path: str, profile: wri
                         while keep_going {
                             if !writ.core.AgentLoop.has_pending_turn() {
                                 if promoted_idle_job { break }
-                                promoted_idle_job = promote_job_notice(0u64, 0u64)
+                                promoted_idle_job = writ.core.promote_job_notice(0u64, 0u64)
                                 if !promoted_idle_job { break }
                             }
                             busy_set(worker_busy, true)
