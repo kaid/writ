@@ -300,7 +300,7 @@ pub fn save_job(path: str, job: StoredJob) needs { std.sys.Fs } fails { bsqlite.
         .None => .Null,
     }
     let _ = db.exec_params(
-        "INSERT INTO jobs(id, owner, kind, label, status, detail, exit_code, pid, started_at, finished_at, log_path, read_cursor, durability) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, kind = excluded.kind, label = excluded.label, status = excluded.status, detail = excluded.detail, exit_code = excluded.exit_code, pid = excluded.pid, started_at = excluded.started_at, finished_at = excluded.finished_at, log_path = excluded.log_path, read_cursor = excluded.read_cursor, durability = excluded.durability",
+        "INSERT INTO jobs(id, owner, kind, label, status, detail, exit_code, pid, started_at, finished_at, log_path, read_cursor, durability) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, kind = excluded.kind, label = excluded.label, status = excluded.status, detail = excluded.detail, exit_code = excluded.exit_code, pid = excluded.pid, started_at = excluded.started_at, finished_at = excluded.finished_at, log_path = excluded.log_path, read_cursor = excluded.read_cursor, durability = excluded.durability WHERE jobs.owner = excluded.owner",
         [
             text_val(job.id), text_val(job.owner), text_val(job.kind), text_val(job.label),
             text_val(job.status), text_val(job.detail), exit_val,
@@ -308,6 +308,32 @@ pub fn save_job(path: str, job: StoredJob) needs { std.sys.Fs } fails { bsqlite.
             text_val(job.log_path), .Int(job.read_cursor.to_i64()), text_val(job.durability),
         ],
     )?
+}
+
+pub fn save_job_resilient(path: str, job: StoredJob) -> bool needs { std.sys.Fs } {
+    let attempt = 0u64
+    while attempt < 5u64 {
+        let r: Result<(), bsqlite.Error> = try {
+            save_job(path, job)?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        if r.is_ok() { return true }
+        let until: u64 = std.perf.now_ns() + 1_000_000u64
+        while std.perf.now_ns() < until {}
+        attempt += 1u64
+    }
+    // Persist a diagnostic outside stdout/TUI so a final failure is observable without adding a
+    // service dependency to the metadata layer.
+    write_job_meta_warning("${path}.jobmeta-warnings.log", job.id)
+    false
+}
+
+fn write_job_meta_warning(warn_path: str, job_id: str) -> bool needs { std.sys.Fs } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(warn_path, std.sys.OpenHow.Append)? } catch { std.sys.IoError { .. } => return false }
+    let line: str = "job metadata save failed after retries: ${job_id}\n"
+    let wrote: bool = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line))?; true } catch { std.sys.IoError { .. } => false }
+    let closed: bool = try { let _ = std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    wrote && closed
 }
 
 /// Load one job record; `None` when the id is unknown.
@@ -481,16 +507,7 @@ pub layer SqliteJobMetadata(move db_path: str): writ.core.JobMetadataStore needs
     }
 
     fn save(record: writ.core.JobRecord) {
-        let saved: Result<(), bsqlite.Error> = try {
-            save_job(db_path, to_stored(record))?
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
-        }
-        match saved {
-            .Ok(_) => (),
-            .Err(err) => { let _ = err },
-        }
+        let _ = save_job_resilient(db_path, to_stored(record))
     }
 
     fn remove(id: str) -> bool {

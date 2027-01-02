@@ -303,3 +303,17 @@ test "sessions cwd column migrates legacy databases and never overwrites known c
         assert rows[0].messages == 3u64
     }
 }
+
+test "job metadata save cannot overwrite a different owner on colliding local job ids" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-job-owner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p: str = std.path.join(std.r#test.TempDir.path(tmp), "jobs.db")
+        save_job(p, StoredJob { id: "bash-1", owner: "sess-a", kind: "bash", label: "mine", status: "running", pid: 11u64, started_at: 100u64 })?
+        save_job(p, StoredJob { id: "bash-1", owner: "sess-b", kind: "bash", label: "foreign", status: "running", pid: 22u64, started_at: 101u64 })?
+        assert list_jobs(p, "sess-a")?.len() == 1u64
+        assert list_jobs(p, "sess-b")?.len() == 0u64
+        save_job(p, StoredJob { id: "bash-1", owner: "sess-a", kind: "bash", label: "mine", status: "completed", finished_at: 200u64 })?
+        assert list_jobs(p, "sess-a")?[0].status == "completed"
+    }
+}

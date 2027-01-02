@@ -693,6 +693,29 @@ priv fn current_owner() -> str needs { writ.core.SessionControl } {
 // LocalJobs: the in-memory registry layer
 // ---------------------------------------------------------------------------------------------
 
+priv fn canonical_settled_for(events: Vec<writ.core.SessionEvent>, job_id: str) -> Option<writ.core.JobEventRecord> {
+    let found: Option<writ.core.JobEventRecord> = .None
+    for ev in events {
+        if ev.kind == writ.core.EVENT_JOB {
+            if ev.job is .Some(j) {
+                if j.event == "settled" && j.job_id == job_id { found = Option.Some(j.clone()) }
+            }
+        }
+    }
+    found
+}
+
+priv fn history_slot_from_canonical(r: writ.core.JobRecord, ev: writ.core.JobEventRecord) -> (JobSlot, writ.core.JobRecord) {
+    let info = writ.core.JobInfo {
+        id: r.id.clone(), kind: r.kind.clone(), label: r.label.clone(), owner: r.owner.clone(),
+        status: status_from_text(ev.status), detail: ev.detail.clone(), exit_code: ev.exit_code,
+        started_at: ev.started_at, finished_at: ev.finished_at, durability: r.durability.clone(),
+        attached: false, spill_path: r.log_path.clone(),
+    }
+    let slot = JobSlot { info: info.clone(), pid: r.pid, cursor: r.read_cursor, notice_taken: true, result_delivered: true }
+    (slot, record_of(info, r.pid, r.log_path, r.read_cursor))
+}
+
 pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.JobMetadataStore, writ.core.SessionStore, writ.core.Inbox, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let state: std.sync.Shared<std.sync.Mutex<RegState>> = std.sync.Shared.new_mutex<RegState>(RegState {})
     defer release_state(move state);
@@ -702,6 +725,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
     fn register(kind: str, label: str, owner: str, attached: bool, durability: str, log_path: str) -> Option<str> {
         if !config.enabled { return Option.None }
         let started: u64 = now_ms()
+        let persisted_jobs: Vec<writ.core.JobRecord> = writ.core.JobMetadataStore.list("")
         let id_opt: Option<str> = std.sync.Shared.with_mutex(state, { mut st =>
             let existing: Vec<JobSlot> = st.slots.clone()
             let max_ord: u64 = 0u64
@@ -716,6 +740,16 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                             std.Malformed { .. } => 0u64,
                             std.Overflow { .. } => 0u64,
                         }
+                        if n > max_ord { max_ord = n }
+                    }
+                }
+            }
+            for r in persisted_jobs {
+                if r.kind == kind {
+                    let start: u64 = kind.len() + 1u64
+                    if r.id.len() > start {
+                        let suffix: str = r.id[start..r.id.len()].clone()
+                        let n: u64 = try { std.num.parse_u64(suffix)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
                         if n > max_ord { max_ord = n }
                     }
                 }
@@ -1277,6 +1311,10 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
         if !config.enabled { return 0u64 }
         let records: Vec<writ.core.JobRecord> = writ.core.JobMetadataStore.list(owner)
         let now: u64 = now_ms()
+        // Canonical session log outranks derived SQLite job metadata. A stale `running` metadata
+        // row for a job that already has `EVENT_JOB settled` must never be re-settled or re-notified.
+        let canonical_events: Vec<writ.core.SessionEvent> = writ.core.SessionStore.events()
+        let heals: Vec<writ.core.JobRecord> = []
         let adopted: u64 = std.sync.Shared.with_mutex(state, { mut st =>
             let existing: Vec<JobSlot> = st.slots.clone()
             let out: Vec<JobSlot> = existing.clone()
@@ -1301,6 +1339,14 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                     spill_path: r.log_path.clone(),
                 }
                 let base: JobSlot = JobSlot { info: info.clone(), pid: r.pid }
+                let canonical_done = canonical_settled_for(canonical_events, r.id)
+                if canonical_done is .Some(ev_done) {
+                    let pair = history_slot_from_canonical(r, ev_done)
+                    out.push(pair.0)
+                    heals.push(pair.1)
+                    count += 1u64
+                    continue
+                }
                 if r.finished_at > 0u64 || is_terminal(info.status) {
                     // Durable history: listable, never polled again, and never re-delivered as a
                     // fresh completion notice on a later turn.
@@ -1325,7 +1371,8 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                     } else {
                         outcome_from_exit(pulled)
                     }
-                    let settled: JobSlot = settle_slot(pulled, outcome, now)
+                    let recovered_fin: u64 = if r.started_at > 0u64 { r.started_at } else { now }
+                    let settled: JobSlot = settle_slot(pulled, outcome, recovered_fin)
                     let log_path: str = if r.log_path.len() > 0u64 {
                         r.log_path.clone()
                     } else {
@@ -1341,6 +1388,7 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
             st.slots = noted
             count
         })
+        for h in heals { writ.core.JobMetadataStore.save(h) }
         let _ = writ.core.JobMetadataStore.prune(now, 7u64 * 86_400_000u64, 200u64)
         adopted
     }

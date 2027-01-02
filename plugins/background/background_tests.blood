@@ -655,7 +655,7 @@ test "recover adopts durable records: history rows, live orphans and sidecar-set
         }
         assert j3.status is .Completed
         assert j3.exit_code is .Some(0i64)
-        assert j3.finished_at > 0u64
+        assert j3.finished_at == 4_000u64
         let read = writ.core.Jobs.read_at("bash-3", 0u64)
         assert read.chunks.len() == 1u64
         assert read.chunks[0u64].text == "orphan output\n"
@@ -834,5 +834,66 @@ test "settlement effects happen only when poll drains the Settled event, never i
         for _i in 0..3u64 { let _ = writ.core.Jobs.poll("sess-1") }
         assert pending_notices().len() == 2u64
         assert writ.core.job_records(writ.core.SessionStore.events()).len() == 4u64
+    }
+}
+
+layer HealingJobStore: writ.core.JobMetadataStore {
+    let rows: std.sync.Shared<std.sync.Mutex<Vec<writ.core.JobRecord>>> = std.sync.Shared.new_mutex<Vec<writ.core.JobRecord>>([
+        writ.core.JobRecord {
+            id: "bash-77", owner: "sess-1", kind: "bash", label: "already done", status: "running",
+            pid: 99_999_999u64, started_at: 1_000u64, log_path: "/stale/bash-77.log", durability: "durable",
+        },
+    ])
+    fn list(owner: str) -> Vec<writ.core.JobRecord> {
+        std.sync.Shared.with_mutex(rows, { rs =>
+            let out: Vec<writ.core.JobRecord> = []
+            for r in rs { if owner.len() == 0u64 || r.owner == owner { out.push(r.clone()) } }
+            out
+        })
+    }
+    fn get(id: str) -> Option<writ.core.JobRecord> {
+        std.sync.Shared.with_mutex(rows, { rs =>
+            for r in rs { if r.id == id { return Option.Some(r.clone()) } }
+            Option.None
+        })
+    }
+    fn save(record: writ.core.JobRecord) {
+        std.sync.Shared.with_mutex(rows, { mut rs =>
+            let found: bool = for i in 0..rs.len() { if rs[i].id == record.id { rs[i] = record.clone(); break true } } else { false }
+            if !found { rs.push(record.clone()) }
+        })
+    }
+    fn remove(id: str) -> bool { let _ = id; true }
+    fn prune(now_ms: u64, max_age_ms: u64, max_count: u64) -> u64 {
+        let _ = now_ms; let _ = max_age_ms; let _ = max_count; 0u64
+    }
+}
+
+test "recover trusts canonical settled job events over stale running metadata and heals without notices" {
+    provide { writ.core.MemorySession, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live, HealingJobStore, writ.core.DefaultInbox, LocalJobs(JobsConfig { cwd: "/tmp", dir: "/stale" }) } {
+        std.sys.Fs.make_dir_all("/stale")?
+        std.sys.Fs.write("/stale/bash-77.log", std.bytes.of_str("already returned inline\n"))?
+        std.sys.Fs.write("/stale/bash-77.log.exit", std.bytes.of_str("0"))?
+        // Canonical session log already recorded settlement at seq/finishedAt 2000.
+        writ.core.SessionStore.append_event(writ.core.job_event(0u64, writ.core.JobEventRecord {
+            event: "settled", job_id: "bash-77", kind: "bash", label: "already done", owner: "sess-1",
+            status: "completed", detail: "exit code: 0", exit_code: Option.Some(0i64), started_at: 1_000u64, finished_at: 2_000u64, awaited: true,
+        }))
+        let before_records = writ.core.job_records(writ.core.SessionStore.events()).len()
+        assert writ.core.Jobs.recover("sess-1") == 1u64
+        assert pending_notices().len() == 0u64
+        assert writ.core.Inbox.state().next_step.len() == 0u64
+        let info = writ.core.Jobs.get("bash-77")
+                match info {
+            .Some(j) => { assert j.status is .Completed; assert j.finished_at == 2_000u64 },
+            .None => assert false,
+        }
+        assert writ.core.job_records(writ.core.SessionStore.events()).len() == before_records
+        match writ.core.JobMetadataStore.get("bash-77") {
+            .Some(r) => { assert r.status == "completed"; assert r.finished_at == 2_000u64 },
+            .None => assert false,
+        }
+        // Re-running recover remains notice-free.
+        assert writ.core.Jobs.recover("sess-1") == 0u64; assert pending_notices().len() == 0u64
     }
 }

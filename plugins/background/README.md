@@ -115,3 +115,19 @@ table in the shared metadata database at `WRIT_STORE_DB` / `writ.store.default_d
 `writ.core.NoJobMetadata` is the inert default. Output bytes stay in the capture/log files —
 the record carries the path, state, exit code, pid and cursor. Metadata never replaces the
 in-memory registry while the process lives.
+
+## Recovery safety (canonical log first)
+
+On startup `Jobs.recover(owner)` cross-checks `SessionStore` `EVENT_JOB settled` records before
+adopting `JobMetadataStore` rows. A job that already has a canonical settlement is adopted as
+history only (`notice_taken`, `result_delivered`), never re-settled and never re-notified; if its
+derived SQLite row was stale `running` (e.g. a dropped/locked metadata write), `recover` heals the
+row back to the canonical status and `finished_at`. Dead orphans that are genuinely unsettled in
+the session log use a non-fabricated completion timestamp (`started_at` when exact completion time
+is unknown) rather than stamping recovery `now` into huge fake durations.
+
+Metadata writes retry transient failures with backoff and, if all attempts fail, append a warning
+line to `<db>.jobmeta-warnings.log` instead of silently losing the failure. `save_job` also refuses
+cross-owner updates on colliding local job IDs (`ON CONFLICT(id) ... WHERE jobs.owner = excluded.owner`),
+so another session/process's `bash-N` cannot overwrite a row owned by this session. Registration
+allocates ordinals above both in-memory and persisted job IDs.

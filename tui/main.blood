@@ -306,6 +306,7 @@ pub struct State {
     pub resume_picker_exit: bool = false,
     pub pending_memory_action: str = "",
     pub pending_memory_arg: str = "",
+    pub pending_hide_range: str = "",
     pub memory_pending_reports: u64 = 0u64,
     /// Generation counter for async full-text search in the sessions picker.
     pub session_search_seq: u64 = 0u64,
@@ -3036,7 +3037,7 @@ fn is_known_command(text: str) -> bool {
     if text == "/help" || text == "/info" || text == "/quit" || text == "/clear" || text == "/model" || text == "/provider" {
         return true
     }
-    if text == "/sessions" || text == "/new" || text == "/compact" || text == "/resume" || text == "/jobs" || text == "/effort" || text == "/approve" || text == "/memory" || text == "/memory run" || text == "/memory review" {
+    if text == "/sessions" || text == "/new" || text == "/compact" || text == "/resume" || text == "/jobs" || text == "/effort" || text == "/approve" || text == "/memory" || text == "/memory run" || text == "/memory review" || text.starts_with("/hide-range ") {
         return true
     }
     text.starts_with("/model ") || text.starts_with("/provider ") || text.starts_with("/resume ")
@@ -3053,6 +3054,11 @@ fn slash_command(mut s: State, text: str, sink: std.sync.Sink<Job>) -> tui.Actio
         s.panel_cursor = 0u64
         s.panel_loading = false
         s.status = tr(s.lang, "status.info")
+        return .Redraw
+    }
+    if text.starts_with("/hide-range ") {
+        s.pending_hide_range = text[11u64..text.len()].trim().clone()
+        s.status = "hiding event range..."
         return .Redraw
     }
     if text == "/memory" || text == "/memory review" {
@@ -4768,6 +4774,35 @@ fn load_profile() -> writ.core.Profile needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+fn parse_u64_quiet(text: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+}
+
+fn apply_pending_hide_range(mut s: State) needs { writ.core.SessionStore } {
+    if s.pending_hide_range.len() == 0u64 { return }
+    let spec: str = s.pending_hide_range.clone()
+    s.pending_hide_range = ""
+    let parts: Vec<str> = spec.split(" ")
+    if parts.len() < 2u64 {
+        s.entries.push(Entry { who: "error", text: "usage: /hide-range <fromSeq> <toSeq>" })
+        return
+    }
+    let from_opt = parse_u64_quiet(parts[0])
+    let to_opt = parse_u64_quiet(parts[1])
+    if from_opt is .None || to_opt is .None { s.entries.push(Entry { who: "error", text: "usage: /hide-range <fromSeq> <toSeq>" }); return }
+    let from_seq: u64 = match from_opt { .Some(v) => v, .None => 0u64 }
+    let to_seq: u64 = match to_opt { .Some(v) => v, .None => 0u64 }
+    if from_seq == 0u64 || to_seq < from_seq {
+        s.entries.push(Entry { who: "error", text: "invalid range (expected 1 <= fromSeq <= toSeq)" })
+        return
+    }
+    writ.core.SessionStore.append_event(writ.core.shadow_event(0u64, writ.core.ShadowMark { from_seq, through_seq: to_seq, reason: "hide-view-range" }))
+    s.entries = entries_from_messages(writ.core.SessionStore.messages())
+    s.scroll = 0u32
+    s.follow_tail = true
+    s.status = "hid event range ${from_seq}-${to_seq} from view (raw log kept)"
+}
+
 fn flush_pending_memory_action(mut s: State, sink: std.sync.Sink<Job>) {
     if s.pending_memory_action.len() == 0u64 { return }
     let action: str = s.pending_memory_action.clone()
@@ -5589,6 +5624,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 prepare_images(mut s)
                 let draw_start_ns: u64 = std.perf.now_ns()
                 flush_pending_memory_action(mut s, memory_job_sink)
+                apply_pending_hide_range(mut s)
                 draw(mut s, mut v)
                 let draw_ns: u64 = std.perf.now_ns() - draw_start_ns
                 let pace_ns: u64 = frame_pace_record(mut s, draw_ns)
@@ -5845,6 +5881,37 @@ fn cli_recall_query(cli_args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env
     if ok { 0 } else { 1 }
 }
 
+fn run_hide_range_offline(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.len() < 3u64 {
+        let _ = std.sys.Stdio.eprintln("usage: writ hide-range <session-id|path> <fromSeq> <toSeq>  (session must be closed)")
+        return 6u8
+    }
+    let target: str = args[0].clone()
+    let from_seq: u64 = match parse_u64_quiet(args[1]) { .Some(v) => v, .None => return 6u8 }
+    let to_seq: u64 = match parse_u64_quiet(args[2]) { .Some(v) => v, .None => return 6u8 }
+    if from_seq == 0u64 || to_seq < from_seq {
+        let _ = std.sys.Stdio.eprintln("invalid range")
+        return 6u8
+    }
+    let dir: str = writ.session.session_dir_from_env()
+    let path: str = if target.contains("/") { target } else { std.path.join(dir, "${target}.jsonl") }
+    let cfg = writ.session.SessionConfig { path, id: file_stem_quiet(target), dir }
+    let store_path: str = writ.store.default_db_path()
+    return provide { writ.store.SqliteMetadataStore(store_path), writ.session.FileSession(cfg) } {
+        writ.core.SessionStore.append_event(writ.core.shadow_event(0u64, writ.core.ShadowMark { from_seq, through_seq: to_seq, reason: "hide-view-range-offline" }))
+        let line: str = "{\"ok\":true,\"from\":${from_seq},\"to\":${to_seq}}\n"
+        let ok: bool = try { std.sys.Stdio.write_out(line)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { 0u8 } else { 1u8 }
+    }
+}
+
+fn file_stem_quiet(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { start = i + 1u64 } }
+    let base: str = path[start..path.len()]
+    if base.ends_with(".jsonl") { base[0u64..base.len() - 6u64].clone() } else { base.clone() }
+}
+
 pub fn main() -> u8 {
     let startup: Startup = provide { std.sys.Host } {
         let cli_args: Vec<str> = std.os.args()
@@ -5915,6 +5982,10 @@ pub fn main() -> u8 {
         if cli == "skill" {
             return cli_skill(cli_args)
         }
+        if cli == "hide-range" {
+            let hargs: Vec<str> = if cli_args.len() > 1u64 { cli_args[1u64..cli_args.len()].to_vec() } else { [] }
+            return run_hide_range_offline(hargs)
+        }
         if cli == "mcp" {
             let recall_rt = writ.recall.prepare_recall_runtime(writ.recall.RecallConfig {})
             return provide {
@@ -5954,7 +6025,7 @@ pub fn main() -> u8 {
             }
         }
         if cli == "help" || cli == "--help" || cli == "-h" {
-            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ recall <query>          search full session history (JSON)\n         writ memory <cmd>            run/review/decide/rollback/status curated memory\n         writ mcp serve               serve read-only session recall over stdio MCP\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  pick a session to resume (or resume id directly)\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_MCUT_MODEL (path to mcut .mcut), WRIT_RECALL=0 (disable Code Mode recall),\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
+            let help: str = "writ — a minimal replaceable harness\n\nusage: writ [options]\n         writ run ...              one headless turn (see writ run --help)\n         writ describe             print the capability card (JSON)\n         writ record <session>     rebuild the run record from a session log (JSON)\n         writ serve --stdio        newline-delimited JSON control plane (see writ serve --help)\n         writ skill [show|setup]   the skill that teaches other agents to drive writ\n         writ sessions                list saved sessions\n         writ recall <query>          search full session history (JSON)\n         writ memory <cmd>            run/review/decide/rollback/status curated memory\n         writ hide-range <id> <a> <b> hide an event range from view while session is closed\n         writ mcp serve               serve read-only session recall over stdio MCP\n         writ plugins                 list compiled-in plugins\n         writ profile                 print the active profile\n\noptions:\n  -r, --resume [id]  pick a session to resume (or resume id directly)\n  --session <id>   use a named session id\n  --profile <path>  profile JSON to use\n\nenvironment: WRIT_MODEL, WRIT_EFFORT, WRIT_CONFIG, WRIT_PROFILE,\n  WRIT_SESSION_DIR, WRIT_JOBS_DIR, WRIT_ATTACHMENTS_DIR, WRIT_IMAGE_PROTOCOL,\n  WRIT_MCUT_MODEL (path to mcut .mcut), WRIT_RECALL=0 (disable Code Mode recall),\n  WRIT_COMPACT_SUMMARIZER, WRIT_MODEL_BASE_URL, AI_GATEWAY_API_KEY / WRIT_VERCEL_*, WRIT_LANG\n"
             let ok: bool = try {
                 std.sys.Stdio.write_out(help)?
                 true

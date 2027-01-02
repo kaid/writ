@@ -93,13 +93,13 @@ test "bash saves full long output to a file and includes grep/sed hints" {
         assert run.content.contains("Full output saved: /tmp/writ-output/bash-")
         assert run.content.contains("grep -n PATTERN")
         assert run.content.contains("sed -n 'START,ENDp'")
-        let entries = std.sys.Fs.list("/tmp/writ-output")?
-        let saved_name = ""
-        for e in entries {
-            if e.name.starts_with("bash-") { saved_name = e.name.clone() }
-        }
-        assert saved_name.len() > 0u64
-        let full = std.sys.Fs.read_text(std.path.join("/tmp/writ-output", saved_name))?
+        // Parse this call's reported spill path rather than picking an arbitrary `bash-*` file
+        // from a shared directory that concurrent Writ processes may also be writing into.
+        let parts = run.content.split("Full output saved: ")
+        assert parts.len() >= 2u64
+        let tail = parts[1]
+        let saved_path: str = tail.split(". Search it with")[0].trim().clone()
+        let full = std.sys.Fs.read_text(saved_path)?
         assert full.len() > 12_000u64
         assert full.contains("1\n2\n3\n")
     }

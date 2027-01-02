@@ -157,7 +157,9 @@ before releasing channels and shared flags.
   list below the prompt; `↑↓` moves the selection, `Tab` completes it, and `Enter` applies and
   runs the highlighted match (the first match by default) when the command name is unfinished.
   Only whitelisted commands are dispatched (other `/...` input, such as an absolute path, is a
-  normal prompt).
+  normal prompt). Admin helper `/hide-range <fromSeq> <toSeq>` appends a projection `shadow_event`
+  in-process (raw log preserved) to hide a noisy event range immediately; offline sessions can use
+  `writ hide-range <session-id|path> <from> <to>` only while that session is not open in another Writ.
 - **Panels below the prompt**: `/model`, `/effort`, `/sessions` and `/jobs` open a panel directly
   under the input row (pi-style, not a floating overlay) with `↑↓`/`jk` selection (also
   `PgUp`/`PgDn` and mouse wheel), `Enter` to act, `Ctrl+N` for a new session in the searchable sessions panel,
@@ -408,3 +410,11 @@ need `writ.background` in the profile (and a job-capable `bash` tool).
   when `~/.agents` or `~/.codex` exists — reporting `created` / `updated` / `unchanged` per
   target (`skill_targets` is pure and tested). No settings file is edited and no hook is
   installed: writ's own prompt already carries the host line.
+
+### Idle job wakeup coalescing
+
+Idle job notices are promoted with `promote_job_notice`: all pending `source: "job"` items in
+`next-step` are coalesced into **one** `next-turn` wakeup message (each item bounded to 3 KiB,
+combined cap 16 KiB). This preserves the "one wakeup prompt" intent—`Inbox.claim(.NextTurn)` also
+claims the `next_step` queue, so promoting only one item used to let the first wake sweep up to a
+dozen stale job notices into a burst of `role: user` history entries.
