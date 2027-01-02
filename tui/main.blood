@@ -4807,6 +4807,96 @@ fn flush_pending_memory_action(mut s: State, sink: std.sync.Sink<Job>) {
     }
 }
 
+fn remove_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn write_lock_quiet(path: str, mine: u64) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.write(path, std.bytes.of_str("${mine}\n"))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn parent_of_path(path: str) -> str {
+    let at: u64 = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i } }
+    path[0u64..at].clone()
+}
+
+fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 || pid > 4_000_000_000u64 { return false }
+    let r: Result<(), std.os.Errno> = try { std.sys.Process.kill(pid, 0)?; Result.Ok(()) } catch { e => Result.Err(e) }
+    r.is_ok()
+}
+
+fn lock_path_for(session_path: str) -> str { "${session_path}.lock" }
+
+fn release_lock_file(lock_path: str, owner_pid: u64) needs { std.sys.Fs } {
+    if lock_path.len() == 0u64 { return }
+    let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(lock_path)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+    if text is .Some(_) {
+        let content: str = match text { .Some(v) => v, .None => "" }
+        let first: str = content.split("\n")[0].trim().clone()
+        let pid: u64 = try { std.num.parse_u64(first)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        if pid == owner_pid { let _ = remove_file_quiet(lock_path) }
+    }
+}
+
+fn acquire_session_lock(session_path: str, holder: std.sync.Shared<std.sync.Mutex<str>>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if session_path.len() == 0u64 { return true }
+    let lp: str = lock_path_for(session_path)
+    let mine: u64 = std.sys.Process.pid().to_u64()
+    let current: str = std.sync.Shared.with_mutex(holder, { s => s.clone() })
+    if current == lp { return true }
+    let acquired: bool = for attempt in 0..4u64 {
+        let _ = attempt
+        let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(lp, std.sys.OpenHow.ReadWriteCreateNew)?) } catch { std.sys.IoError { .. } => Option.None }
+        match fd_opt {
+            .Some(fd) => {
+                let pid_text: str = "${mine}\n"
+                let wrote: bool = try { std.sys.Fs.write_all(fd, std.bytes.of_str(pid_text))?; true } catch { std.sys.IoError { .. } => false }
+                let closed: bool = try { let _ = std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+                if wrote && closed { break true }
+            },
+            .None => (),
+        }
+        let existing: Option<str> = try { Option.Some(std.sys.Fs.read_text(lp)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed { .. } => Option.None }
+        if existing is .None { continue }
+        let content: str = match existing { .Some(v) => v, .None => "" }
+        let first: str = content.split("\n")[0].trim().clone()
+        let other: u64 = try { std.num.parse_u64(first)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        if other != 0u64 && other != mine && pid_alive(other) {
+            return false
+        }
+        // Stale lock from a dead writer: remove and retry the atomic create.
+        let _ = remove_file_quiet(lp)
+    } else { false }
+    if !acquired { return false }
+    if current.len() > 0u64 { release_lock_file(current, mine) }
+    std.sync.Shared.with_mutex(holder, { s => s = lp })
+    true
+}
+
+fn replace_session_lock(session_path: str, holder: std.sync.Shared<std.sync.Mutex<str>>) needs { std.sys.Fs, std.sys.Process } {
+    if session_path.len() == 0u64 { return }
+    let lp: str = lock_path_for(session_path)
+    let mine: u64 = std.sys.Process.pid().to_u64()
+    let current: str = std.sync.Shared.with_mutex(holder, { s => s.clone() })
+    if current.len() > 0u64 && current != lp { release_lock_file(current, mine) }
+    let _ = write_lock_quiet(lp, mine)
+    std.sync.Shared.with_mutex(holder, { s => s = lp })
+}
+
+fn cleanup_session_lock(move holder: std.sync.Shared<std.sync.Mutex<str>>) needs { std.sys.Fs, std.sys.Process } {
+    release_session_lock(holder)
+    std.sync.Shared.release_mutex(move holder)
+}
+
+fn release_session_lock(holder: std.sync.Shared<std.sync.Mutex<str>>) needs { std.sys.Fs, std.sys.Process } {
+    let mine: u64 = std.sys.Process.pid().to_u64()
+    let lp: str = std.sync.Shared.with_mutex(holder, { s => s.clone() })
+    if lp.len() > 0u64 { release_lock_file(lp, mine) }
+    std.sync.Shared.with_mutex(holder, { s => s = "" })
+}
+
 fn run_skills_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, writ.core.Skills } {
     let cmd: str = if args.len() > 0u64 { args[0].clone() } else { "list" }
     let json: str = if cmd == "list" {
@@ -4870,7 +4960,8 @@ pub struct UiFlags {
     pub memory_auto: bool = false,
 }
 
-fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, compact_limit: Option<u64>, flags: UiFlags) -> u8 needs {
+fn run_ui(cwd: str, model: str, session_id: str, session_path: str, profile: writ.core.Profile, compact_limit: Option<u64>, flags: UiFlags) -> u8 needs {
+    std.sys.Process,
     std.sys.Clock,
     writ.core.Memory,
     writ.core.Recall,
@@ -4891,12 +4982,18 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     std.os.ExitCleanup,
     std.sys.Env,
     std.sys.Stdio,
-    std.sys.Process,
     std.sys.Fs,
-    writ.core.Attachments,
-} {
+    writ.core.Attachments,} {
     let resume_picker: bool = flags.resume_picker
     let memory_auto: bool = flags.memory_auto
+    let session_lock: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    if !acquire_session_lock(session_path, session_lock) {
+        let _ = std.sys.Stdio.eprintln("writ: session is already open in another writ process: ${session_id}")
+        release_session_lock(session_lock)
+        std.sync.Shared.release_mutex(move session_lock)
+        return 9u8
+    }
+    defer cleanup_session_lock(move session_lock);
     // Register trusted plugin manifests and validate the composition profile.
     let host = writ.core.PluginHost {}
     let registered: bool = try {
@@ -5156,6 +5253,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
         }
         let turn_worker = fork {
             let lang: str = worker_lang.clone()
+            let worker_lock = session_lock.share()
+            defer std.sync.Shared.release_mutex(move worker_lock);
             let worker_flag = cancel_flag.share()
             let worker_busy = busy_flag.share()
             let approval_mode: u64 = initial_approval
@@ -5297,6 +5396,13 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                         let _ = waker.wake()
                     },
                     .Resume { id } => {
+                        let target_path: str = if session_path.len() > 0u64 { std.path.join(parent_of_path(session_path), "${id}.jsonl") } else { "" }
+                        let opened_ok: bool = acquire_session_lock(target_path, worker_lock)
+                        if !opened_ok {
+                            let _ = ui_sink.send(UiMsg.Notice { text: "session is open in another writ process: ${id}" })
+                            let _ = waker.wake()
+                            continue
+                        }
                         if writ.core.SessionControl.resume(id) {
                             let current: str = writ.core.SessionControl.current_id()
                             let prefs = writ.core.SessionPrefs.load()
@@ -5318,6 +5424,8 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                     },
                     .NewSession => {
                         let id: str = writ.core.SessionControl.new_session()
+                        let fresh_path: str = if session_path.len() > 0u64 { std.path.join(parent_of_path(session_path), "${id}.jsonl") } else { "" }
+                        replace_session_lock(fresh_path, worker_lock)
                         writ.core.AgentLoop.reset_usage()
                         writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
                         let _ = ui_sink.send(UiMsg.SessionLoaded { id, messages: [] })
@@ -6303,7 +6411,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
+                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, startup.session.path.clone(), profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
                 }
             }
         }
@@ -6347,7 +6455,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
+                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, startup.session.path.clone(), profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
                 }
             }
         }
@@ -6392,7 +6500,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
+                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, startup.session.path.clone(), profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
                 }
             }
         }
@@ -6431,7 +6539,7 @@ pub fn main() -> u8 {
             } else {
                 match startup.run {
                     .Some(opts) => run_headless(opts, profile, session_path),
-                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
+                    .None => { if startup.memory_action_args.len() > 0u64 { run_memory_cli_action(startup.memory_action_args) } else { run_ui(cwd, model_label, startup.session.id, startup.session.path.clone(), profile, startup.compact_limit, UiFlags { resume_picker: startup.resume_picker, memory_auto: startup.memory_auto }) } },
                 }
             }
         }

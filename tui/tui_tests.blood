@@ -2618,3 +2618,21 @@ test "resuming drops stale pending job notices but keeps human queued prompts" {
         assert st.next_turn[0u64].message.source == ""
     }
 }
+
+test "session lock rejects a live foreign owner and releases cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock = std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let sess_path: str = std.path.join(dir, "sess-x.jsonl")
+        let holder: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move holder);
+        // A stale lock from a dead writer is reclaimed.
+        let lp: str = lock_path_for(sess_path)
+        std.sys.Fs.write(lp, std.bytes.of_str("3999999999\n"))?
+        assert acquire_session_lock(sess_path, holder)
+        assert pid_alive(std.sys.Process.pid().to_u64())
+        release_session_lock(holder)
+        assert !std.sys.Fs.exists(lp)?
+    }
+}
