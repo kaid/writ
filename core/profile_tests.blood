@@ -30,6 +30,7 @@ test "default profile validates against the full manifest host" {
     let p = default_profile()
     p.validate(host)?
     assert p.has_plugin("writ.session")
+    assert p.has_plugin("writ.background")
     assert !p.has_plugin("writ.missing")
 }
 

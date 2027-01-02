@@ -27,7 +27,7 @@ pub struct ProfileError {
 
 pub fn default_profile() -> Profile {
     Profile {
-        plugins: ["writ.core", "writ.attachment", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.codemode", "writ.tui"],
+        plugins: ["writ.core", "writ.attachment", "writ.session", "writ.opencode", "writ.vercel", "writ.tools", "writ.background", "writ.codemode", "writ.tui"],
         model: "auto",
         tools: "builtin",
         prompt: "minimal",
