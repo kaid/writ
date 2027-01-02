@@ -215,10 +215,12 @@ pub fn efforts_for_model_with_specs(model: str, rules: Vec<EffortRule>, specs: V
     if configured_efforts_for(model, rules) is .Some(e) { return e }
     match find_model_spec(specs, model) {
         .Some(spec) => {
-            if !spec.reasoning { return [] }
-            let explicit: Vec<str> = normalize_efforts(spec.reasoning_efforts)
+            let caps: writ.core.ModelCapabilities = spec.capabilities
+            if caps.reasoning is .Some(false) { return [] }
+            let explicit: Vec<str> = normalize_efforts(caps.reasoning_efforts)
             if explicit.len() > 0u64 { return explicit }
-            builtin_efforts(model)
+            if caps.reasoning is .Some(true) { return builtin_efforts(model) }
+            return []
         },
         .None => builtin_efforts(model),
     }
@@ -442,6 +444,21 @@ pub struct ApiModalities {
     pub output: Vec<str> = [],
 }
 
+/// Reasoning capability block published by OpenAI-compatible catalogs (OpenCode publishes
+/// `capabilities.reasoning.supported` plus its effort values). Both singular `effort` and plural
+/// `efforts` are accepted because catalog deployments vary.
+@derive(std.Json)
+pub struct ApiReasoningCapability {
+    pub supported: Option<bool> = .None,
+    pub effort: Vec<str> = [],
+    pub efforts: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ApiCapabilities {
+    pub reasoning: Option<ApiReasoningCapability> = .None,
+}
+
 /// OpenCode / OpenRouter-style catalog limit block (`limit.context`, `limit.output`).
 @derive(Copy, std.Json)
 pub struct ApiLimit {
@@ -463,6 +480,8 @@ pub struct ApiModel {
     @std.Json(rename: "context_length") pub context_length: Option<u64> = .None,
     /// Some catalogs nest the window in `limit.context` (OpenCode Go/Zen, OpenRouter).
     pub limit: Option<ApiLimit> = .None,
+    /// Provider-declared capability blocks (OpenCode publishes `capabilities.reasoning`).
+    pub capabilities: Option<ApiCapabilities> = .None,
 }
 
 @derive(std.Json)
@@ -476,6 +495,9 @@ struct CachedModelChoice {
     pub label: str = "",
     @std.Json(rename: "contextWindow") pub context_window: u64 = 0u64,
     @std.Json(omit_empty: true, rename: "inputModalities") pub input_modalities: Vec<str> = [],
+    @std.Json(rename: "outputLimit") pub output_limit: u64 = 0u64,
+    @std.Json(omit_empty: true, rename: "reasoning") pub reasoning: Option<bool> = .None,
+    @std.Json(omit_empty: true, rename: "reasoningEfforts") pub reasoning_efforts: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -1007,6 +1029,74 @@ priv fn valid_window(raw: Option<u64>) -> u64 {
     0u64
 }
 
+/// Normalize one provider catalog model entry into canonical capabilities. This is the
+/// provider-adapter boundary: raw OpenAI-compatible spellings (MIME modalities, `limit.context`
+/// vs `context_window`, OpenCode `capabilities.reasoning`) become one canonical shape here so
+/// shared resolution never interprets provider JSON.
+pub fn normalize_api_capabilities(m: ApiModel) -> writ.core.ModelCapabilities {
+    let modalities: Vec<str> = []
+    match m.modalities {
+        .Some(mods) => {
+            let raw: Vec<str> = []
+            for input in mods.input { raw.push(input.clone()) }
+            modalities = writ.core.normalize_modalities(raw)
+        },
+        .None => (),
+    }
+    let window: u64 = valid_window(m.context_window)
+    let window_alt: u64 = valid_window(m.context_length)
+    let window_limit: u64 = match m.limit {
+        .Some(lim) => valid_window(lim.context),
+        .None => 0u64,
+    }
+    let context_window: u64 = if window > 0u64 {
+        window
+    } else if window_limit > 0u64 {
+        window_limit
+    } else {
+        window_alt
+    }
+    let output_limit: u64 = match m.limit {
+        .Some(lim) => match lim.output {
+            .Some(v) => if v > 0u64 && v <= 16_000_000u64 { v } else { 0u64 },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    let reasoning: Option<bool> = .None
+    let efforts: Vec<str> = []
+    match m.capabilities {
+        .Some(caps) => match caps.reasoning {
+            .Some(r) => {
+                let raw: Vec<str> = []
+                for value in r.effort {
+                    let v: str = std.text.lower(value.trim())
+                    raw.push(if v == "none" { "off" } else { v })
+                }
+                for value in r.efforts {
+                    let v: str = std.text.lower(value.trim())
+                    raw.push(if v == "none" { "off" } else { v })
+                }
+                efforts = normalize_efforts(raw)
+                reasoning = match r.supported {
+                    .Some(v) => Option.Some(v),
+                    .None => if efforts.len() > 0u64 { Option.Some(true) } else { Option.None },
+                }
+                if reasoning is .Some(false) { efforts = [] }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    writ.core.ModelCapabilities {
+        context_window,
+        output_limit,
+        input_modalities: modalities,
+        reasoning,
+        reasoning_efforts: efforts,
+    }
+}
+
 priv fn fetch_remote_models(cfg: OpenAiConfig) -> Vec<writ.core.ModelChoice> needs { http.Client } {
     let request_opt: Option<http.ClientRequest> = try {
         Option.Some(build_models_request(cfg)?)
@@ -1044,24 +1134,8 @@ priv fn fetch_remote_models(cfg: OpenAiConfig) -> Vec<writ.core.ModelChoice> nee
         if seen { continue }
         let name: str = match m.name { .Some(v) => v.trim().clone(), .None => "" }
         let label: str = if name.len() > 0u64 && name != id { "${name}  (${id})" } else { id.clone() }
-        let modalities: Vec<str> = []
-        if m.modalities is .Some(mods) {
-            for input in mods.input { modalities.push(input.clone()) }
-        }
-        let window: u64 = valid_window(m.context_window)
-        let window_alt: u64 = valid_window(m.context_length)
-        let window_limit: u64 = match m.limit {
-            .Some(lim) => valid_window(lim.context),
-            .None => 0u64,
-        }
-        let context_window: u64 = if window > 0u64 {
-            window
-        } else if window_limit > 0u64 {
-            window_limit
-        } else {
-            window_alt
-        }
-        out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: id, label, context_window, input_modalities: modalities })
+        let capabilities: writ.core.ModelCapabilities = normalize_api_capabilities(m)
+        out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: id, label, capabilities })
     }
     out
 }
@@ -1083,7 +1157,18 @@ priv fn read_json_models(cfg: OpenAiConfig) -> (Vec<writ.core.ModelChoice>, u64)
     for m in file.models {
         if m.model.len() > 0u64 {
             let label: str = if m.label.len() > 0u64 { m.label.clone() } else { m.model.clone() }
-            out.push(writ.core.ModelChoice { provider: cfg.provider_id.clone(), model: m.model.clone(), label, context_window: valid_window(Option.Some(m.context_window)), input_modalities: m.input_modalities.clone() })
+            out.push(writ.core.ModelChoice {
+                provider: cfg.provider_id.clone(),
+                model: m.model.clone(),
+                label,
+                capabilities: writ.core.ModelCapabilities {
+                    context_window: valid_window(Option.Some(m.context_window)),
+                    output_limit: m.output_limit,
+                    input_modalities: writ.core.normalize_modalities(m.input_modalities),
+                    reasoning: m.reasoning,
+                    reasoning_efforts: normalize_efforts(m.reasoning_efforts),
+                },
+            })
         }
     }
     (out, file.fetched_at_ns)
@@ -1119,7 +1204,16 @@ priv fn write_disk_models(cfg: OpenAiConfig, choices: Vec<writ.core.ModelChoice>
     }
     let cached: Vec<CachedModelChoice> = []
     for c in choices {
-        cached.push(CachedModelChoice { model: c.model.clone(), label: c.label.clone(), context_window: c.context_window, input_modalities: c.input_modalities.clone() })
+        let caps: writ.core.ModelCapabilities = c.capabilities
+        cached.push(CachedModelChoice {
+            model: c.model.clone(),
+            label: c.label.clone(),
+            context_window: caps.context_window,
+            input_modalities: caps.input_modalities.clone(),
+            output_limit: caps.output_limit,
+            reasoning: caps.reasoning,
+            reasoning_efforts: caps.reasoning_efforts.clone(),
+        })
     }
     let body: str = std.json.encode<ModelCacheFile>(ModelCacheFile { fetched_at_ns, models: cached })
     let written: bool = try {
@@ -1142,8 +1236,7 @@ priv fn merge_model_choices(cfg: OpenAiConfig, base: Vec<writ.core.ModelChoice>)
                 model: c.model.clone(),
                 effort: c.effort.clone(),
                 label: c.label.clone(),
-                context_window: c.context_window,
-                input_modalities: c.input_modalities.clone(),
+                capabilities: c.capabilities.clone(),
             })
         }
     }
@@ -1529,43 +1622,155 @@ pub fn resolve_for_engine(engine: Engine, model: str, messages: Vec<writ.core.Me
     resolve_request_images(messages, model, allow)
 }
 
-/// Input modalities the active model declares, looked up in the in-memory catalog, then the disk
-/// cache, then the fallback choices. Empty when the provider never declares modalities (unknown).
-pub fn current_input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
-    input_modalities_for(engine, "")
-}
-
-fn input_modalities_for(engine: Engine, model: str) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
-    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
-    let target: str = if model.len() > 0u64 { model.clone() } else { cfg.model.clone() }
-    let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
-    let found: Option<Vec<str>> = find_input_modalities(cached, target)
-    if found is .Some(value) { return value }
-    let (disk, _stamp) = read_disk_models(cfg)
-    let found = find_input_modalities(disk, target)
-    if found is .Some(value) { return value }
-    // Provider catalog did not declare input modalities: fall back to models.dev reference spec
-    // before generic config fallbacks (empty remains unknown, never assumed text-only).
-    let specs: Vec<writ.core.ModelSpec> = engine_specs(engine)
-    match find_model_spec(specs, target) {
-        .Some(spec) => {
-            if spec.input_modalities.len() > 0u64 { return spec.input_modalities }
-        },
-        .None => (),
+/// Fill capability fields left unknown by `base` from a lower-priority declaration. A declared
+/// negative capability (`reasoning == .Some(false)` or a non-empty modality list) is never
+/// replaced by a fallback.
+priv fn fill_capabilities(mut base: writ.core.ModelCapabilities, extra: writ.core.ModelCapabilities) {
+    if base.context_window == 0u64 && extra.context_window > 0u64 { base.context_window = extra.context_window }
+    if base.output_limit == 0u64 && extra.output_limit > 0u64 { base.output_limit = extra.output_limit }
+    if base.input_modalities.len() == 0u64 && extra.input_modalities.len() > 0u64 {
+        base.input_modalities = writ.core.normalize_modalities(extra.input_modalities.clone())
     }
-    match find_input_modalities(cfg.fallback_models, target) {
-        .Some(value) => value,
-        .None => [],
+    let extra_declares = extra.reasoning is .Some(_) || extra.reasoning_efforts.len() > 0u64
+    if extra_declares {
+        if base.reasoning is .None {
+            base.reasoning = match extra.reasoning {
+                .Some(v) => Option.Some(v),
+                .None => if extra.reasoning_efforts.len() > 0u64 { Option.Some(true) } else { Option.None },
+            }
+        }
+        if base.reasoning_efforts.len() == 0u64 && extra.reasoning_efforts.len() > 0u64 {
+            base.reasoning_efforts = normalize_efforts(extra.reasoning_efforts.clone())
+            if base.reasoning is .None { base.reasoning = Option.Some(true) }
+        }
+        if base.reasoning is .Some(false) { base.reasoning_efforts = [] }
     }
 }
 
-priv fn find_input_modalities(choices: Vec<writ.core.ModelChoice>, model: str) -> Option<Vec<str>> {
+priv fn caps_from_choices(choices: Vec<writ.core.ModelChoice>, model: str) -> writ.core.ModelCapabilities {
+    let out = writ.core.ModelCapabilities {}
     for c in choices {
-        if c.model == model && c.input_modalities.len() > 0u64 {
-            return Option.Some(c.input_modalities.clone())
+        if c.model == model {
+            fill_capabilities(mut out, c.capabilities)
         }
     }
-    Option.None
+    out
+}
+
+/// Resolve capabilities from already-loaded in-memory sources (provider catalog entries,
+/// reference specs and config). No service calls, so selection paths that do not mount metadata
+/// services remain callable from unit tests; callers that can load disk/cache sources gather
+/// them first.
+priv fn resolve_capabilities_from(engine: Engine, model: str, disk_choices: Vec<writ.core.ModelChoice>, specs: Vec<writ.core.ModelSpec>) -> writ.core.ModelCapabilities {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let target: str = if model.trim().len() > 0u64 { model.trim().clone() } else { cfg.model.clone() }
+    let memory: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
+    let provider: writ.core.ModelCapabilities = caps_from_choices(memory, target.clone())
+    let provider_merged: writ.core.ModelCapabilities = provider
+    fill_capabilities(mut provider_merged, caps_from_choices(disk_choices, target.clone()))
+    let ref_caps: writ.core.ModelCapabilities = match find_model_spec(specs, target.clone()) {
+        .Some(spec) => spec.capabilities,
+        .None => writ.core.ModelCapabilities {},
+    }
+    let fallback_caps: writ.core.ModelCapabilities = caps_from_choices(cfg.fallback_models.clone(), target.clone())
+
+    let context_window: u64 = match configured_context_window(target.clone(), cfg.context_rules.clone()) {
+        .Some(w) => w,
+        .None => if provider_merged.context_window > 0u64 {
+            provider_merged.context_window
+        } else if ref_caps.context_window > 0u64 {
+            ref_caps.context_window
+        } else if fallback_caps.context_window > 0u64 {
+            fallback_caps.context_window
+        } else if cfg.context_window > 0u64 {
+            cfg.context_window
+        } else {
+            writ.core.DEFAULT_CONTEXT_WINDOW
+        },
+    }
+
+    let output_limit: u64 = if provider_merged.output_limit > 0u64 {
+        provider_merged.output_limit
+    } else if ref_caps.output_limit > 0u64 {
+        ref_caps.output_limit
+    } else {
+        fallback_caps.output_limit
+    }
+
+    let input_modalities: Vec<str> = normalize_resolved_modalities(provider_merged.input_modalities.clone(), ref_caps.input_modalities.clone(), fallback_caps.input_modalities.clone())
+
+    let provider_declares: bool = provider_merged.reasoning is .Some(_) || provider_merged.reasoning_efforts.len() > 0u64
+    let ref_declares: bool = ref_caps.reasoning is .Some(_) || ref_caps.reasoning_efforts.len() > 0u64
+    let fallback_declares: bool = fallback_caps.reasoning is .Some(_) || fallback_caps.reasoning_efforts.len() > 0u64
+    let efforts: Vec<str> = match configured_efforts_for(target.clone(), cfg.effort_rules.clone()) {
+        .Some(e) => normalize_efforts(e),
+        .None => {
+            let source_declared = provider_declares || ref_declares || fallback_declares
+            if !source_declared {
+                builtin_efforts(target.clone())
+            } else if provider_declares {
+                efforts_from_declared_capabilities(provider_merged.reasoning, provider_merged.reasoning_efforts.clone(), target.clone())
+            } else if ref_declares {
+                efforts_from_declared_capabilities(ref_caps.reasoning, ref_caps.reasoning_efforts.clone(), target.clone())
+            } else {
+                efforts_from_declared_capabilities(fallback_caps.reasoning, fallback_caps.reasoning_efforts.clone(), target.clone())
+            }
+        },
+    }
+
+    writ.core.ModelCapabilities {
+        context_window,
+        output_limit,
+        input_modalities,
+        reasoning: Option.Some(efforts.len() > 0u64),
+        reasoning_efforts: efforts,
+    }
+}
+
+priv fn normalize_resolved_modalities(provider: Vec<str>, reference: Vec<str>, fallback: Vec<str>) -> Vec<str> {
+    let mods: Vec<str> = writ.core.normalize_modalities(provider)
+    if mods.len() > 0u64 { return mods }
+    let ref_mods: Vec<str> = writ.core.normalize_modalities(reference)
+    if ref_mods.len() > 0u64 { return ref_mods }
+    writ.core.normalize_modalities(fallback)
+}
+
+priv fn efforts_from_declared_capabilities(reasoning: Option<bool>, raw_efforts: Vec<str>, model: str) -> Vec<str> {
+    if reasoning is .Some(false) { return [] }
+    let explicit: Vec<str> = normalize_efforts(raw_efforts)
+    if explicit.len() > 0u64 { return explicit }
+    if reasoning is .Some(true) { return builtin_efforts(model) }
+    // An explicit effort list without a separate support flag still declares reasoning.
+    if explicit.len() > 0u64 { return explicit }
+    []
+}
+
+/// One unified capability resolution for an exact model route. Provider catalog declarations
+/// (normalized by the adapter at ingestion) win per field over the adapter's internal models.dev
+/// reference fallback; explicit config rules override provider facts. The result is a concrete
+/// canonical record consumed by every ModelSwitch / resolution API so there is no scattered
+/// field-by-field merging.
+pub fn resolve_capabilities(engine: Engine, model: str) -> writ.core.ModelCapabilities needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
+    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
+    let (disk, _stamp) = read_disk_models(cfg)
+    let specs: Vec<writ.core.ModelSpec> = engine_specs(engine)
+    resolve_capabilities_from(engine, model, disk, specs)
+}
+
+priv fn in_memory_specs(engine: Engine) -> Vec<writ.core.ModelSpec> {
+    std.sync.Shared.with_mutex(engine.spec_models, { list => list.clone() })
+}
+
+/// Service-free variant for selection paths using only already-loaded in-memory catalogs/specs.
+priv fn resolve_capabilities_cached(engine: Engine, model: str) -> writ.core.ModelCapabilities {
+    let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
+    resolve_capabilities_from(engine, model, [], specs)
+}
+
+/// Input modalities the active model declares, resolved through the unified capability chain
+/// (provider catalog -> models.dev reference -> route fallback). Empty means unknown.
+pub fn current_input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
+    resolve_capabilities(engine, "").input_modalities
 }
 
 /// `ModelSwitch.input_modalities` for engine-backed provider layers.
@@ -1575,44 +1780,16 @@ pub fn input_modalities(engine: Engine) -> Vec<str> needs { std.sys.Fs, writ.cor
 
 priv fn find_context_window(choices: Vec<writ.core.ModelChoice>, model: str) -> Option<u64> {
     for c in choices {
-        if c.model == model && c.context_window > 0u64 {
-            return Option.Some(c.context_window)
+        if c.model == model && c.capabilities.context_window > 0u64 {
+            return Option.Some(c.capabilities.context_window)
         }
     }
     Option.None
 }
 
-/// Resolve the active model's context window: explicit config rule, then the in-memory catalog,
-/// then the disk catalog cache, then the provider fallback (default 128k).
+/// Resolve the active model's context window through the unified capability chain.
 pub fn context_window(engine: Engine) -> u64 needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
-    context_window_for(engine, "")
-}
-
-fn context_window_for(engine: Engine, model: str) -> u64 needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
-    let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
-    let target: str = if model.len() > 0u64 { model.clone() } else { cfg.model.clone() }
-    match configured_context_window(target, cfg.context_rules) {
-        .Some(w) => return w,
-        .None => (),
-    }
-    let cached: Vec<writ.core.ModelChoice> = std.sync.Shared.with_mutex(engine.remote_models, { list => list.clone() })
-    match find_context_window(cached, target) {
-        .Some(w) => return w,
-        .None => (),
-    }
-    let (disk, _stamp) = read_disk_models(cfg)
-    match find_context_window(disk, target) {
-        .Some(w) => return w,
-        .None => (),
-    }
-    let specs: Vec<writ.core.ModelSpec> = engine_specs(engine)
-    match find_model_spec(specs, target) {
-        .Some(spec) => {
-            if spec.context_window > 0u64 { return spec.context_window }
-        },
-        .None => (),
-    }
-    if cfg.context_window == 0u64 { writ.core.DEFAULT_CONTEXT_WINDOW } else { cfg.context_window }
+    resolve_capabilities(engine, "").context_window
 }
 
 pub fn output_reserve(engine: Engine) -> u64 {
@@ -1650,19 +1827,14 @@ pub fn select(engine: Engine, spec: str) -> bool {
             .Some(value) => value.clone(),
             .None => "",
         }
-        let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
-        if explicit_effort {
-            let supported: bool = std.sync.Shared.with_mutex(engine.state, { c =>
-                efforts_for_model_with_specs(model_text.clone(), c.effort_rules, specs.clone()).contains(effort_text.clone())
-            })
-            if !supported { return false }
-        }
+        let allowed: Vec<str> = resolve_capabilities_cached(engine, model_text.clone()).reasoning_efforts
+        if explicit_effort && !allowed.contains(effort_text.clone()) { return false }
         std.sync.Shared.with_mutex(engine.state, { mut c =>
             c.model = model_text.clone()
             if explicit_effort {
                 c.effort = effort_text.clone()
             } else {
-                c.effort = clamp_effort_with_specs(c.model, c.effort, c.effort_rules, specs.clone())
+                c.effort = clamp_effort_allowed(c.effort.clone(), allowed.clone())
             }
         })
         true
@@ -1753,7 +1925,7 @@ pub fn context_window_refresh(engine: Engine) -> u64 needs { http.Client, std.sy
         .None => (),
     }
     let (cached, stamp) = load_catalog(engine)
-    match find_context_window(cached, cfg.model.clone()) {
+    match find_context_window(cached.clone(), cfg.model.clone()) {
         .Some(w) => return w,
         .None => (),
     }
@@ -1762,7 +1934,7 @@ pub fn context_window_refresh(engine: Engine) -> u64 needs { http.Client, std.sy
     let any_window = false
     for c in cached {
         if c.model == cfg.model { known = true }
-        if c.context_window > 0u64 { any_window = true }
+        if c.capabilities.context_window > 0u64 { any_window = true }
     }
     // Refresh when the cached catalog is stale/empty, does not know this model, or is a legacy
     // catalog that carries no window anywhere. Throttle probes so an unknown model or a
@@ -1786,7 +1958,7 @@ pub fn context_window_refresh(engine: Engine) -> u64 needs { http.Client, std.sy
         .Some(w) => return w,
         .None => (),
     }
-    context_window_for(engine, cfg.model)
+    context_window(engine)
 }
 
 pub fn current_effort(engine: Engine) -> str {
@@ -1799,10 +1971,10 @@ pub fn select_model(engine: Engine, model: str) -> bool {
             .None => return false,
         }
         let stored: str = parsed.clone()
-        let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
+        let allowed: Vec<str> = resolve_capabilities_cached(engine, stored.clone()).reasoning_efforts
         std.sync.Shared.with_mutex(engine.state, { mut c =>
             c.model = stored.clone()
-            c.effort = clamp_effort_with_specs(c.model, c.effort, c.effort_rules, specs)
+            c.effort = clamp_effort_allowed(c.effort.clone(), allowed.clone())
         })
         true
     }
@@ -1813,44 +1985,33 @@ pub fn select_effort(engine: Engine, effort: str) -> bool {
             .None => return false,
         }
         let stored: str = value.clone()
-        let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
-        std.sync.Shared.with_mutex(engine.state, { mut c =>
-            let supported: bool = efforts_for_model_with_specs(c.model, c.effort_rules, specs).contains(stored.clone())
-            if supported { c.effort = stored.clone() }
-            supported
-        })
+        let current: str = std.sync.Shared.with_mutex(engine.state, { c => c.model.clone() })
+        let allowed: Vec<str> = resolve_capabilities_cached(engine, current.clone()).reasoning_efforts
+        let supported: bool = allowed.contains(stored.clone())
+        if supported {
+            std.sync.Shared.with_mutex(engine.state, { mut c =>
+                if c.model == current { c.effort = stored.clone() }
+            })
+        }
+        supported
     }
 
 pub fn efforts(engine: Engine) -> Vec<str> {
-        let specs: Vec<writ.core.ModelSpec> = in_memory_specs(engine)
-        std.sync.Shared.with_mutex(engine.state, { c =>
-            efforts_for_model_with_specs(c.model, c.effort_rules, specs)
-        })
+        let current: str = std.sync.Shared.with_mutex(engine.state, { c => c.model.clone() })
+        resolve_capabilities_cached(engine, current).reasoning_efforts
     }
 
-priv fn in_memory_specs(engine: Engine) -> Vec<writ.core.ModelSpec> {
-    std.sync.Shared.with_mutex(engine.spec_models, { list => list.clone() })
-}
-
-/// DSH-style exact-model resolution (`LlmAdapter.resolveModel`): merges config overrides,
-/// provider catalog cache and models.dev reference specs for one model id without network I/O.
+/// DSH-style exact-model resolution (`LlmAdapter.resolveModel`): resolves the canonical
+/// capability record once (config overrides > provider catalog > adapter-internal reference
+/// fallback) for one model id without network I/O.
 pub fn resolve_model(engine: Engine, model: str) -> writ.core.ModelInfo needs { std.sys.Fs, writ.core.ModelCatalogCache, writ.core.ModelMetadataCache } {
     let cfg: OpenAiConfig = std.sync.Shared.with_mutex(engine.state, { c => c.clone() })
     let target: str = if model.trim().len() > 0u64 { model.trim().clone() } else { cfg.model.clone() }
-    let specs: Vec<writ.core.ModelSpec> = engine_specs(engine)
-    let window: u64 = context_window_for(engine, target)
-    let mods: Vec<str> = input_modalities_for(engine, target)
+    let caps: writ.core.ModelCapabilities = resolve_capabilities(engine, target.clone())
     let reserve: u64 = if cfg.max_tokens == 0u64 { writ.core.DEFAULT_OUTPUT_RESERVE } else { cfg.max_tokens }
-    let efforts_list: Vec<str> = efforts_for_model_with_specs(target, cfg.effort_rules, specs)
-    let supports_reasoning: bool = match configured_efforts_for(target, cfg.effort_rules) {
-        .Some(e) => e.len() > 0u64,
-        .None => match find_model_spec(specs, target) {
-            .Some(spec) => spec.reasoning,
-            .None => efforts_list.len() > 0u64,
-        },
-    }
-    let reasoning: Option<writ.core.ModelReasoning> = if supports_reasoning {
-        let def_effort: str = if efforts_list.contains(cfg.effort) { cfg.effort.clone() } else { "" }
+    let efforts_list: Vec<str> = caps.reasoning_efforts.clone()
+    let reasoning: Option<writ.core.ModelReasoning> = if efforts_list.len() > 0u64 {
+        let def_effort: str = if efforts_list.contains(cfg.effort.clone()) { cfg.effort.clone() } else { "" }
         .Some(writ.core.ModelReasoning { efforts: efforts_list, default_effort: def_effort })
     } else {
         .None
@@ -1859,9 +2020,10 @@ pub fn resolve_model(engine: Engine, model: str) -> writ.core.ModelInfo needs { 
         provider: cfg.provider_id.clone(),
         model: target.clone(),
         label: target,
-        context_window: window,
+        context_window: caps.context_window,
+        output_limit: caps.output_limit,
         output_reserve: reserve,
-        input_modalities: mods,
+        input_modalities: caps.input_modalities,
         reasoning,
     }
 }

@@ -6,7 +6,9 @@ remains the canonical conversation truth; `writ.store` owns derived, rebuildable
 
 - `model_cache_meta` / `model_cache`: provider model catalog snapshots keyed by `(provider, model)`, including label, `context_window` and input modalities.
 - `sessions`: derived session index (`id`, path, message count, token estimate, update time, workspace `cwd` added via additive migration; empty cwd updates preserve a known cwd).
-- `session_prefs`: per-session provider/model/effort preferences.
+- `session_prefs`: legacy/derived per-session provider/model/effort cache; the canonical
+  selection changes are log-only `prefs` events in the session JSONL, and this table is only a
+  fallback for logs written before those events existed.
 - `recall_sources`, `recall_docs`, `recall_fts`: rebuildable cross-session FTS5 history index
   (`SqliteRecallStore` implements `writ.core.RecallStore`; document rows have AUTOINCREMENT ids
   and external-content FTS5 insert/delete triggers).
@@ -14,6 +16,21 @@ remains the canonical conversation truth; `writ.store` owns derived, rebuildable
 The default database path is `WRIT_STORE_DB` or `$HOME/.writ/writ.db`. Callers pass an explicit
 path so tests can use an isolated temporary directory. `bsqlite` is a pure-Blood SQLite 3
 implementation; no FFI is required.
+
+## Multi-process access policy (`runtime.blood`)
+
+Every store backend goes through the shared runtime helpers:
+
+- writers open via `open_writer` with a 5 s `busy_timeout` and leave the database in persistent
+  `WAL` mode, so concurrent writ processes serialize only on short write transactions instead of
+  taking a rollback-journal exclusive lease;
+- read paths use `open_reader` (`Database.open`, read-only) so `load_*` / `list_*` / search reads
+  run concurrently with writers under WAL and never execute schema DDL;
+- schema DDL runs on writer paths only, and additive column migrations inspect `PRAGMA
+  table_info` before altering;
+- hot write amplification is reduced at the session layer: log-only events (job/inbox/prune/
+  prefs) do not re-upsert the session index, and selection changes are canonical session log
+  events rather than SQLite writes.
 
 ## API
 

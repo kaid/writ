@@ -57,26 +57,26 @@ test "models.dev parser keeps provider-scoped entries and explicit effort values
         .Some(s) => s,
         .None => { assert false; return }
     }
-    assert gpt5.reasoning
-    assert gpt5.reasoning_efforts == ["minimal", "low", "medium", "high"]
-    assert gpt5.input_modalities == ["text", "image"]
-    assert gpt5.context_window == 400_000u64
+    assert gpt5.capabilities.reasoning is .Some(true)
+    assert gpt5.capabilities.reasoning_efforts == ["minimal", "low", "medium", "high"]
+    assert gpt5.capabilities.input_modalities == ["text", "image"]
+    assert gpt5.capabilities.context_window == 400_000u64
 
     // "none" effort normalizes to canonical "off".
     let nonem: writ.core.ModelSpec = match find_model_spec(specs, "none/model") {
         .Some(s) => s,
         .None => { assert false; return }
     }
-    assert nonem.reasoning_efforts == ["off", "low", "medium"]
+    assert nonem.capabilities.reasoning_efforts == ["off", "low", "medium"]
 
     // Toggle / budget_tokens options never fabricate effort levels.
     let claude: writ.core.ModelSpec = match find_model_spec(specs, "anthropic/claude-sonnet-4.5") {
         .Some(s) => s,
         .None => { assert false; return }
     }
-    assert claude.reasoning
-    assert claude.reasoning_efforts.len() == 0u64
-    assert claude.context_window == 1_000_000u64
+    assert claude.capabilities.reasoning is .Some(true)
+    assert claude.capabilities.reasoning_efforts.len() == 0u64
+    assert claude.capabilities.context_window == 1_000_000u64
 }
 
 test "spec-aware effort merge respects config rules, non-reasoning flags and family fallback" {
@@ -178,6 +178,96 @@ test "models.dev specs persist in SQLite and resolve exact-model metadata throug
                 } else {
                     assert false
                 }
+            }
+        }
+    }
+}
+
+test "provider MIME modalities win over coarse models.dev modalities" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-mime-modalities")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+
+        // The provider catalog declares image MIME types (as OpenCode does), while models.dev
+        // declares the coarse `["text", "image"]` for the same model.
+        let provider_models = r#"{"data":[{"id":"openai/gpt-5","type":"language","context_window":400000,"modalities":{"input":["text","image/jpeg","image/png","image/gif","image/webp"]}}]}"#
+        let routes: Vec<ProviderRoute> = [
+            ProviderRoute {
+                id: "vercel",
+                name: "vercel",
+                config: OpenAiConfig {
+                    api_key: "k",
+                    base_url: "https://gw.test/v1",
+                    model: "openai/gpt-5",
+                    provider_id: "vercel",
+                    models_dev_url: "https://models.dev",
+                },
+            },
+        ]
+
+        provide { writ.store.SqliteMetadataStore(db_path) } {
+            provide { writ.core.NoAttachments, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+                http.ClientStubCtrl.on_get("/v1/models", 200u16, provider_models)
+                http.ClientStubCtrl.on_get("/api.json", 200u16, DEV_FIXTURE)
+                let refreshed = writ.core.ModelSwitch.refresh_choices()
+                assert refreshed.len() == 1u64
+
+                // Provider MIME modalities are normalized to canonical coarse tokens at the
+                // adapter boundary, and the provider declaration still outranks models.dev.
+                let canonical_modalities: Vec<str> = ["text", "image"].to_vec()
+                let info = writ.core.ModelSwitch.resolve_model("openai/gpt-5")
+                assert info.input_modalities == canonical_modalities
+                let active = writ.core.ModelSwitch.input_modalities()
+                assert active == canonical_modalities
+                assert writ.core.modalities_allow_images(active)
+                assert !writ.core.modalities_refuse_images(active)
+            }
+        }
+    }
+}
+
+
+test "provider-declared reasoning efforts win over models.dev reference efforts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("writ-provider-efforts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
+
+        // Provider declares a narrower effort set than models.dev's fixture for the same model.
+        let provider_models = r#"{"data":[{"id":"openai/gpt-5","type":"language","capabilities":{"reasoning":{"supported":true,"effort":["low","high"]}}}]}"#
+        let routes: Vec<ProviderRoute> = [
+            ProviderRoute {
+                id: "vercel",
+                name: "vercel",
+                config: OpenAiConfig {
+                    api_key: "k",
+                    base_url: "https://gw.test/v1",
+                    model: "openai/gpt-5",
+                    provider_id: "vercel",
+                    models_dev_url: "https://models.dev",
+                },
+            },
+        ]
+
+        provide { writ.store.SqliteMetadataStore(db_path) } {
+            provide { writ.core.NoAttachments, http.Client.Stub(.empty()), MultiOpenAiModel(move routes) } {
+                http.ClientStubCtrl.on_get("/v1/models", 200u16, provider_models)
+                http.ClientStubCtrl.on_get("/api.json", 200u16, DEV_FIXTURE)
+                let refreshed = writ.core.ModelSwitch.refresh_choices()
+                assert refreshed.len() == 1u64
+
+                assert writ.core.ModelSwitch.efforts() == ["low", "high"].to_vec()
+                let info = writ.core.ModelSwitch.resolve_model("openai/gpt-5")
+                if info.reasoning is .Some(r) {
+                    assert r.efforts == ["low", "high"].to_vec()
+                } else {
+                    assert false
+                }
+                // models.dev would have allowed minimal/medium, but the provider declaration wins.
+                assert !writ.core.ModelSwitch.select_effort("minimal")
+                assert writ.core.ModelSwitch.select_effort("high")
+                assert writ.core.ModelSwitch.select_model("openai/gpt-5")
             }
         }
     }

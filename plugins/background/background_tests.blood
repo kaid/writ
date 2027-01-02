@@ -659,12 +659,15 @@ test "recover adopts durable records: history rows, live orphans and sidecar-set
         let read = writ.core.Jobs.read_at("bash-3", 0u64)
         assert read.chunks.len() == 1u64
         assert read.chunks[0u64].text == "orphan output\n"
-        // recovered terminal history stays history (no stale notice); the freshly settled dead
-        // orphan is the only pending completion notice.
-        let notices = pending_notices()
-        assert notices.len() == 1u64
-        assert notices[0u64].contains("bash-3")
-        assert !notices[0u64].contains("bash-1")
+        // Recovered jobs are history: neither terminal rows nor a dead orphan settled during
+        // recovery emit a stale completion notice that could auto-wake a resumed session.
+        assert pending_notices().len() == 0u64
+        // A subsequent poll must stay quiet too.
+        let _ = writ.core.Jobs.poll("sess-1")
+        assert pending_notices().len() == 0u64
+        // The recovered orphan output is still readable on demand.
+        let read_done = writ.core.Jobs.read_at("bash-3", 0u64)
+        assert read_done.chunks.len() == 1u64
         // idempotent: nothing new is adopted twice
         assert writ.core.Jobs.recover("sess-1") == 0u64
         // new ids continue after the adopted ones

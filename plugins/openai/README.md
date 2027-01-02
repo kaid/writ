@@ -49,11 +49,15 @@ effort, catalog cache, context-window and output-reserve state.
 - **Text-only routes**: when the active model declared modalities without `"image"`, images are
   replaced by `[image omitted: model <id> does not accept images; attachment <digest>]`, so a
   session keeps working after `/model` switches to a text-only model.
-- **Model modalities**: `/models` entries are parsed for `modalities.input` (Vercel AI Gateway
-  publishes it); `ModelChoice.input_modalities` carries the list, `writ.openai` persists it in
-  the disk catalog, and `ModelSwitch.input_modalities()` reports the active model's list. An
-  empty list means the provider did not declare modalities: requests are attempted rather than
-  refused.
+- **Canonical model capabilities**: every provider catalog entry is normalized at the adapter
+  boundary into `writ.core.ModelCapabilities` (`context_window`, `output_limit`,
+  `input_modalities`, `reasoning`, `reasoning_efforts`). `writ.openai.normalize_api_capabilities`
+  folds MIME modalities (`image/png` -> `image`), reads Vercel-style `context_window` /
+  `modalities.input`, OpenCode/OpenRouter `limit.context` / `limit.output`, and OpenCode
+  `capabilities.reasoning.supported` / `effort` values. `ModelChoice.capabilities` carries the
+  canonical record, persists through the disk catalog, and `ModelSwitch.input_modalities()` /
+  `resolve_model()` report resolved values from it. An empty modality list means the provider did
+  not declare modalities: requests are attempted rather than refused.
 
 ## Model catalog caching and reference specs (models.dev)
 
@@ -70,10 +74,11 @@ effort, catalog cache, context-window and output-reserve state.
   `refresh_choices()`, keeping the user's filter/cursor when the refreshed list arrives.
 - **models.dev reference specs** (`catalog.blood`): parsed from `api.json` **provider-scoped**
   entries (`models_dev_provider_id` normalizes `vercel-ai-gateway` -> `vercel`), never cross-provider
-  canonical guesses. Merge order (highest first): explicit config rules (`effort_rules` /
-  `context_rules`) > provider `/models` declared `context_window` / `modalities.input` >
-  models.dev spec > route fallback (`context_window` / `fallback_models`) and model-family effort
-  heuristic. `reasoning_efforts` are only taken from explicit `reasoning_options` of
+  canonical guesses, into the same canonical `ModelCapabilities`. They are an adapter-internal
+  reference fallback, not a separate authority: one unified resolver
+  (`writ.openai.resolve_capabilities`) applies explicit config rules > provider `/models`
+  declarations > models.dev reference > route fallback / family heuristic per field, and every
+  `ModelSwitch` / selection / exact-model API consumes that single resolved record. `reasoning_efforts` are only taken from explicit `reasoning_options` of
   `type: "effort"` (`"none"` -> `"off"`); `toggle` / `budget_tokens`-only entries keep the family
   effort fallback, and `reasoning: false` models resolve to no selectable efforts (requests omit
   `reasoning_effort`). `ModelSwitch.resolve_model` / `context_window()` / `input_modalities()`

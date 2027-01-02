@@ -208,8 +208,7 @@ pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, wr
                     model: c.model.clone(),
                     effort: c.effort.clone(),
                     label: c.label.clone(),
-                    context_window: c.context_window,
-                    input_modalities: c.input_modalities.clone(),
+                    capabilities: c.capabilities.clone(),
                 })
                 j += 1u64
             }
@@ -231,8 +230,7 @@ pub layer MultiOpenAiModel(move routes: Vec<ProviderRoute>): writ.core.Model, wr
                     model: c.model.clone(),
                     effort: c.effort.clone(),
                     label: c.label.clone(),
-                    context_window: c.context_window,
-                    input_modalities: c.input_modalities.clone(),
+                    capabilities: c.capabilities.clone(),
                 })
                 j += 1u64
             }

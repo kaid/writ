@@ -2603,3 +2603,18 @@ test "promote_job_notice coalesces many pending job notices into one wakeup prom
         assert st.next_step[0].message.source == "steer"
     }
 }
+
+
+test "resuming drops stale pending job notices but keeps human queued prompts" {
+    provide { writ.core.MemorySession, writ.core.DefaultInbox } {
+        let _ = writ.core.Inbox.deliver(.NextStep, writ.core.Message { role: .User, content: "background job bash-1 finished", source: "job" })
+        let _ = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: "background job bash-2 finished", source: "job" })
+        let _ = writ.core.Inbox.deliver(.NextTurn, writ.core.Message { role: .User, content: "real prompt" })
+        drop_stale_job_notices()
+        let st = writ.core.Inbox.state()
+        assert st.next_step.len() == 0u64
+        assert st.next_turn.len() == 1u64
+        assert st.next_turn[0u64].message.content == "real prompt"
+        assert st.next_turn[0u64].message.source == ""
+    }
+}

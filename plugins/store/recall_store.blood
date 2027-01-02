@@ -28,9 +28,8 @@ priv fn recall_source_from_row(rows: bsqlite.RowSet, i: u64) -> writ.core.Recall
 pub layer SqliteRecallStore(move db_path: str): writ.core.RecallStore needs { std.sys.Fs } {
     fn source(path: str) -> Option<writ.core.RecallSource> {
         let result: Result<Option<writ.core.RecallSource>, bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_reader(db_path)?
             defer bsqlite.Database.close(move db)
-            let _ = db.exec(RECALL_SCHEMA)?
             let rows = db.query_params("SELECT path, session_id, mtime_ns, size_bytes, last_seq, version FROM recall_sources WHERE path = ?", [recall_text(path)])?
             let found: Option<writ.core.RecallSource> = if rows.len() == 0u64 { Option.None } else { Option.Some(recall_source_from_row(rows, 0u64)) }
             Result.Ok(found)
@@ -42,9 +41,8 @@ pub layer SqliteRecallStore(move db_path: str): writ.core.RecallStore needs { st
 
     fn sources() -> Vec<writ.core.RecallSource> {
         let result: Result<Vec<writ.core.RecallSource>, bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_reader(db_path)?
             defer bsqlite.Database.close(move db)
-            let _ = db.exec(RECALL_SCHEMA)?
             let rows = db.query("SELECT path, session_id, mtime_ns, size_bytes, last_seq, version FROM recall_sources")?
             let out: Vec<writ.core.RecallSource> = []
             for i in 0..rows.len() { out.push(recall_source_from_row(rows, i)) }
@@ -57,7 +55,7 @@ pub layer SqliteRecallStore(move db_path: str): writ.core.RecallStore needs { st
 
     fn replace_source(source: writ.core.RecallSource, docs: Vec<writ.core.RecallDoc>) -> bool {
         let result: Result<(), bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_writer(db_path)?
             defer bsqlite.Database.close(move db)
             let _ = db.exec(RECALL_SCHEMA)?
             let _ = db.exec("BEGIN")?
@@ -91,7 +89,7 @@ pub layer SqliteRecallStore(move db_path: str): writ.core.RecallStore needs { st
 
     fn remove_source(path: str) -> bool {
         let result: Result<(), bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_writer(db_path)?
             defer bsqlite.Database.close(move db)
             let _ = db.exec(RECALL_SCHEMA)?
             let _ = db.exec_params("DELETE FROM recall_docs WHERE path = ?", [recall_text(path)])?
@@ -106,9 +104,8 @@ pub layer SqliteRecallStore(move db_path: str): writ.core.RecallStore needs { st
     fn search_fts(match_query: str, limit: u64, session_id: str, extra_tags: Vec<str>) -> Vec<writ.core.RecallCandidate> {
         let capped: u64 = if limit == 0u64 { 32u64 } else if limit > 512u64 { 512u64 } else { limit }
         let result: Result<Vec<writ.core.RecallCandidate>, bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_reader(db_path)?
             defer bsqlite.Database.close(move db)
-            let _ = db.exec(RECALL_SCHEMA)?
             // Build only quoted-term/implicit-AND MATCH expressions and filter additional tags
             // through separate MATCH constraints, keeping bsqlite on the FTS index path.
             let sql: str = "SELECT d.path, d.session_id, d.seq, d.role, d.text, d.mtime_ns, bm25(recall_fts, 2.0, 1.0) AS score FROM recall_fts JOIN recall_docs d ON d.id = recall_fts.rowid WHERE recall_fts MATCH ?"
@@ -147,9 +144,8 @@ pub layer SqliteRecallStore(move db_path: str): writ.core.RecallStore needs { st
 
     fn context_range(path: str, min_seq: u64, max_seq: u64, limit: u64) -> Vec<writ.core.RecallMessage> {
         let result: Result<Vec<writ.core.RecallMessage>, bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_reader(db_path)?
             defer bsqlite.Database.close(move db)
-            let _ = db.exec(RECALL_SCHEMA)?
             let rows = db.query_params(
                 "SELECT seq, role, text FROM recall_docs WHERE path = ?1 AND seq >= ?2 AND seq <= ?3 ORDER BY seq ASC LIMIT ?4",
                 [recall_text(path), .Int(min_seq.to_i64()), .Int(max_seq.to_i64()), .Int(limit.to_i64())],

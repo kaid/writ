@@ -459,6 +459,7 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
         // worker thread (messages/claims) and background job/poller threads (job/inbox events).
         std.sync.Shared.with_mutex(write_gate, { _gate =>
             let conversation: bool = is_conversation_role(msg.role)
+            let index_now: bool = msg.role is .User || msg.role is .Assistant
             let stored: writ.core.SessionEvent = std.sync.Shared.with_mutex(state, { mut log =>
                 let seq: u64 = writ.core.next_event_seq(log)
                 let s: writ.core.SessionEvent = writ.core.event_with_seq(writ.core.message_event(seq, msg), seq)
@@ -468,11 +469,14 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
             writ.core.bump_rev(rev)
             let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
             record_event(cfg.path, written, state, stored, conversation)
-            maybe_index_session(cfg, state, written)
+            // Tool/system messages are covered by the next user/assistant index refresh; this
+            // avoids one SQLite upsert per streamed tool result in the shared metadata DB.
+            if index_now { maybe_index_session(cfg, state, written) }
         })
     }
 
     fn append_event(event: writ.core.SessionEvent) {
+        let kind: str = event.kind.clone()
         std.sync.Shared.with_mutex(write_gate, { _gate =>
             let stored: writ.core.SessionEvent = std.sync.Shared.with_mutex(state, { mut log =>
                 let seq: u64 = writ.core.next_event_seq(log)
@@ -484,7 +488,11 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
             let conversation: bool = std.sync.Shared.with_mutex(state, { log => events_have_conversation(log) })
             let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
             record_event(cfg.path, written, state, stored, conversation)
-            maybe_index_session(cfg, state, written)
+            // Log-only events (job/inbox/prune/prefs) do not change projected message count or
+            // size; avoid re-upserting the derived session index for each of them.
+            if kind == writ.core.EVENT_SHADOW || kind == writ.core.EVENT_COMPACTION {
+                maybe_index_session(cfg, state, written)
+            }
         })
     }
 
@@ -626,18 +634,41 @@ pub layer FileSession(move initial_config: SessionConfig): writ.core.SessionStor
     fn load() -> writ.core.ModelPrefs {
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
         if cfg.path.len() == 0u64 { return writ.core.ModelPrefs {} }
-        match writ.core.SessionMetadata.load_prefs(cfg.id) {
-            .Some(p) => p,
-            .None => writ.core.ModelPrefs {},
+        let event: Option<writ.core.PrefsEventRecord> = std.sync.Shared.with_mutex(state, { log => writ.core.latest_prefs(log) })
+        match event {
+            .Some(p) => writ.core.ModelPrefs { provider: p.provider.clone(), model: p.model.clone(), effort: p.effort.clone() },
+            // Legacy logs written before prefs events remain readable through the derived
+            // metadata table until a new selection event is appended.
+            .None => match writ.core.SessionMetadata.load_prefs(cfg.id) {
+                .Some(p) => p,
+                .None => writ.core.ModelPrefs {},
+            },
         }
     }
 
     fn save(provider: str, model: str, effort: str) {
         let cfg: SessionConfig = std.sync.Shared.with_mutex(cfg_state, { c => c.clone() })
         if cfg.path.len() == 0u64 { return }
-        let prefs: writ.core.ModelPrefs = writ.core.ModelPrefs { provider: provider.clone(), model: model.clone(), effort: effort.clone() }
-        let saved: bool = writ.core.SessionMetadata.save_prefs(cfg.id, prefs)
-        let _ = saved
+        std.sync.Shared.with_mutex(write_gate, { _gate =>
+            let current: Option<writ.core.PrefsEventRecord> = std.sync.Shared.with_mutex(state, { log => writ.core.latest_prefs(log) })
+            if current is .Some(prev) {
+                if prev.provider == provider && prev.model == model && prev.effort == effort { return }
+            }
+            let record: writ.core.PrefsEventRecord = writ.core.PrefsEventRecord {
+                provider: provider.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                at_ns: std.perf.now_ns(),
+            }
+            let stored: writ.core.SessionEvent = std.sync.Shared.with_mutex(state, { mut log =>
+                let seq: u64 = writ.core.next_event_seq(log)
+                let s: writ.core.SessionEvent = writ.core.event_with_seq(writ.core.prefs_event(seq, record.clone()), seq)
+                log.push(s.clone())
+                s
+            })
+            writ.core.bump_rev(rev)
+            record_event(cfg.path, written, state, stored, false)
+        })
     }
 }
 

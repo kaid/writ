@@ -55,7 +55,10 @@ the next user-authored prompt, which refills the budget.
 On startup `Jobs.recover(owner)` adopts durable `JobMetadataStore` records this process has not
 seen: terminal records become history rows, a still-alive pid keeps running (the pump pulls its
 log and settles it later), a dead orphan settles from its `<log>.exit` sidecar, and the store is
-pruned (settled records older than 7 days or beyond 200 entries).
+pruned (settled records older than 7 days or beyond 200 entries). Recovered history and orphans
+that settled while no process was polling never emit a completion notice: their output remains
+readable via `job_output`, but resuming a session must not auto-wake on a stale notice. The TUI
+also drops any still-pending `source: "job"` inbox notice when it opens/resumes a session.
 
 ## Completion notices and session records
 
@@ -65,8 +68,8 @@ When a job settles the registry builds one model-facing notice (`background job 
 `job_output` and the consuming read is left intact; otherwise the notice spends the read
 (cursor advanced, result delivered), so output is never delivered twice. The notice is delivered
 once into the session inbox (`writ.core.Inbox`, `next-step` lane, `Message.source = "job"`)
-when the settlement's `Settled` event is drained by `Jobs.poll(owner)` (or by `recover` for a
-recovered dead orphan); `LocalJobs` remembers the inbox id:
+when the settlement's `Settled` event is drained by `Jobs.poll(owner)` (live settlements only;
+recovered settlements are history and emit no stale notice); `LocalJobs` remembers the inbox id:
 
 - **while a turn is running**, the loop claims it at the next step boundary and appends it as a
   user-role message — nothing else appends to the log mid-step;

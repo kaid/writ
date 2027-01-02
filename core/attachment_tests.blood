@@ -219,6 +219,38 @@ test "modality helpers treat an undeclared list as unknown, not text-only" {
     assert !modalities_refuse_images([])
 }
 
+test "modality helpers accept MIME-granular image declarations" {
+    // OpenCode-style provider catalogs declare `image/jpeg`, `image/png`, ... without bare `image`.
+    assert modalities_allow_images(["text", "image/jpeg", "image/png", "image/gif", "image/webp"])
+    assert modalities_allow_images(["text", "image/png"])
+    assert modalities_allow_images(["text", "image/svg+xml"])
+    assert !modalities_refuse_images(["text", "image/jpeg", "image/webp"])
+    // Mixed coarse and MIME declarations (e.g. vercel's `["text","image","pdf"]`) still work.
+    assert modalities_allow_images(["text", "image", "pdf"])
+    assert !modalities_refuse_images(["text", "image", "pdf"])
+    // Non-image modalities stay text-only; a prefix like `imagex` is not an image.
+    assert !modalities_allow_images(["text", "file"])
+    assert modalities_refuse_images(["text", "file"])
+    assert !modalities_allow_images(["text", "imagex"])
+    assert modalities_refuse_images(["text", "imagex"])
+    // A list with only image MIME entries is image-capable too.
+    assert modalities_allow_images(["image/png"])
+    assert !modalities_refuse_images(["image/png"])
+}
+
+test "canonical modality normalization folds MIME families and de-duplicates" {
+    assert canonical_modality("image/png") == "image"
+    assert canonical_modality(" IMAGE/JPEG ") == "image"
+    assert canonical_modality("text") == "text"
+    assert canonical_modality("text/plain") == "text"
+    assert canonical_modality("audio/mpeg") == "audio"
+    assert canonical_modality("video/mp4") == "video"
+    assert canonical_modality("application/pdf") == "pdf"
+    assert canonical_modality("custom/thing") == "custom/thing"
+    assert normalize_modalities(["text", "image/jpeg", "image/png", "image", "text/plain"]) == ["text", "image"]
+    assert normalize_modalities([]).len() == 0u64
+}
+
 test "the default attachment layer refuses with Unavailable" {
     provide { NoAttachments } {
         let saved = try {

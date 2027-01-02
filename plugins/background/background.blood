@@ -1389,14 +1389,32 @@ pub layer LocalJobs(move config: JobsConfig): writ.core.Jobs needs { writ.core.J
                         let settled: JobSlot = settle_slot(pulled, outcome, recovered_fin)
                         let log_path: str = if r.log_path.len() > 0u64 { r.log_path.clone() } else { std.path.join(config.dir, "${r.id}.log") }
                         writ.core.JobMetadataStore.save(record_of(settled.info, settled.pid, log_path, settled.cursor))
-                        out.push(settled)
+                        // A job that settled while no writ process was polling is recovered as
+                        // history: its output stays readable through job_output, but it must not
+                        // emit a stale completion notice that auto-wakes a resumed session.
+                        out.push(JobSlot {
+                            info: settled.info.clone(),
+                            pid: settled.pid,
+                            chunks: settled.chunks.clone(),
+                            next_at: settled.next_at,
+                            earliest: settled.earliest,
+                            cursor: settled.cursor,
+                            result: settled.result.clone(),
+                            result_delivered: true,
+                            cancel: settled.cancel,
+                            kill_reason: settled.kill_reason.clone(),
+                            cancel_at: settled.cancel_at,
+                            kill_sent: settled.kill_sent,
+                            notice: Option.None,
+                            notice_taken: true,
+                            notice_id: "",
+                            held: settled.held.clone(),
+                        })
                         count += 1u64
                     }
                 }
             }
-            let noted: Vec<JobSlot> = []
-            for s in out { noted.push(deliver_notice(s, now)) }
-            st.slots = noted
+            st.slots = out
             count
         })
         for h in heals { writ.core.JobMetadataStore.save(h) }

@@ -312,7 +312,7 @@ test "vercel catalog context_window reaches the active model window" {
         http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
         let choices = writ.core.ModelSwitch.choices()
         assert choices.len() == 1u64
-        assert choices[0].context_window == 1_048_576u64
+        assert choices[0].capabilities.context_window == 1_048_576u64
         assert writ.core.ModelSwitch.context_window() == 1_048_576u64
     }
 }

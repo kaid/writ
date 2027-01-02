@@ -17,6 +17,9 @@ pub const EVENT_INBOX: str = "inbox";
 /// Log-only tool-result pruning record: replaces old tool outputs in the projection with short
 /// placeholders without deleting the original events (no model call).
 pub const EVENT_PRUNE: str = "prune";
+/// Log-only provider/model/effort selection change. Ignored by `project_log`; folded by
+/// `latest_prefs` so a resumed session restores the last selection from canonical history.
+pub const EVENT_PREFS: str = "prefs";
 
 /// A compaction checkpoint appended to the log. The projection replaces everything hidden by
 /// the range with `summary` (plus an optional verbatim goal anchor) and keeps events from
@@ -84,6 +87,16 @@ pub struct PruneMark {
     pub replacements: Vec<PruneReplacement> = [],
 }
 
+/// Durable provider/model/effort selection change carried by an `EVENT_PREFS` record.
+@derive(std.Json, std.Show, std.Eq)
+pub struct PrefsEventRecord {
+    pub provider: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+    /// Wall-clock nanoseconds when the selection changed (0 on old/custom records).
+    @std.Json(rename: "atNs") pub at_ns: u64 = 0u64,
+}
+
 /// One append-only JSONL log record: every event is tagged with `v=2` and `kind`.
 @derive(std.Json)
 pub struct SessionEvent {
@@ -96,6 +109,7 @@ pub struct SessionEvent {
     @std.Json(omit_empty: true) pub job: Option<JobEventRecord> = .None,
     @std.Json(omit_empty: true) pub inbox: Option<InboxSplice> = .None,
     @std.Json(omit_empty: true) pub prune: Option<PruneMark> = .None,
+    @std.Json(omit_empty: true) pub prefs: Option<PrefsEventRecord> = .None,
 }
 
 /// Durable job lifecycle payload carried by an `EVENT_JOB` record. Every field has a JSON
@@ -151,6 +165,21 @@ pub fn inbox_event(seq: u64, splice: InboxSplice) -> SessionEvent {
     SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_INBOX, inbox: Option.Some(splice.clone()) }
 }
 
+pub fn prefs_event(seq: u64, record: PrefsEventRecord) -> SessionEvent {
+    SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_PREFS, prefs: Option.Some(record.clone()) }
+}
+
+/// Latest provider/model/effort selection event in canonical log order, if any.
+pub fn latest_prefs(events: Vec<SessionEvent>) -> Option<PrefsEventRecord> {
+    let found: Option<PrefsEventRecord> = .None
+    for ev in events {
+        if ev.kind == EVENT_PREFS {
+            if ev.prefs is .Some(p) { found = Option.Some(p.clone()) }
+        }
+    }
+    found
+}
+
 pub fn prune_event(seq: u64, mark: PruneMark) -> SessionEvent {
     SessionEvent { v: SESSION_LOG_VERSION, seq, kind: EVENT_PRUNE, prune: Option.Some(mark.clone()) }
 }
@@ -196,6 +225,7 @@ pub fn event_with_seq(ev: SessionEvent, seq: u64) -> SessionEvent {
         job: ev.job.clone(),
         inbox: ev.inbox.clone(),
         prune: ev.prune.clone(),
+        prefs: ev.prefs.clone(),
     }
 }
 

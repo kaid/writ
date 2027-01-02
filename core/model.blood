@@ -74,6 +74,20 @@ pub struct ModelReply {
     pub provider: str = "",
 }
 
+/// Canonical provider-neutral capability record for one model. Each provider adapter normalizes
+/// its raw catalog entry into this shape (for example MIME `image/png` -> canonical `image`,
+/// provider-specific reasoning blocks -> canonical effort ids). Unknown scalar capacities are 0;
+/// empty `input_modalities` means the source did not declare them; `reasoning == .None` means the
+/// source did not declare reasoning support (while `.Some(false)` is an explicit negative claim).
+@derive(std.Show, std.Eq, std.Json)
+pub struct ModelCapabilities {
+    pub context_window: u64 = 0u64,
+    pub output_limit: u64 = 0u64,
+    pub input_modalities: Vec<str> = [],
+    pub reasoning: Option<bool> = .None,
+    pub reasoning_efforts: Vec<str> = [],
+}
+
 @derive(std.Show, std.Eq)
 pub struct ModelChoice {
     /// Provider route id (`opencode`, `vercel`, ...).
@@ -81,11 +95,8 @@ pub struct ModelChoice {
     pub model: str,
     pub effort: str = "",
     pub label: str = "",
-    /// Model context window in tokens declared by the provider catalog (0 = unknown).
-    pub context_window: u64 = 0u64,
-    /// Input modalities the provider catalog declares for this model (for example `["text",
-    /// "image"]`). Empty means the provider does not say.
-    pub input_modalities: Vec<str> = [],
+    /// Normalized capabilities declared by the provider catalog.
+    pub capabilities: ModelCapabilities = ModelCapabilities {},
 }
 
 /// Selectable reasoning levels for one exact provider/model route. `efforts` are adapter-owned
@@ -106,16 +117,44 @@ pub struct ModelInfo {
     pub model: str = "",
     pub label: str = "",
     pub context_window: u64 = 0u64,
+    pub output_limit: u64 = 0u64,
     pub output_reserve: u64 = 0u64,
     pub input_modalities: Vec<str> = [],
     pub reasoning: Option<ModelReasoning> = .None,
 }
 
-/// True when a declared modality list says the model accepts images. An empty list means the
-/// provider did not declare modalities, which is treated as "unknown" rather than "text only".
+/// Normalize one raw input modality token to its canonical coarse form. Provider catalogs mix
+/// coarse names (`text`, `image`, `pdf`) with MIME types (`image/png`, `audio/mpeg`); the canonical
+/// vocabulary keeps coarse tokens and folds MIME families into them so downstream capability
+/// checks do not depend on a provider's spelling.
+pub fn canonical_modality(raw: str) -> str {
+    let m: str = std.text.lower(raw.trim())
+    if m == "text" || m.starts_with("text/") { return "text" }
+    if m == "image" || m.starts_with("image/") { return "image" }
+    if m == "audio" || m.starts_with("audio/") { return "audio" }
+    if m == "video" || m.starts_with("video/") { return "video" }
+    if m == "pdf" || m == "application/pdf" { return "pdf" }
+    m
+}
+
+/// Normalize and de-duplicate a declared input-modality list while preserving first-seen order.
+pub fn normalize_modalities(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in raw {
+        let canon: str = canonical_modality(item)
+        if canon.len() == 0u64 || out.contains(canon) { continue }
+        out.push(canon)
+    }
+    out
+}
+
+/// True when a declared modality list says the model accepts images. Both coarse (`"image"`)
+/// and MIME-granular (`"image/png"`, `"image/jpeg"`, ...) declarations count; providers such as
+/// OpenCode return MIME lists. An empty list means the provider did not declare modalities, which
+/// is treated as "unknown" rather than "text only".
 pub fn modalities_allow_images(modalities: Vec<str>) -> bool {
     for m in modalities {
-        if m == "image" { return true }
+        if m == "image" || m.starts_with("image/") { return true }
     }
     false
 }

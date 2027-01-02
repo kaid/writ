@@ -8,7 +8,7 @@ priv fn sk_str(rows: bsqlite.RowSet, i: u64, c: u64) -> str { match rows.cell(i,
 pub layer SqliteSkillStore(move db_path: str): writ.core.SkillStore needs { std.sys.Fs } {
     fn replace_index(rows: Vec<writ.core.SkillIndexRow>) -> bool {
         let r: Result<(), bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_writer(db_path)?
             defer bsqlite.Database.close(move db)
             let _ = db.exec(SKILLS_SCHEMA)?
             let _ = db.exec("BEGIN")?
@@ -33,9 +33,8 @@ pub layer SqliteSkillStore(move db_path: str): writ.core.SkillStore needs { std.
         if clean.len() == 0u64 { return [] }
         let q: str = "\"${clean}\""
         let r: Result<Vec<writ.core.SkillHit>, bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_reader(db_path)?
             defer bsqlite.Database.close(move db)
-            let _ = db.exec(SKILLS_SCHEMA)?
             let rows = db.query_params(
                 "SELECT d.name, bm25(skills_fts, 5.0, 2.0, 1.0) AS score FROM skills_fts JOIN skills_index d ON d.rowid = skills_fts.rowid WHERE skills_fts MATCH ? ORDER BY score LIMIT ?",
                 [sk_text(q), .Int(cap.to_i64())],
@@ -51,7 +50,7 @@ pub layer SqliteSkillStore(move db_path: str): writ.core.SkillStore needs { std.
 
     fn record_usage(ev: writ.core.SkillUsageEvent) -> bool {
         let r: Result<(), bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_writer(db_path)?
             defer bsqlite.Database.close(move db)
             let _ = db.exec(SKILLS_SCHEMA)?
             let _ = db.exec_params(
@@ -65,9 +64,8 @@ pub layer SqliteSkillStore(move db_path: str): writ.core.SkillStore needs { std.
 
     fn usage_stats() -> Vec<writ.core.SkillStat> {
         let r: Result<Vec<writ.core.SkillStat>, bsqlite.Error> = try {
-            let db = bsqlite.Database.open_rw(db_path)?
+            let db = open_reader(db_path)?
             defer bsqlite.Database.close(move db)
-            let _ = db.exec(SKILLS_SCHEMA)?
             let rows = db.query("SELECT name, event, COUNT(*), MAX(time_ns) FROM skills_usage GROUP BY name, event")?
             let out: Vec<writ.core.SkillStat> = []
             for i in 0..rows.len() {

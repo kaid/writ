@@ -36,16 +36,11 @@ pub service ModelCatalogCache {
 
 /// One reference-catalog model capability record (e.g. from models.dev's provider-scoped
 /// catalog). Used as an exact-model metadata fallback, never as a provider's live model list.
+/// Its capabilities share the same canonical shape as provider catalog entries.
 @derive(std.Json, std.Show, std.Eq)
 pub struct ModelSpec {
     pub model: str = "",
-    pub reasoning: bool = false,
-    /// Explicit `reasoning_options` effort values when the catalog declares them ("none"
-    /// normalized to "off"). Empty when the source only gave a bare reasoning flag or toggle.
-    pub reasoning_efforts: Vec<str> = [],
-    pub input_modalities: Vec<str> = [],
-    pub context_window: u64 = 0u64,
-    pub output_limit: u64 = 0u64,
+    pub capabilities: ModelCapabilities = ModelCapabilities {},
 }
 
 /// Cached reference-model-spec snapshot for one provider.

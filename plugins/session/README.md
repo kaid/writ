@@ -63,8 +63,11 @@ append-only log in memory only.
 
 `FileSession` keeps the append-only JSONL event log as the canonical session truth and uses
 `writ.core.SessionMetadata` (today `writ.store.SqliteMetadataStore`) for derived session index
-entries (`messages`, rough `tokens`, path, file mtime) and per-session provider/model/effort
-preferences. `SessionControl.list()` reads the index and revalidates it against the JSONL file
-mtime, rescanning stale entries. Preferences live only in the metadata service; the old
-`<session>.jsonl.state.json` sidecars are no longer read or written. `writ.core.NoMetadataStore`
-keeps memory-only/no-persistence compositions inert.
+entries (`messages`, rough `tokens`, path, file mtime). Provider/model/effort selection changes
+are appended as log-only `prefs` events (`EVENT_PREFS`, carrying `provider`, `model`, `effort`
+and a monotonic `atNs`), so a resumed session restores the last selection from canonical history
+and the change trail is auditable; consecutive identical selections are deduplicated. Legacy
+logs without `prefs` events fall back to the derived `session_prefs` table until a new event is
+appended. `SessionControl.list()` reads the index and revalidates it against the JSONL file
+mtime, rescanning stale entries; log-only job/inbox/prune/prefs events do not re-upsert the
+index. `writ.core.NoMetadataStore` keeps memory-only/no-persistence compositions inert.

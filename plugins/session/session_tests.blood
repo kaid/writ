@@ -255,7 +255,7 @@ test "branch_to copies a prefix into a new session and keeps the old session fil
     }
 }
 
-test "file session persists per-session model and effort prefs through metadata" {
+test "file session persists per-session model and effort prefs as session events" {
     provide { std.sys.MemFs } {
         let cfg = SessionConfig { path: "/data/pref.jsonl", id: "pref" }
         provide { writ.store.SqliteMetadataStore("/data/meta.db") } {
@@ -267,18 +267,27 @@ test "file session persists per-session model and effort prefs through metadata"
                 assert got.provider == "vercel"
                 assert got.model == "deepseek-v4.1-flash"
                 assert got.effort == "high"
-                let stored = match writ.core.SessionMetadata.load_prefs("pref") {
-                    .Some(p) => p,
-                    .None => writ.core.ModelPrefs {},
-                }
-                assert stored.effort == "high"
+                // The selection is canonical session state; consecutive identical saves dedupe.
+                writ.core.SessionPrefs.save("vercel", "deepseek-v4.1-flash", "high")
+                writ.core.SessionPrefs.save("opencode", "deepseek-v4.1-flash", "low")
+                let events = writ.core.SessionStore.events()
+                let prefs_events = 0u64
+                for ev in events { if ev.kind == "prefs" { prefs_events += 1u64 } }
+                assert prefs_events == 2u64
+                // The event is log-only and never enters the model-facing projection.
+                writ.core.SessionStore.append(writ.core.Message { role: .User, content: "hello" })
+                writ.core.SessionStore.append(writ.core.Message { role: .Assistant, content: "hi" })
+                assert writ.core.SessionStore.messages().len() == 2u64
             }
             let cfg2 = SessionConfig { path: "/data/pref.jsonl", id: "pref" }
             provide { FileSession(cfg2) } {
                 let got = writ.core.SessionPrefs.load()
-                assert got.provider == "vercel"
+                assert got.provider == "opencode"
                 assert got.model == "deepseek-v4.1-flash"
-                assert got.effort == "high"
+                assert got.effort == "low"
+                let text: str = std.sys.Fs.read_text("/data/pref.jsonl")?
+                assert text.contains("\"kind\":\"prefs\"")
+                assert text.contains("\"provider\":\"opencode\"")
             }
             let memcfg = SessionConfig { path: "", id: "memory" }
             provide { FileSession(memcfg) } {
@@ -455,12 +464,13 @@ test "sqlite metadata layer indexes sessions and supplies preferences" {
                 assert prefs.effort == "medium"
 
                 writ.core.SessionPrefs.save("opencode", "deepseek-v4.1-flash", "high")
-                let stored = match writ.core.SessionMetadata.load_prefs("sess-sql") {
-                    .Some(p) => p,
-                    .None => writ.core.ModelPrefs {},
-                }
-                assert stored.provider == "opencode"
-                assert stored.effort == "high"
+                let updated = writ.core.SessionPrefs.load()
+                assert updated.provider == "opencode"
+                assert updated.effort == "high"
+                let events = writ.core.SessionStore.events()
+                let prefs_event = false
+                for ev in events { if ev.kind == "prefs" { prefs_event = true } }
+                assert prefs_event
             }
         }
     }

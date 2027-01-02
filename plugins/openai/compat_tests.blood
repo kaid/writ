@@ -561,9 +561,9 @@ test "the model catalog records declared input modalities and the engine exposes
         http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
         let got: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg)
         assert got.len() == 3u64
-        assert got[0].input_modalities == ["text", "image"].to_vec()
-        assert got[1].input_modalities == ["text"].to_vec()
-        assert got[2].input_modalities.len() == 0u64
+        assert got[0].capabilities.input_modalities == ["text", "image"].to_vec()
+        assert got[1].capabilities.input_modalities == ["text"].to_vec()
+        assert got[2].capabilities.input_modalities.len() == 0u64
 
         let engine: Engine = engine_new(cfg.clone())
         // Unknown until the catalog is known: an empty list never means text-only.
@@ -580,21 +580,71 @@ test "the model catalog records declared input modalities and the engine exposes
     }
 }
 
+test "the adapter normalizes OpenCode catalog capabilities into canonical model capabilities" {
+    let cfg = OpenAiConfig { api_key: "k", base_url: "https://opencode.test/v1", provider_id: "opencode" }
+    provide { writ.core.NoMetadataStore, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let payload = r#"{"data":[{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","type":"chat","modalities":{"input":["text","image/jpeg","image/png","image/gif","image/webp"],"output":["text"]},"limit":{"context":1000000,"output":65536},"capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["none","low","high","max"]}}},{"id":"text-only","type":"chat","modalities":{"input":["text"]},"capabilities":{"reasoning":{"supported":false,"effort":["low"]}}}]}"#
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
+        let got: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg)
+        assert got.len() == 2u64
+        let vision = got[0]
+        assert vision.model == "deepseek-v4.1-flash"
+        assert vision.capabilities.input_modalities == ["text", "image"].to_vec()
+        assert vision.capabilities.context_window == 1_000_000u64
+        assert vision.capabilities.output_limit == 65_536u64
+        assert vision.capabilities.reasoning is Option.Some(true)
+        assert vision.capabilities.reasoning_efforts == ["off", "low", "high", "max"].to_vec()
+        let text_only = got[1]
+        assert text_only.capabilities.input_modalities == ["text"].to_vec()
+        assert text_only.capabilities.reasoning is Option.Some(false)
+        assert text_only.capabilities.reasoning_efforts.len() == 0u64
+    }
+}
+
+test "resolve_for_engine sends data URLs when the provider declares MIME-granular image modalities" {
+    let mime_modalities: Vec<str> = ["text", "image/jpeg", "image/png", "image/gif", "image/webp"].to_vec()
+    let cfg = OpenAiConfig { api_key: "k", base_url: "https://opencode.test/v1", model: "deepseek-v4.1-flash", provider_id: "opencode" }
+    provide { writ.core.NoMetadataStore, std.sys.MemFs, FixedAttachments } {
+        let engine: Engine = engine_new(cfg.clone())
+        let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
+            list.push(writ.core.ModelChoice {
+                provider: "opencode",
+                model: "deepseek-v4.1-flash",
+                label: "DeepSeek V4.1 Flash",
+                capabilities: writ.core.ModelCapabilities { input_modalities: mime_modalities.clone() },
+            })
+        })
+        // Raw provider MIME modalities are normalized to canonical tokens at resolution.
+        assert current_input_modalities(engine) == ["text", "image"].to_vec()
+        assert !writ.core.modalities_refuse_images(current_input_modalities(engine))
+        let msgs: Vec<writ.core.Message> = [writ.core.Message {
+            role: .User,
+            content: "look",
+            images: [png_ref("good")],
+        }].to_vec()
+        let resolved: Vec<Vec<str>> = resolve_for_engine(engine, "deepseek-v4.1-flash", msgs)
+        assert resolved.len() == 1u64
+        assert resolved[0][0] == "data:image/png;base64,AQID"
+        assert !resolved[0][0].contains("[image omitted")
+        release_engine(move engine)
+    }
+}
+
 test "the cached catalog preserves declared modalities across disk round-trips" {
     let cfg = OpenAiConfig { api_key: "k", base_url: "https://gw.test/v1", model: "vision/m", provider_id: "vercel", cache_path: "/cache/models.json" }
     provide { writ.core.NoMetadataStore,  std.sys.MemFs } {
         let choices: Vec<writ.core.ModelChoice> = [
-            writ.core.ModelChoice { provider: "vercel", model: "vision/m", label: "Vision", context_window: 1_048_576u64, input_modalities: ["text", "image"] },
-            writ.core.ModelChoice { provider: "vercel", model: "text/m", label: "Text", context_window: 256_000u64, input_modalities: ["text"] },
+            writ.core.ModelChoice { provider: "vercel", model: "vision/m", label: "Vision", capabilities: writ.core.ModelCapabilities { context_window: 1_048_576u64, input_modalities: ["text", "image"] } },
+            writ.core.ModelChoice { provider: "vercel", model: "text/m", label: "Text", capabilities: writ.core.ModelCapabilities { context_window: 256_000u64, input_modalities: ["text"] } },
         ]
         write_disk_models(cfg, choices, 123u64)
         let (back, stamp) = read_disk_models(cfg)
         assert stamp == 123u64
         assert back.len() == 2u64
-        assert back[0].context_window == 1_048_576u64
-        assert back[1].context_window == 256_000u64
-        assert back[0].input_modalities == ["text", "image"].to_vec()
-        assert back[1].input_modalities == ["text"].to_vec()
+        assert back[0].capabilities.context_window == 1_048_576u64
+        assert back[1].capabilities.context_window == 256_000u64
+        assert back[0].capabilities.input_modalities == ["text", "image"].to_vec()
+        assert back[1].capabilities.input_modalities == ["text"].to_vec()
     }
 }
 
@@ -605,9 +655,9 @@ test "the model catalog records declared context windows and resolves the active
         http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
         let got: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg)
         assert got.len() == 3u64
-        assert got[0].context_window == 1_048_576u64
-        assert got[1].context_window == 256_000u64
-        assert got[2].context_window == 0u64
+        assert got[0].capabilities.context_window == 1_048_576u64
+        assert got[1].capabilities.context_window == 256_000u64
+        assert got[2].capabilities.context_window == 0u64
 
         let engine: Engine = engine_new(cfg.clone())
         // No catalog entry yet: the core default window applies.
@@ -633,7 +683,7 @@ test "sqlite metadata layer stores the model catalog used by the engine" {
         let cache_path: str = std.path.join(dir, "vercel-models.json")
         let cfg = OpenAiConfig { api_key: "k", base_url: "https://gw.test/v1", model: "big/m", provider_id: "vercel", cache_path: cache_path.clone() }
         let choices: Vec<writ.core.ModelChoice> = [
-            writ.core.ModelChoice { provider: "vercel", model: "big/m", label: "Big", context_window: 1_048_576u64, input_modalities: ["text", "image"] },
+            writ.core.ModelChoice { provider: "vercel", model: "big/m", label: "Big", capabilities: writ.core.ModelCapabilities { context_window: 1_048_576u64, input_modalities: ["text", "image"] } },
         ]
         provide { writ.store.SqliteMetadataStore(db_path) } {
             write_disk_models(cfg, choices, 123u64)
@@ -643,8 +693,8 @@ test "sqlite metadata layer stores the model catalog used by the engine" {
             assert stamp == 123u64
             assert back.len() == 1u64
             assert back[0].model == "big/m"
-            assert back[0].context_window == 1_048_576u64
-            assert back[0].input_modalities == ["text", "image"]
+            assert back[0].capabilities.context_window == 1_048_576u64
+            assert back[0].capabilities.input_modalities == ["text", "image"]
             // An old JSON cache file is ignored once the metadata backend has the catalog.
             let stale: str = std.json.encode<ModelCacheFile>(ModelCacheFile {
                 fetched_at_ns: 999u64,
@@ -684,7 +734,7 @@ test "a stale or legacy cache auto-refreshes and the window reaches a fresh engi
         let (back, stamp) = read_disk_models(cfg)
         assert stamp > 0u64
         assert back.len() == 1u64
-        assert back[0u64].context_window == 1_048_576u64
+        assert back[0u64].capabilities.context_window == 1_048_576u64
         // Fresh cache: no further network call, and the issue applies directly.
         assert context_window_refresh(engine) == 1_048_576u64
         assert http.ClientStubCtrl.request_count() == 1u64
@@ -740,9 +790,9 @@ test "nested limit.context from OpenCode-style catalogs resolves the model windo
         http.ClientStubCtrl.on_get("/v1/models", 200u16, payload)
         let got: Vec<writ.core.ModelChoice> = fetch_remote_models(cfg)
         assert got.len() == 2u64
-        assert got[0u64].context_window == 1_000_000u64
-        assert got[0u64].input_modalities == ["text", "image/png"].to_vec()
-        assert got[1u64].context_window == 0u64
+        assert got[0u64].capabilities.context_window == 1_000_000u64
+        assert got[0u64].capabilities.input_modalities == ["text", "image"].to_vec()
+        assert got[1u64].capabilities.context_window == 0u64
         let engine: Engine = engine_new(cfg.clone())
         let _ = std.sync.Shared.with_mutex(engine.remote_models, { mut list =>
             for c in got { list.push(c.clone()) }

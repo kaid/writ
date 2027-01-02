@@ -9,6 +9,9 @@ pub struct StoredModel {
     pub label: str = "",
     pub context_window: u64 = 0u64,
     pub input_modalities: Vec<str> = [],
+    pub output_limit: u64 = 0u64,
+    pub reasoning: Option<bool> = .None,
+    pub reasoning_efforts: Vec<str> = [],
 }
 
 /// Cached catalog for one provider route.
@@ -52,7 +55,7 @@ pub struct StoredJob {
     pub durability: str = "process",
 }
 
-const SCHEMA: str = "CREATE TABLE IF NOT EXISTS model_cache_meta(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS model_cache(provider TEXT NOT NULL, position INTEGER NOT NULL, model TEXT NOT NULL, label TEXT NOT NULL, context_window INTEGER NOT NULL, input_modalities TEXT NOT NULL, PRIMARY KEY(provider, model)); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, path TEXT NOT NULL, messages INTEGER NOT NULL, tokens INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL, cwd TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS session_prefs(session_id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL); CREATE TABLE IF NOT EXISTS model_spec_cache(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL, payload TEXT NOT NULL);"
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS model_cache_meta(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS model_cache(provider TEXT NOT NULL, position INTEGER NOT NULL, model TEXT NOT NULL, label TEXT NOT NULL, context_window INTEGER NOT NULL, input_modalities TEXT NOT NULL, output_limit INTEGER NOT NULL DEFAULT 0, reasoning INTEGER, reasoning_efforts TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(provider, model)); CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, path TEXT NOT NULL, messages INTEGER NOT NULL, tokens INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL, cwd TEXT NOT NULL DEFAULT ''); CREATE TABLE IF NOT EXISTS session_prefs(session_id TEXT PRIMARY KEY, provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL); CREATE TABLE IF NOT EXISTS model_spec_cache(provider TEXT PRIMARY KEY, fetched_at_ns INTEGER NOT NULL, payload TEXT NOT NULL);"
 
 /// Additive job metadata schema (version 2): the `jobs` table and the schema version marker.
 const JOB_SCHEMA: str = "CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, owner TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, exit_code INTEGER, pid INTEGER NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL, log_path TEXT NOT NULL, read_cursor INTEGER NOT NULL, durability TEXT NOT NULL); CREATE TABLE IF NOT EXISTS schema_meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);"
@@ -79,18 +82,42 @@ priv fn text_val(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Text(std.bytes.of_str(s))
 }
 
+/// Additive migration for the capability columns on older `model_cache` tables.
+priv fn ensure_model_cache_columns(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA table_info(model_cache)")?
+    let has_output = false
+    let has_reasoning = false
+    let has_efforts = false
+    for i in 0..rows.len() {
+        let name: str = match rows.cell(i, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+        if name == "output_limit" { has_output = true }
+        if name == "reasoning" { has_reasoning = true }
+        if name == "reasoning_efforts" { has_efforts = true }
+    }
+    if !has_output { let _ = db.exec("ALTER TABLE model_cache ADD COLUMN output_limit INTEGER NOT NULL DEFAULT 0")? }
+    if !has_reasoning { let _ = db.exec("ALTER TABLE model_cache ADD COLUMN reasoning INTEGER")? }
+    if !has_efforts { let _ = db.exec("ALTER TABLE model_cache ADD COLUMN reasoning_efforts TEXT NOT NULL DEFAULT '[]'")? }
+    true
+}
+
 /// Replace one provider's cached model catalog.
 pub fn save_model_catalog(path: str, provider: str, fetched_at_ns: u64, models: Vec<StoredModel>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
+    let _ = ensure_model_cache_columns(mut db)?
     let _ = db.exec_params("DELETE FROM model_cache WHERE provider = ?", [text_val(provider)])?
     let position: i64 = 0i64
     for m in models {
         let mods: str = std.json.encode<Vec<str>>(m.input_modalities)
+        let efforts: str = std.json.encode<Vec<str>>(m.reasoning_efforts)
+        let reasoning_val: bsqlite.OwnedVal = match m.reasoning {
+            .Some(v) => if v { .Int(1i64) } else { .Int(0i64) },
+            .None => .Null,
+        }
         let _ = db.exec_params(
-            "INSERT INTO model_cache(provider, position, model, label, context_window, input_modalities) VALUES(?, ?, ?, ?, ?, ?)",
-            [text_val(provider), .Int(position), text_val(m.model), text_val(m.label), .Int(m.context_window.to_i64()), text_val(mods)],
+            "INSERT INTO model_cache(provider, position, model, label, context_window, input_modalities, output_limit, reasoning, reasoning_efforts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [text_val(provider), .Int(position), text_val(m.model), text_val(m.label), .Int(m.context_window.to_i64()), text_val(mods), .Int(m.output_limit.to_i64()), reasoning_val, text_val(efforts)],
         )?
         position += 1i64
     }
@@ -103,7 +130,7 @@ pub fn save_model_catalog(path: str, provider: str, fetched_at_ns: u64, models: 
 /// Save reference model capability specs (e.g. models.dev) for one provider as a single JSON
 /// payload row; one row per provider keeps replace atomic and needs no schema migration.
 pub fn save_model_specs(path: str, provider: str, fetched_at_ns: u64, models: Vec<writ.core.ModelSpec>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
     let payload: str = std.json.encode<Vec<writ.core.ModelSpec>>(models)
@@ -115,9 +142,8 @@ pub fn save_model_specs(path: str, provider: str, fetched_at_ns: u64, models: Ve
 
 /// Load reference model capability specs cached for one provider; `None` when missing/corrupt.
 pub fn load_model_specs(path: str, provider: str) -> Option<writ.core.CachedModelSpecs> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_reader(path)?
     defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCHEMA)?
     let rows = db.query_params("SELECT fetched_at_ns, payload FROM model_spec_cache WHERE provider = ?", [text_val(provider)])?
     if rows.len() == 0u64 { return .None }
     let fetched: u64 = match rows.cell(0u64, 0u64) {
@@ -138,19 +164,26 @@ pub fn load_model_specs(path: str, provider: str) -> Option<writ.core.CachedMode
 
 /// Load one provider's cached model catalog. `None` when missing.
 pub fn load_model_catalog(path: str, provider: str) -> Option<StoredCatalog> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_reader(path)?
     defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCHEMA)?
     let meta = db.query_params("SELECT fetched_at_ns FROM model_cache_meta WHERE provider = ?", [text_val(provider)])?
     if meta.len() == 0u64 { return Option.None }
     let fetched_raw: u64 = match meta.cell(0u64, 0u64) {
         .Some(v) => v.as_i64() ?? 0i64,
         .None => 0i64,
     }.to_u64()
-    let rows = db.query_params(
-        "SELECT model, label, context_window, input_modalities FROM model_cache WHERE provider = ? ORDER BY position",
-        [text_val(provider)],
-    )?
+    let has_caps: bool = table_has_column(mut db, "model_cache", "output_limit")?
+    let rows = if has_caps {
+        db.query_params(
+            "SELECT model, label, context_window, input_modalities, output_limit, reasoning, reasoning_efforts FROM model_cache WHERE provider = ? ORDER BY position",
+            [text_val(provider)],
+        )?
+    } else {
+        db.query_params(
+            "SELECT model, label, context_window, input_modalities, 0, NULL, '[]' FROM model_cache WHERE provider = ? ORDER BY position",
+            [text_val(provider)],
+        )?
+    }
     let models: Vec<StoredModel> = []
     let i = 0u64
     while i < rows.len() {
@@ -159,8 +192,18 @@ pub fn load_model_catalog(path: str, provider: str) -> Option<StoredCatalog> nee
         let window: u64 = match rows.cell(i, 2u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }.to_u64()
         let mods_raw: str = match rows.cell(i, 3u64) { .Some(v) => v.as_str() ?? "[]", .None => "[]" }
         let mods: Vec<str> = try { std.json.decode<Vec<str>>(mods_raw)? } catch { err => { let _ = err; [] } }
+        let output_limit: u64 = match rows.cell(i, 4u64) { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }.to_u64()
+        let reasoning: Option<bool> = match rows.cell(i, 5u64) {
+            .Some(v) => match v.as_i64() {
+                .Some(n) => Option.Some(n != 0i64),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let efforts_raw: str = match rows.cell(i, 6u64) { .Some(v) => v.as_str() ?? "[]", .None => "[]" }
+        let efforts: Vec<str> = try { std.json.decode<Vec<str>>(efforts_raw)? } catch { err => { let _ = err; [] } }
         if model.len() > 0u64 {
-            models.push(StoredModel { model, label, context_window: window, input_modalities: mods })
+            models.push(StoredModel { model, label, context_window: window, input_modalities: mods, output_limit, reasoning, reasoning_efforts: efforts })
         }
         i += 1u64
     }
@@ -179,7 +222,7 @@ priv fn ensure_session_cwd_column(mut db: bsqlite.Database) -> bool needs { std.
 
 /// Insert or update a session's derived metadata. An empty cwd never overwrites a known cwd.
 pub fn upsert_session(path: str, meta: StoredSession) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
     let _ = ensure_session_cwd_column(mut db)?
@@ -191,11 +234,14 @@ pub fn upsert_session(path: str, meta: StoredSession) needs { std.sys.Fs } fails
 
 /// List indexed sessions, newest id first (matches the session panel ordering).
 pub fn list_sessions(path: str) -> Vec<StoredSession> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_reader(path)?
     defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCHEMA)?
-    let _ = ensure_session_cwd_column(mut db)?
-    let rows = db.query("SELECT id, path, messages, tokens, updated_at_ns, cwd FROM sessions ORDER BY id DESC")?
+    let has_cwd: bool = table_has_column(mut db, "sessions", "cwd")?
+    let rows = if has_cwd {
+        db.query("SELECT id, path, messages, tokens, updated_at_ns, cwd FROM sessions ORDER BY id DESC")?
+    } else {
+        db.query("SELECT id, path, messages, tokens, updated_at_ns, '' FROM sessions ORDER BY id DESC")?
+    }
     let out: Vec<StoredSession> = []
     let i = 0u64
     while i < rows.len() {
@@ -216,7 +262,7 @@ pub fn list_sessions(path: str) -> Vec<StoredSession> needs { std.sys.Fs } fails
 /// Remove a session and its preferences from the metadata index. Returns true when a session
 /// row was removed.
 pub fn remove_session(path: str, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
     let removed: i64 = db.exec_params("DELETE FROM sessions WHERE id = ?", [text_val(id)])?
@@ -226,7 +272,7 @@ pub fn remove_session(path: str, id: str) -> bool needs { std.sys.Fs } fails { b
 
 /// Save per-session provider/model/effort preferences.
 pub fn save_session_prefs(path: str, session_id: str, prefs: StoredPrefs) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
     let _ = db.exec_params(
@@ -235,11 +281,27 @@ pub fn save_session_prefs(path: str, session_id: str, prefs: StoredPrefs) needs 
     )?
 }
 
+/// Save per-session preferences with bounded retries for SQLite write contention from
+/// concurrent writ processes. Returns false only after all retries fail.
+pub fn save_session_prefs_resilient(path: str, session_id: str, prefs: StoredPrefs) -> bool needs { std.sys.Fs } {
+    let attempt = 0u64
+    while attempt < 40u64 {
+        let r: Result<(), bsqlite.Error> = try {
+            save_session_prefs(path, session_id, prefs)?
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+        if r.is_ok() { return true }
+        let until: u64 = std.perf.now_ns() + 2_000_000u64
+        while std.perf.now_ns() < until {}
+        attempt += 1u64
+    }
+    false
+}
+
 /// Load per-session preferences; `None` when the session has no saved row.
 pub fn load_session_prefs(path: str, session_id: str) -> Option<StoredPrefs> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_reader(path)?
     defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCHEMA)?
     let rows = db.query_params("SELECT provider, model, effort FROM session_prefs WHERE session_id = ?", [text_val(session_id)])?
     if rows.len() == 0u64 { return Option.None }
     let provider: str = match rows.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
@@ -290,7 +352,7 @@ priv fn job_from_row(rows: bsqlite.RowSet, i: u64) -> StoredJob {
 
 /// Upsert one job's derived metadata (register, settlement or removal only).
 pub fn save_job(path: str, job: StoredJob) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
     let _ = db.exec(JOB_SCHEMA)?
@@ -338,11 +400,8 @@ fn write_job_meta_warning(warn_path: str, job_id: str) -> bool needs { std.sys.F
 
 /// Load one job record; `None` when the id is unknown.
 pub fn load_job(path: str, id: str) -> Option<StoredJob> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_reader(path)?
     defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCHEMA)?
-    let _ = db.exec(JOB_SCHEMA)?
-    let _ = db.exec(SCHEMA_VERSION_SQL)?
     let rows = db.query_params(
         "SELECT id, owner, kind, label, status, detail, exit_code, pid, started_at, finished_at, log_path, read_cursor, durability FROM jobs WHERE id = ?",
         [text_val(id)],
@@ -353,11 +412,8 @@ pub fn load_job(path: str, id: str) -> Option<StoredJob> needs { std.sys.Fs } fa
 
 /// List one owner's job records, newest start first (empty owner = every record).
 pub fn list_jobs(path: str, owner: str) -> Vec<StoredJob> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_reader(path)?
     defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCHEMA)?
-    let _ = db.exec(JOB_SCHEMA)?
-    let _ = db.exec(SCHEMA_VERSION_SQL)?
     let rows: bsqlite.RowSet = if owner.len() == 0u64 {
         db.query("SELECT id, owner, kind, label, status, detail, exit_code, pid, started_at, finished_at, log_path, read_cursor, durability FROM jobs ORDER BY started_at DESC, id DESC")?
     } else {
@@ -377,7 +433,7 @@ pub fn list_jobs(path: str, owner: str) -> Vec<StoredJob> needs { std.sys.Fs } f
 
 /// Remove one job record. Returns true when a row was removed.
 pub fn remove_job(path: str, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
     let _ = db.exec(JOB_SCHEMA)?
@@ -389,7 +445,7 @@ pub fn remove_job(path: str, id: str) -> bool needs { std.sys.Fs } fails { bsqli
 /// Drop settled job records older than `max_age_ms` and, after that, the oldest settled records
 /// beyond `max_count`. Live records (`finished_at = 0`) are never pruned.
 pub fn prune_jobs(path: str, now_ms: u64, max_age_ms: u64, max_count: u64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(path)?
+    let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec(SCHEMA)?
     let _ = db.exec(JOB_SCHEMA)?
@@ -420,7 +476,7 @@ pub fn prune_jobs(path: str, now_ms: u64, max_age_ms: u64, max_count: u64) -> u6
 /// Schema version recorded in the metadata database (0 when the file has no `schema_meta` row).
 pub fn job_schema_version(path: str) -> u64 needs { std.sys.Fs } {
     let loaded: Result<u64, bsqlite.Error> = try {
-        let db = bsqlite.Database.open_rw(path)?
+        let db = open_reader(path)?
         defer bsqlite.Database.close(move db)
         let rows = db.query("SELECT v FROM schema_meta WHERE k = 'schema_version'")?
         let v: u64 = if rows.len() == 0u64 {
@@ -614,20 +670,11 @@ pub layer SqliteMetadataStore(move db_path: str): writ.core.SessionMetadata, wri
     }
 
     fn save_prefs(session_id: str, prefs: writ.core.ModelPrefs) -> bool {
-        let saved: Result<(), bsqlite.Error> = try {
-            save_session_prefs(db_path, session_id, StoredPrefs {
-                provider: prefs.provider.clone(),
-                model: prefs.model.clone(),
-                effort: prefs.effort.clone(),
-            })?
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
-        }
-        match saved {
-            .Ok(_) => true,
-            .Err(err) => { let _ = err; false },
-        }
+        save_session_prefs_resilient(db_path, session_id, StoredPrefs {
+            provider: prefs.provider.clone(),
+            model: prefs.model.clone(),
+            effort: prefs.effort.clone(),
+        })
     }
 
     fn load(provider: str) -> Option<writ.core.CachedModelCatalog> {
@@ -645,8 +692,13 @@ pub layer SqliteMetadataStore(move db_path: str): writ.core.SessionMetadata, wri
                             provider: provider.clone(),
                             model: m.model.clone(),
                             label: m.label.clone(),
-                            context_window: m.context_window,
-                            input_modalities: m.input_modalities.clone(),
+                            capabilities: writ.core.ModelCapabilities {
+                                context_window: m.context_window,
+                                output_limit: m.output_limit,
+                                input_modalities: m.input_modalities.clone(),
+                                reasoning: m.reasoning,
+                                reasoning_efforts: m.reasoning_efforts.clone(),
+                            },
                         })
                     }
                     Option.Some(writ.core.CachedModelCatalog { fetched_at_ns: c.fetched_at_ns, models })
@@ -663,8 +715,11 @@ pub layer SqliteMetadataStore(move db_path: str): writ.core.SessionMetadata, wri
             stored.push(StoredModel {
                 model: m.model.clone(),
                 label: m.label.clone(),
-                context_window: m.context_window,
-                input_modalities: m.input_modalities.clone(),
+                context_window: m.capabilities.context_window,
+                input_modalities: m.capabilities.input_modalities.clone(),
+                output_limit: m.capabilities.output_limit,
+                reasoning: m.capabilities.reasoning,
+                reasoning_efforts: m.capabilities.reasoning_efforts.clone(),
             })
         }
         let saved: Result<(), bsqlite.Error> = try {

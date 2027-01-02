@@ -117,11 +117,13 @@ pub fn parse_models_dev_specs(body: str, provider_id: str) -> Vec<writ.core.Mode
                 }
                 out.push(writ.core.ModelSpec {
                     model: id,
-                    reasoning: m.reasoning,
-                    reasoning_efforts: efforts,
-                    input_modalities: modalities,
-                    context_window,
-                    output_limit,
+                    capabilities: writ.core.ModelCapabilities {
+                        context_window,
+                        output_limit,
+                        input_modalities: writ.core.normalize_modalities(modalities),
+                        reasoning: Option.Some(m.reasoning),
+                        reasoning_efforts: efforts,
+                    },
                 })
             }
         },

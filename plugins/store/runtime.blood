@@ -1,0 +1,44 @@
+/// Shared SQLite access policy for writ.store backends.
+///
+/// All connections set a busy timeout, writers keep the database in WAL mode, and read-only
+/// paths open with `Database.open` so concurrent writ processes never serialize on a rollback
+/// journal's exclusive writer lease. Schema DDL stays on writer paths only.
+namespace writ.store
+
+/// How long a connection waits for a competing writer/checkpoint before returning Busy.
+pub const BUSY_TIMEOUT_MS: i64 = 5_000i64
+
+/// Open a read-only connection (WAL readers run concurrently with writers) with a busy timeout.
+pub fn open_reader(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(BUSY_TIMEOUT_MS))
+    db
+}
+
+/// Open a writer connection with a busy timeout and persist WAL journal mode. The journal-mode
+/// pragma is a header check when WAL is already active, so it does not take a write lock then.
+pub fn open_writer(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(BUSY_TIMEOUT_MS))
+    let wal: Result<(), bsqlite.Error> = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    match wal {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+/// Whether `table` currently has a column named `column` (read-only PRAGMA inspection).
+pub fn table_has_column(mut db: bsqlite.Database, table: str, column: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("PRAGMA table_info(${table})")?
+    for i in 0..rows.len() {
+        let name: str = match rows.cell(i, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+        if name == column { return true }
+    }
+    false
+}

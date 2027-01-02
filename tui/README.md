@@ -35,7 +35,7 @@ before releasing channels and shared flags.
 - **Multi-provider selection**: the header shows `writ` and `provider/model · effort`; `/provider` opens the
   active-route picker (current route marked), while `/model` lists provider-qualified choices and
   `/model <provider>/<id> [effort]` switches directly. Session state records provider + model +
-  effort and restores it on resume/restart.
+  effort as log-only `prefs` events in the session JSONL and restores it on resume/restart.
 - **Pending-input queue dock (conditional)**: while the session inbox (`writ.core.Inbox`) holds
   pending input, a dock appears directly above the prompt and disappears when nothing is queued.
   Rows are tagged `steer:` (`next-step` human/input), `job:` (`source == "job"` notices), or

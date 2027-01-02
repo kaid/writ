@@ -126,6 +126,23 @@ fn inbox_ui_rows() -> Vec<PendingRow> needs { writ.core.Inbox } {
     out
 }
 
+/// Remove any still-pending job completion notice inherited from a previous process. A
+/// resumed session must not auto-wake on stale notices; live background jobs settle through
+/// this process's poller and deliver fresh notices normally.
+fn drop_stale_job_notices() needs { writ.core.Inbox } {
+    let st = writ.core.Inbox.state()
+    for p in st.next_step {
+        if p.message.source == "job" {
+            let _ = writ.core.Inbox.remove(p.id.clone())
+        }
+    }
+    for p in st.next_turn {
+        if p.message.source == "job" {
+            let _ = writ.core.Inbox.remove(p.id.clone())
+        }
+    }
+}
+
 /// True when a background-job completion notice is waiting in either inbox lane. Job notices
 /// arrive on `next-step` (for active step boundaries) but an idle session must still wake and
 /// promote them into a wakeup turn instead of leaving them parked in the queue dock.
@@ -4980,6 +4997,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
     // visible transcript and rough context usage.
     // Crash repair: return any inbox claim whose message never reached the log.
     let _ = writ.core.Inbox.repair()
+    drop_stale_job_notices()
     let prefs: writ.core.ModelPrefs = writ.core.SessionPrefs.load()
     restore_model_prefs(prefs)
     writ.core.AgentLoop.set_context_window(writ.core.ModelSwitch.context_window())
@@ -5288,6 +5306,7 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                             let msgs = writ.core.SessionStore.messages()
                             let repaired = writ.core.Inbox.repair()
                             let _ = repaired
+                            drop_stale_job_notices()
                             let _ = ui_sink.send(UiMsg.SessionLoaded { id: current, messages: msgs })
                             let _ = ui_sink.send(UiMsg.ModelRestored { model: writ.core.ModelSwitch.current(), effort: writ.core.ModelSwitch.current_effort(), context_window: writ.core.ModelSwitch.context_window() })
                             let _ = ui_sink.send(UiMsg.Usage { tokens: writ.core.AgentLoop.usage_tokens(), messages: writ.core.SessionStore.len() })
@@ -5804,6 +5823,9 @@ fn run_ui(cwd: str, model: str, session_id: str, profile: writ.core.Profile, com
                 ui_inbox_action(mut s, on_event_with_inbox(mut s, ev, rx, job_sink, { req => apply_inbox_request(req) }))
             } },
         )
+        // Persist the current selection on a clean exit as well as on each change; this covers
+        // a selection whose change-time metadata write lost a SQLite contention race.
+        writ.core.SessionPrefs.save(writ.core.ModelSwitch.current_provider(), writ.core.ModelSwitch.current_model(), writ.core.ModelSwitch.current_effort())
         // Leave the scope normally so it joins both tasks before cleanup. Request cooperative
         // cancellation for the running turn, close the queues (waking any blocked recv/send) and
         // cancel the two tasks so sleep and in-flight HTTP/pipe waits abort. Exiting never waits

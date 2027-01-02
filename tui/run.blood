@@ -1027,8 +1027,8 @@ pub fn describe(profile: writ.core.Profile) -> Describe needs { std.sys.Env, std
             model: c.model.clone(),
             effort: c.effort.clone(),
             label: c.label.clone(),
-            context_window: c.context_window,
-            input_modalities: c.input_modalities.clone(),
+            context_window: c.capabilities.context_window,
+            input_modalities: c.capabilities.input_modalities.clone(),
         })
     }
     let tools: Vec<DescribeTool> = []

@@ -108,7 +108,7 @@ test "sqlite metadata layer implements the core metadata services" {
         let db_path: str = std.path.join(std.r#test.TempDir.path(tmp), "writ.db")
         provide { SqliteMetadataStore(db_path) } {
             assert writ.core.ModelCatalogCache.save("vercel", 123u64, [
-                writ.core.ModelChoice { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", label: "Flash", context_window: 1_048_576u64, input_modalities: ["text", "image"] },
+                writ.core.ModelChoice { provider: "vercel", model: "deepseek/deepseek-v4.1-flash", label: "Flash", capabilities: writ.core.ModelCapabilities { context_window: 1_048_576u64, input_modalities: ["text", "image"] } },
             ])
             let catalog = match writ.core.ModelCatalogCache.load("vercel") {
                 .Some(c) => c,
@@ -116,7 +116,7 @@ test "sqlite metadata layer implements the core metadata services" {
             }
             assert catalog.fetched_at_ns == 123u64
             assert catalog.models.len() == 1u64
-            assert catalog.models[0].context_window == 1_048_576u64
+            assert catalog.models[0].capabilities.context_window == 1_048_576u64
             assert catalog.models[0].provider == "vercel"
             assert writ.core.ModelCatalogCache.load("missing") is .None
 
@@ -315,5 +315,25 @@ test "job metadata save cannot overwrite a different owner on colliding local jo
         assert list_jobs(p, "sess-b")?.len() == 0u64
         save_job(p, StoredJob { id: "bash-1", owner: "sess-a", kind: "bash", label: "mine", status: "completed", finished_at: 200u64 })?
         assert list_jobs(p, "sess-a")?[0].status == "completed"
+    }
+}
+
+
+test "store runtime opens writers in WAL mode with a busy timeout" {
+    provide { std.sys.MemFs } {
+        let db = open_writer("/mem/runtime.db")?
+        defer bsqlite.Database.close(move db)
+        let mode_rows = db.query("PRAGMA journal_mode")?
+        let mode: str = match mode_rows.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert mode == "wal"
+        let timeout_rows = db.query("PRAGMA busy_timeout")?
+        let timeout: i64 = match timeout_rows.cell(0u64, 0u64) { .Some(v) => v.as_i64() ?? -1i64, .None => -1i64 }
+        assert timeout == BUSY_TIMEOUT_MS
+        // A read-only connection sees the WAL database too.
+        let ro = open_reader("/mem/runtime.db")?
+        defer bsqlite.Database.close(move ro)
+        let ro_mode_rows = ro.query("PRAGMA journal_mode")?
+        let ro_mode: str = match ro_mode_rows.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+        assert ro_mode == "wal"
     }
 }

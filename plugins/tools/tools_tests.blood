@@ -186,7 +186,8 @@ priv fn png_800x600() -> Vec<u8> {
      0x00u8, 0x00u8, 0x00u8, 0x00u8].to_vec()
 }
 
-/// A model switch that declares image input, for the read_image happy path.
+/// A model switch that declares MIME-granular image input (as OpenCode's provider catalog
+/// does), for the read_image happy path.
 priv layer VisionSwitch: writ.core.ModelSwitch {
     fn current() -> str { "vision/model · high" }
     fn current_provider() -> str { "vision" }
@@ -212,11 +213,11 @@ priv layer VisionSwitch: writ.core.ModelSwitch {
         false
     }
     fn efforts() -> Vec<str> { [] }
-    fn input_modalities() -> Vec<str> { ["text", "image"] }
+    fn input_modalities() -> Vec<str> { ["text", "image/jpeg", "image/png", "image/gif", "image/webp"] }
     fn context_window() -> u64 { writ.core.DEFAULT_CONTEXT_WINDOW }
     fn output_reserve() -> u64 { writ.core.DEFAULT_OUTPUT_RESERVE }
     fn resolve_model(model: str) -> writ.core.ModelInfo {
-        writ.core.ModelInfo { provider: "vision", model: model.clone(), context_window: writ.core.DEFAULT_CONTEXT_WINDOW, input_modalities: ["text", "image"] }
+        writ.core.ModelInfo { provider: "vision", model: model.clone(), context_window: writ.core.DEFAULT_CONTEXT_WINDOW, input_modalities: ["text", "image/jpeg", "image/png", "image/gif", "image/webp"] }
     }
 }
 
