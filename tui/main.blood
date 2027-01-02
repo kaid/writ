@@ -2520,6 +2520,10 @@ pub fn draw(mut s: State, mut v: tui.View<UiMsg>) {
                 let jobs_txt: str = "${s.jobs_running}"
                 v.text_untrusted(tf1(s.lang, "status.jobs_running", jobs_txt), .{ foreground: th.warn.foreground, attributes: th.warn.attributes })
             }
+            if s.memory_pending_reports > 0u64 {
+                let mem_txt: str = "${s.memory_pending_reports}"
+                v.text_untrusted(tf1(s.lang, "status.memory_reports", mem_txt), .{ foreground: th.warn.foreground, attributes: th.warn.attributes })
+            }
             v.text_untrusted(s.cwd, .{ foreground: th.faint.foreground, attributes: th.faint.attributes })
         }
 
@@ -5149,6 +5153,8 @@ fn run_ui(cwd: str, model: str, session_id: str, session_path: str, profile: wri
         // are forwarded to the sequential turn worker.
         let worker = fork {
             let lang: str = worker_lang.clone()
+            let startup_reports = writ.core.Memory.reports("pending")
+            let _ = ui_sink.send(UiMsg.MemoryReportsLoaded { reports: startup_reports })
             let going = true
             while going {
                 let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }

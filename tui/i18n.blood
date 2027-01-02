@@ -71,6 +71,7 @@ pub fn tr(lang: str, key: str) -> str {
     if key == "status.killing" { return pick(zh, "killing {1}...", "正在终止 {1}...") }
     if key == "status.kill_armed" { return pick(zh, "press Enter again to kill {1}", "再按一次 Enter 终止 {1}") }
     if key == "status.jobs_running" { return pick(zh, "{1} job(s) running", "{1} 个任务运行中") }
+    if key == "status.memory_reports" { return pick(zh, "memory reports: %s", "记忆待决: %s") }
     if key == "status.setting_effort" { return pick(zh, "setting effort {1}...", "正在设置 effort {1}...") }
     if key == "status.jobs" { return pick(zh, "jobs", "任务") }
     if key == "status.sessions" { return pick(zh, "sessions", "会话") }

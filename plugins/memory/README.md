@@ -20,8 +20,9 @@ Required layer composition (wired in `tui/main.blood`):
   `SessionMetadata` and the configured `Model`;
 - `MemoryTurnContext` implements `writ.core.TurnContext` for non-persisted turn overlays.
 
-`writ.core.default_profile()` intentionally leaves `writ.memory` out so minimal/test profiles
-have no background model maintenance. Set `WRIT_MEMORY_AUTO=0` to disable the in-process daily
+`writ.core.default_profile()` includes `writ.memory` so all projects (including sessions outside
+the Writ repo) enable recall/memory automatically. `WRIT_MEMORY_AUTO=0` disables scheduled runs
+while keeping manual commands and read-only retrieval active. Set `WRIT_MEMORY_AUTO=0` to disable the in-process daily
 timer while keeping manual commands and read-only retrieval active.
 
 ## How the model sees memory

@@ -12,6 +12,8 @@ priv fn full_host() -> PluginHost fails { ManifestError } {
     host.register(Manifest { id: "writ.subagent", name: "subagent", version: "0.1.0", kind: "tools" }, "subagent")?
     host.register(Manifest { id: "writ.mcp", name: "mcp", version: "0.1.0", kind: "tools" }, "mcp")?
     host.register(Manifest { id: "writ.codemode", name: "codemode", version: "0.1.0", kind: "tools" }, "codemode")?
+    host.register(Manifest { id: "writ.memory", name: "memory", version: "0.1.0", kind: "memory" }, "memory")?
+    host.register(Manifest { id: "writ.skills", name: "skills", version: "0.1.0", kind: "skills" }, "skills")?
     host.register(Manifest { id: "writ.tui", name: "tui", version: "0.1.0", kind: "frontend" }, "tui")?
     host
 }
@@ -31,6 +33,8 @@ test "default profile validates against the full manifest host" {
     p.validate(host)?
     assert p.has_plugin("writ.session")
     assert p.has_plugin("writ.background")
+    assert p.has_plugin("writ.memory")
+    assert p.has_plugin("writ.skills")
     assert !p.has_plugin("writ.missing")
 }
 
