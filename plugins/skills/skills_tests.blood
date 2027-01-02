@@ -26,6 +26,9 @@ test "skills discover by priority, index search, load fresh body and record usag
         write_skill(std.path.join(user_writ, "release-check/SKILL.md"), "release-check", "user lower duplicate", "USER LOWER", "")?
         write_skill(std.path.join(user_agents, "user-only/SKILL.md"), "user-only", "Only humans may invoke this workflow", "SECRET USER WORKFLOW", "disable-model-invocation: true\n")?
         write_skill(std.path.join(user_agents, "chinese-helper/SKILL.md"), "chinese-helper", "数据库索引优化助手", "索引导航内容", "user-invocable: false\n")?
+        let multi_p: str = std.path.join(project, ".writ/skills/multiline-skill/SKILL.md")
+        std.sys.Fs.make_dir_all(parent_dir(multi_p))?
+        std.sys.Fs.write(multi_p, std.bytes.of_str("---\nname: multiline-skill\ndescription: >\n  Multiline description for testing\n  YAML folded blocks\nallowed-tools:\n  - bash\n  - \"read\"\n---\nbody\n"))?
         std.sys.Fs.make_dir_all(std.path.join(user_agents, "broken"))?
         std.sys.Fs.write(std.path.join(user_agents, "broken/SKILL.md"), std.bytes.of_str("---\nname: broken\ndescription: x\nuser-invocable: maybe\n---\nbody\n"))?
         let db: str = std.path.join(root, "skills.db")
@@ -34,7 +37,7 @@ test "skills discover by priority, index search, load fresh body and record usag
             provide { LocalSkills(cfg) } {
                 let listed = writ.core.Skills.list(project.clone(), "model")
                 assert listed.complete
-                assert listed.skills.len() == 2u64
+                assert listed.skills.len() == 3u64
                 assert listed.warnings.len() == 1u64
                 // Project .writ wins over .agents and user roots.
                 let found = writ.core.Skills.search(writ.core.SkillQuery { query: "release checks", cwd: project.clone(), actor: "model", session_id: "sess-t", limit: 5u64 })
@@ -59,6 +62,11 @@ test "skills discover by priority, index search, load fresh body and record usag
                 assert loaded.ok && loaded.skill.content.contains("UPDATED BODY")
                 assert loaded.skill.version == "1.2.0"
                 assert loaded.skill.resource_base == release_path
+                let multi = writ.core.Skills.load(writ.core.SkillLoadRequest { name: "multiline-skill", cwd: project.clone(), actor: "model", session_id: "sess-t" })
+                assert multi.ok
+                assert multi.skill.description.contains("Multiline description for testing YAML folded blocks")
+                assert multi.skill.allowed_tools.len() == 2u64
+                assert multi.skill.allowed_tools[0] == "bash"
                 let stats = writ.core.Skills.usage_stats()
                 let release_loads: u64 = 0u64
                 let fail_count: u64 = 0u64

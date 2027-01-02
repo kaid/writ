@@ -20,11 +20,11 @@ Lower rank wins duplicate names; lexical path breaks ties within a rank. The pro
 nearest ancestor containing `.git`, else cwd. Lower-priority duplicates are reported in
 `duplicate_names` instead of silently disappearing. Invalid bundles are skipped with warnings;
 an unreadable existing root marks the observation `complete: false` and is retried on the next
-call.
+call. Symlinked bundles/flat files are followed; only top-level entries are scanned.
 
-Frontmatter supports `name` (kebab-case), `description` (required), `whenToUse` / `when_to_use`,
+Frontmatter supports `name` (kebab-case), `description` (required; single-line, quoted, folded `>` or literal `|` block), `whenToUse` / `when_to_use`,
 `version`, `disable-model-invocation`, `user-invocable`, `allowed-tools`, `deny-tools`,
-`requires-approval`. Booleans are strict (`true/false`, `yes/no`, `on/off`, `1/0`); invalid values
+`requires-approval` (lists accept inline `[a, b]` or block `- item` form). Booleans are strict (`true/false`, `yes/no`, `on/off`, `1/0`); invalid values
 drop the bundle with a warning. Catalog summaries never include bodies; every load re-reads and
 re-parses the file, rejecting name changes or read failures.
 

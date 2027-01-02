@@ -109,15 +109,57 @@ fn parse_skill_text(text0: str, path: str, source: str, rank: u64, provider: str
     let requires_approval = false
     let has_name = false
     let has_desc = false
-    for i in 1u64..close_line.to_u64() {
-        let line: str = lines[i]
-        let t: str = line.trim()
-        if t.len() == 0u64 || t.starts_with("#") { continue }
+    let i = 1u64
+    while i < close_line.to_u64() {
+        let t: str = lines[i].trim()
+        if t.len() == 0u64 || t.starts_with("#") { i += 1u64; continue }
         let colon_opt = find_punct(t, ':')
-        if colon_opt is .None { continue }
-        let colon: u64 = match colon_opt { .Some(v) => v, .None => continue }
+        if colon_opt is .None { i += 1u64; continue }
+        let colon: u64 = match colon_opt { .Some(v) => v, .None => 0u64 }
         let key: str = t[0u64..colon].trim().clone()
-        let val: str = t[colon + 1u64..].trim().clone()
+        let raw_val: str = t[colon + 1u64..].trim().clone()
+        let val = ""
+        let consumed_to = i + 1u64
+        if raw_val == "|" || raw_val == "|-" || raw_val == "|+" || raw_val == ">" || raw_val == ">-" || raw_val == ">+" {
+            let folded: bool = raw_val.starts_with(">")
+            let parts: Vec<str> = []
+            let j = i + 1u64
+            while j < close_line.to_u64() && (lines[j].starts_with(" ") || lines[j].starts_with("\t")) {
+                parts.push(lines[j].trim().clone())
+                j += 1u64
+            }
+            if folded {
+                // YAML folded style: blank lines become newlines, adjacent nonblank lines join with spaces.
+                let acc = ""
+                let pending_blank = 0u64
+                for part in parts {
+                    if part.len() == 0u64 { pending_blank += 1u64; continue }
+                    if acc.len() > 0u64 {
+                        if pending_blank > 0u64 { for _b in 0..pending_blank { acc.push("\n") } }
+                        else { acc.push(" ") }
+                    }
+                    acc.push(part)
+                    pending_blank = 0u64
+                }
+                val = acc
+            } else {
+                val = std.text.join(parts, "\n")
+            }
+            consumed_to = j
+        } else if raw_val.len() == 0u64 && (key == "allowed-tools" || key == "allowed_tools" || key == "deny-tools" || key == "deny_tools") {
+            let items: Vec<str> = []
+            let j = i + 1u64
+            while j < close_line.to_u64() && lines[j].trim().starts_with("- ") {
+                items.push(unquote(lines[j].trim()[2u64..].trim()))
+                j += 1u64
+            }
+            if items.len() > 0u64 {
+                if key == "allowed-tools" || key == "allowed_tools" { allowed = items.clone() }
+                else { denied = items.clone() }
+                consumed_to = j
+            } else { val = raw_val.clone() }
+        } else { val = raw_val.clone() }
+
         if key == "name" { name = unquote(val); has_name = true }
         else if key == "description" { desc = unquote(val); has_desc = true }
         else if key == "whenToUse" || key == "when_to_use" { when = unquote(val) }
@@ -130,21 +172,25 @@ fn parse_skill_text(text0: str, path: str, source: str, rank: u64, provider: str
             let b = parse_bool_strict(val)
             if b is .None { return Option.None }
             user_inv = match b { .Some(v) => v, .None => true }
-        } else if key == "allowed-tools" || key == "allowed_tools" { allowed = parse_list(val) }
-        else if key == "deny-tools" || key == "deny_tools" { denied = parse_list(val) }
-        else if key == "requires-approval" || key == "requires_approval" {
+        } else if key == "allowed-tools" || key == "allowed_tools" {
+            if !(raw_val.len() == 0u64) { allowed = parse_list(raw_val) }
+        } else if key == "deny-tools" || key == "deny_tools" {
+            if !(raw_val.len() == 0u64) { denied = parse_list(raw_val) }
+        } else if key == "requires-approval" || key == "requires_approval" {
             let b = parse_bool_strict(val)
             if b is .None { return Option.None }
             requires_approval = match b { .Some(v) => v, .None => false }
         }
+        i = consumed_to
     }
-    if !has_name || !has_desc || !is_kebab_name(name) || desc.len() == 0u64 || desc.len() > 1024u64 { return Option.None }
+    if !has_name || !has_desc || !is_kebab_name(name) || desc.len() == 0u64 || desc.len() > 4096u64 { return Option.None }
     let body: str = ""
     for i in (close_line.to_u64() + 1u64)..lines.len() {
         body.push(lines[i].clone())
         body.push("\n")
     }
-    let norm_desc: str = std.text.join(desc.split(" "), " ")
+    let desc_flat: str = desc.replace("\n", " ")
+    let norm_desc: str = std.text.join(desc_flat.split(" "), " ")
     let s = writ.core.SkillSummary {
         name: name.clone(), description: norm_desc.clone(), when_to_use: when.clone(), source: source.clone(),
         provider: provider.clone(), path: path.clone(), version, content_hash: fnv_hex(text0),
@@ -223,13 +269,18 @@ fn scan_skills(cfg: SkillsConfig) -> ScanOut needs { std.sys.Fs } {
         }
         for e in match entries { .Some(v) => v, .None => [] } {
             if e.name.starts_with(".") { continue }
-            if e.kind is .Dir {
+            let dirish: bool = e.kind is .Dir || e.kind is .Symlink
+            let fileish: bool = e.kind is .File || e.kind is .Symlink
+            let handled = false
+            if dirish {
                 let p: str = std.path.join(std.path.join(root.path, e.name), "SKILL.md")
                 let ex: bool = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
                 if ex {
+                    handled = true
                     if read_skill_file(p, root.source, root.rank, cfg.provider, mut out.warnings, mut out.complete) is .Some(sk) { out.skills.push(sk) }
                 }
-            } else if e.kind is .File && e.name.ends_with(".md") && e.name != "SKILL.md" {
+            }
+            if !handled && fileish && e.name.ends_with(".md") && e.name != "SKILL.md" {
                 let p: str = std.path.join(root.path, e.name)
                 if read_skill_file(p, root.source, root.rank, cfg.provider, mut out.warnings, mut out.complete) is .Some(sk) { out.skills.push(sk) }
             }
